@@ -26,6 +26,7 @@ pub(super) struct Registration {
     pub revision: AtomicU64,
     pub cancelled: CancellationToken,
     pub status: SyncMutex<McpServerStatus>,
+    pub last_auth_challenge: SyncMutex<Option<String>>,
 }
 
 impl Registration {
@@ -42,6 +43,13 @@ impl Registration {
             revision: AtomicU64::new(0),
             cancelled: CancellationToken::new(),
             status: SyncMutex::new(McpServerStatus::Disconnected),
+            last_auth_challenge: SyncMutex::new(None),
+        }
+    }
+
+    pub fn record_auth_challenge(&self, err: &(dyn std::error::Error + 'static)) {
+        if let Some(challenge) = super::auth::extract_auth_challenge(err) {
+            *self.last_auth_challenge.lock() = Some(challenge);
         }
     }
 }

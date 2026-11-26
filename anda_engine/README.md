@@ -404,6 +404,9 @@ plus explicit `env` by default (`inherit_env = true` restores full inheritance).
 `routes()` preserves original tool metadata; `server_statuses()` is observational.
 Raw MCP outputs remain auditable while the runner uses bounded
 `ToolOutput::model_output` presentations, including supported images in tool
-responses. Elicitation needs both a handler and per-server opt-in; resource APIs
-are separately opt-in. See [MCP_INTEGRATION.md](../MCP_INTEGRATION.md) for defaults,
-migration notes, lifecycle guarantees, model compatibility, and an example.
+responses. Elicitation needs both a handler and per-server opt-in (covering
+legacy requests, MRTR tool/resource rounds, and in-task `tasks/update`);
+resource APIs (including `resources/directory/read`) and SEP-2640 MCP Skills
+(`list_skills`, `get_skill`, `read_skill_resource`) are separately opt-in. See
+[MCP_INTEGRATION.md](../MCP_INTEGRATION.md) for defaults, migration notes,
+lifecycle guarantees, model compatibility, and an example.

@@ -373,11 +373,16 @@ impl McpStreamableHttpTransport {
                 "mcp-session-id",
                 "last-event-id",
                 "mcp-protocol-version",
+                "mcp-method",
+                "mcp-name",
                 "content-length",
                 "host",
             ]
             .iter()
             .any(|reserved| name.eq_ignore_ascii_case(reserved))
+                || name
+                    .get(..10)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("mcp-param-"))
         }) {
             return Err("MCP custom headers cannot override protocol or routing headers".into());
         }

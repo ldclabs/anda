@@ -7,18 +7,27 @@ expansion, and launcher UX, then pass concrete server configs into
 
 ## Scope
 
-The implementation provides MCP tools plus opt-in resource and elicitation APIs:
+The implementation provides MCP tools plus opt-in resource, skill, and elicitation APIs:
 
 - Protocol: MCP `2026-07-28` plus the older `initialize`-based revisions. See
   [Protocol Revisions](#protocol-revisions).
-- Transports: stdio child process and Streamable HTTP.
+- Transports: stdio child process (bounded by `limits.message_bytes`) and
+  Streamable HTTP (with SEP-2243 standard request headers, body-free 429/5xx
+  status errors, and per-response size budgets).
 - Discovery: `tools/list` is cached as a dynamic `ToolProvider` snapshot. The
   server's self-description (title and `instructions`, from `server/discover` or
   the `initialize` handshake) is captured alongside the tools so each server can
-  be surfaced as a capability group.
+  be surfaced as a capability group. Servers that do not advertise
+  `capabilities.tools` (for example resource-only or skills-only servers) reach
+  `Ready` cleanly with an empty tool catalog when `tools/list` returns `-32601`.
 - Invocation: `tools/call` is dispatched through the live MCP client session,
   including the `2026-07-28` shapes that replace a direct result (MRTR
-  `input_required` rounds and task handles).
+  `input_required` rounds and task handles, including in-task `tasks/update`
+  elicitation and contentless completed task results).
+- Resources & Skills: opt-in `resources/list`, `resources/templates/list`,
+  `resources/directory/read`, MRTR-capable `resources/read`, and SEP-2640 MCP
+  Skills (`skills/list`, `skills/get`, and manifest/digest-verified skill file
+  reads). See [Optional Interaction, Resources, And Skills](#optional-interaction-resources-and-skills).
 - Refresh: `notifications/tools/list_changed` marks a session dirty; the next
   async refresh or call refreshes the affected server. Concurrent callers share
   a serialized refresh; cancelling before publication restores the dirty flag. On
@@ -115,10 +124,16 @@ server through `McpServerConfig::tasks`. Declaring it tells a server it may
 answer `tools/call` with a task handle instead of a result; the provider then
 polls `tasks/get` — honoring the server's suggested interval, clamped to
 250 ms–10 s — until the task reaches a terminal state, so a long-running tool
-does not have to hold its response open. The tool call still blocks, bounded by
-`max_wait_secs` (default 300). A task this host walks away from — timeout, an
-undeclared extension, or an in-task input request it cannot answer — is
-cancelled best-effort so the server can release it.
+does not have to hold its response open. When a task reports `input_required`
+with standard elicitation requests and the server opted into elicitation, the
+provider invokes the application handler and delivers responses via
+`tasks/update` (deduplicating already-answered keys across eventually consistent
+polls and bounding total input rounds). Completed task payloads also accept
+contentless complete results (`{}`, `{"resultType":"complete"}`, or `_meta`-only
+objects). The tool call still blocks, bounded by `max_wait_secs` (default 300).
+A task this host walks away from — timeout, an undeclared extension, or an
+in-task input request it cannot answer (Sampling, Roots, or disabled
+elicitation) — is cancelled best-effort so the server can release it.
 
 The task deadline includes each `tasks/get` response wait; cancellation also
 runs when a parent drops the polling future. A `tasks/cancel` acknowledgement
@@ -208,17 +223,31 @@ supports a static `bearer_token`, or `McpOAuthConfig` for OAuth 2.1:
   field is optional in the config type.
 - **Authorization Code** (`McpOAuthConfig::AuthorizationCode`) is interactive.
   `anda_engine` is a library and does not open a browser or receive the redirect:
-  call `begin_authorization` to get the URL, present it however the application
-  likes, then call `complete_authorization` with the returned code. A present
-  RFC 9207 `iss` on the redirect is validated against the recorded issuer before
-  the code is redeemed (SEP-2468). Refresh happens on demand from the stored
-  credentials.
-- `discover_http_oauth` probes an endpoint (RFC 9728 / RFC 8414) so an
-  application can decide from a bare URL whether a flow is needed at all.
+  call `begin_authorization` (or `begin_authorization_with_challenge`) to get
+  the URL, present it however the application likes, then call
+  `complete_authorization` with the returned redirect URL. Client registration
+  follows the MCP `2026-07-28` priority order: pre-registered `client_id`
+  (public or confidential with `client_secret`), Client ID Metadata Documents
+  (SEP-991 `client_metadata_url`) when advertised by the authorization server,
+  and RFC 7591 dynamic client registration (with optional SEP-837
+  `application_type`). When `scopes` is empty, initial login follows MCP scope
+  selection precedence and requests `offline_access` (SEP-2207) when supported.
+  When a 401 or 403 `WWW-Authenticate` challenge was observed on the server,
+  `last_auth_challenge` retains it and `begin_authorization` automatically seeds
+  reactive metadata discovery and cumulative step-up scope upgrades (SEP-2350,
+  preserving previously granted scopes). A present RFC 9207 `iss` on the
+  redirect is validated against the recorded issuer before the code is redeemed
+  (SEP-2468). Refresh happens on demand from the stored credentials.
+- `discover_http_oauth` probes an endpoint (RFC 9728 / RFC 8414) and reports
+  `scopes_supported`, `registration_supported`, and
+  `client_id_metadata_document_supported` so an application can decide from a
+  bare URL whether and how to authorize.
 
 Credential persistence belongs to the application. Implement
-`McpCredentialStore` to store tokens durably; `InMemoryMcpCredentialStore` is
-provided for tests and short-lived processes, and loses tokens on restart.
+`McpCredentialStore` to store tokens durably (and optionally override
+`on_refresh_token_rejected` and `acquire_refresh_guard`);
+`InMemoryMcpCredentialStore` is provided for tests and short-lived processes,
+and loses tokens on restart.
 
 ### Headless And SSH Authorization
 
@@ -278,13 +307,16 @@ Two related primitives:
 
 Setup reports `McpAuthorizationRequired`. An authorization failure during a
 live tool call instead returns `is_error: true` and
-`{"error":{"code":"authorization_required","server_id":"..."}}`, allowing the
-model and application to recover without exposing transport credentials. The setup error covers both "no
+`{"error":{"code":"authorization_required","server_id":"..."}}` (plus
+`"required_scope"` when the server returned a 403 `insufficient_scope`
+challenge with a `scope` parameter), allowing the model and application to
+recover without exposing transport credentials. The setup error covers both "no
 grant is stored" and "the stored grant is no longer usable" — a refresh token the
 authorization server has revoked surfaces as an auth failure during credential
-acquisition or the handshake, and is reported as `McpAuthorizationRequired` with
-the underlying cause logged, so an application that downcasts for it always knows
-when to re-run the interactive flow.
+acquisition or the handshake, invokes
+`McpCredentialStore::on_refresh_token_rejected`, and is reported as
+`McpAuthorizationRequired` with the underlying cause logged, so an application
+that downcasts for it always knows when to re-run the interactive flow.
 
 To request different scopes than the configured ones, update the server config
 (`remove_server` + `register_server` with the new `scopes`; removal leaves
@@ -299,8 +331,11 @@ stored credentials in place) and run the flow again.
   processes get a dedicated process group that is terminated when the session
   is released. Windows currently guarantees direct-child cleanup only.
 - Streamable HTTP validates URLs and custom headers before connecting. Protocol,
-  routing, and conflicting Authorization headers are rejected. Both static and
-  OAuth data clients disable redirects, including same-origin redirects.
+  routing (including SEP-2243 `Mcp-Method`, `Mcp-Name`, and `Mcp-Param-*`), and
+  conflicting Authorization headers are rejected. Both static and OAuth data
+  clients disable redirects, including same-origin redirects; OAuth discovery
+  and token exchanges use rmcp's SSRF-filtered metadata address resolver and
+  no-redirect token client.
 - Bearer tokens, OAuth client secrets, and stdio `env` values are redacted from
   `Debug` output, so a config can be logged without leaking expanded secrets.
 - Remote tool descriptions and annotations are treated as untrusted metadata.
@@ -397,22 +432,39 @@ See [Gemini's function response restrictions](https://ai.google.dev/gemini-api/d
 Hooks that rewrite a result must update `model_output` too, or clear it to use
 their replacement raw output. The original MCP envelope is not itself truncated.
 
-## Optional Interaction And Resources
+## Optional Interaction, Resources, And Skills
 
 Install `McpToolProviderBuilder::elicitation_handler(Arc<dyn McpElicitationHandler>)`
 and set `server.elicitation = true`. The handler declares supported standard
 form/URL modes and receives the server id, typed request and cancellation token.
 The application owns UI, consent, URL presentation, input validation and approval.
-Legacy server requests and modern tool-call MRTR both use that handler. An MRTR
-round is checked for unsupported methods before any prompt is opened. Sampling,
-Roots, Logging control and proprietary verification extensions remain disabled.
-Task-level input requests still cancel the task and return a tool error.
+Legacy server requests, tool-call MRTR, resource-read MRTR, and in-task
+`tasks/update` rounds all use that handler. An MRTR or task round is checked for
+unsupported methods before any prompt is opened. Sampling, Roots, Logging control
+and proprietary verification extensions remain disabled.
 
 Set `server.resources = true` to call `list_resources`,
-`list_resource_templates`, and `read_resource` with an explicit server id and
-cancellation token. These methods share the authenticated session and byte/time
-budgets. They do not register new model tools or fetch returned resource URIs
-from the local filesystem or an unrelated HTTP origin.
+`list_resource_templates`, `read_resource_directory` (`resources/directory/read`,
+SEP-2640), and `read_resource` (with MRTR support) using an explicit server id
+and cancellation token. These methods share the authenticated session and
+byte/time budgets. They do not register new model tools or fetch returned
+resource URIs from the local filesystem or an unrelated HTTP origin.
+
+Set `server.skills = true` to opt into the SEP-2640 MCP Skills extension
+(`io.modelcontextprotocol/skills`):
+
+- `list_skills` returns `Ok(None)` without sending a request when the server
+  does not advertise the skills capability; otherwise it paginates `skills/list`
+  within catalog limits and validates every skill entry and frontmatter budget.
+- `get_skill` fetches and validates one skill manifest by its `SKILL.md` URI and
+  verifies the returned URI matches the request.
+- `read_skill_resource` reads one file over `resources/read`. For static skills
+  (`SkillResources::Files`), it enforces exact manifest membership, declared
+  size against `limits.message_bytes`, and SHA-256 digest + exact byte-length
+  verification (`SkillResource::verify`). For dynamic skills
+  (`SkillResources::Dynamic`), it rejects URIs outside the skill's directory
+  root. Skills remain untrusted remote data and are never installed or executed
+  implicitly.
 
 ## Events
 
@@ -465,14 +517,18 @@ results. Receiving an event does not authorize any action.
 
 ## Credential Transactions
 
-`McpCredentialStore::acquire_refresh_guard` is an optional extension with a
-backward-compatible default. The adapter forwards it to rmcp, which holds it
-across authoritative credential reread, token exchange and completed persistence.
-The in-memory store coordinates managers sharing the same store/server id.
-Persistent stores should implement equivalent process/database coordination;
-`load`, `save`, and `clear` must not reacquire the same lock. Credential keys must
-identify the intended server/account, and changing an endpoint must not reuse an
-unrelated grant. OS keychains and browser/callback UX remain application-owned.
+`McpCredentialStore::acquire_refresh_guard` and
+`McpCredentialStore::on_refresh_token_rejected` are optional extensions with
+backward-compatible defaults. The adapter forwards both to rmcp, which holds the
+refresh guard across authoritative credential reread, token exchange, rejection
+handling, and completed persistence, and maps store failures to
+`AuthError::CredentialStoreError`. The in-memory store coordinates managers
+sharing the same store/server id. Persistent stores should implement equivalent
+process/database coordination; `load`, `save`, `clear`, and
+`on_refresh_token_rejected` must not reacquire the same lock. Credential keys
+must identify the intended server/account, and changing an endpoint must not
+reuse an unrelated grant. OS keychains and browser/callback UX remain
+application-owned.
 
 ## Configuration Example
 

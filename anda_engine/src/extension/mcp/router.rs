@@ -10,12 +10,14 @@ use rmcp::{
     Peer, RoleClient,
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ContentBlock,
-        CreateTaskResult, DEFAULT_MRTR_MAX_ROUNDS, GetTaskParams, InputRequiredResult, TaskPayload,
+        CreateTaskResult, DEFAULT_MRTR_MAX_ROUNDS, GetTaskParams, InputRequiredResult, MetaObject,
+        ResultType, TaskPayload, UpdateTaskParams,
     },
 };
+use serde::Deserialize;
 use serde_json::json;
 use std::{
-    collections::hash_map::DefaultHasher,
+    collections::{BTreeMap, BTreeSet, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     time::Duration,
 };
@@ -113,10 +115,31 @@ pub(crate) async fn call_tool_rounds(
                 };
                 params.request_state = Some(request_state);
                 params.input_responses = None;
-                tokio::time::sleep(MRTR_STATE_ROUND_DELAY).await;
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Err("MCP tool call cancelled".into()),
+                    _ = tokio::time::sleep(MRTR_STATE_ROUND_DELAY) => {}
+                }
             }
             CallToolResponse::Task(task) => {
-                return await_task(route, peer, task, tasks, cancellation).await;
+                return match await_task_inner(
+                    &route.server_id,
+                    &route.name,
+                    peer,
+                    task,
+                    tasks,
+                    cancellation,
+                    request_timeout,
+                    elicitation,
+                )
+                .await?
+                {
+                    TaskOutcome::Complete(result) => Ok(result),
+                    TaskOutcome::UnsupportedInput(keys) => Ok(unsupported_input_error(
+                        route,
+                        keys.iter().map(String::as_str),
+                    )),
+                };
             }
             other => {
                 return Err(format!(
@@ -135,17 +158,137 @@ pub(crate) async fn call_tool_rounds(
     .into())
 }
 
-/// Polls a SEP-2663 task to a terminal state and returns its tool result.
-///
-/// The task is cancelled best-effort whenever this host walks away from it, so
-/// an abandoned task does not keep running on the server.
-async fn await_task(
-    route: &McpToolRoute,
+/// Drives one application-level `tools/call` through state-only MRTR rounds and
+/// SEP-2663 tasks without prompting for client-side input.
+pub(crate) async fn call_server_tool_rounds(
+    server_id: &str,
+    name: &str,
+    peer: &Peer<RoleClient>,
+    mut params: CallToolRequestParams,
+    tasks: Option<&McpTasksConfig>,
+    cancellation: &CancellationToken,
+    request_timeout: Duration,
+) -> Result<CallToolResult, BoxError> {
+    for _ in 0..DEFAULT_MRTR_MAX_ROUNDS {
+        let response = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err("MCP tool call cancelled".into()),
+            response = tokio::time::timeout(request_timeout, peer.call_tool_once(params.clone())) => {
+                response.map_err(|_| format!("MCP tool {name} request timed out"))??
+            }
+        };
+        match response {
+            CallToolResponse::Complete(result) => return Ok(result),
+            CallToolResponse::InputRequired(result) => {
+                if result
+                    .input_requests
+                    .as_ref()
+                    .is_some_and(|requests| !requests.is_empty())
+                {
+                    return Err(format!("MCP tool {name} asked for input").into());
+                }
+                let Some(request_state) = result.request_state else {
+                    return Err(format!(
+                        "MCP tool {name} returned an input_required result with neither \
+                         input requests nor request state"
+                    )
+                    .into());
+                };
+                params.request_state = Some(request_state);
+                params.input_responses = None;
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Err("MCP tool call cancelled".into()),
+                    _ = tokio::time::sleep(MRTR_STATE_ROUND_DELAY) => {}
+                }
+            }
+            CallToolResponse::Task(task) => {
+                return match await_task_inner(
+                    server_id,
+                    name,
+                    peer,
+                    task,
+                    tasks,
+                    cancellation,
+                    request_timeout,
+                    None,
+                )
+                .await?
+                {
+                    TaskOutcome::Complete(result) => Ok(result),
+                    TaskOutcome::UnsupportedInput(_) => {
+                        Err(format!("MCP tool {name} asked for input").into())
+                    }
+                };
+            }
+            other => {
+                return Err(
+                    format!("MCP tool {name} returned an unsupported response: {other:?}").into(),
+                );
+            }
+        }
+    }
+
+    Err(format!(
+        "MCP tool {name} did not complete within {DEFAULT_MRTR_MAX_ROUNDS} input_required rounds"
+    )
+    .into())
+}
+
+enum TaskOutcome {
+    Complete(CallToolResult),
+    UnsupportedInput(Vec<String>),
+}
+
+/// Decodes a completed SEP-2663 task payload into a [`CallToolResult`],
+/// tolerating contentless complete results (`{}`, `{"resultType":"complete"}`,
+/// or `_meta`-only objects) just like `Peer::call_tool_once`.
+fn decode_task_call_tool_result(
+    result: serde_json::Map<String, Json>,
+) -> Result<CallToolResult, serde_json::Error> {
+    match serde_json::from_value::<CallToolResult>(Json::Object(result.clone())) {
+        Ok(call_result) => Ok(call_result),
+        Err(original_err) => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct ContentlessCallToolResult {
+                #[serde(default)]
+                result_type: Option<ResultType>,
+                #[serde(rename = "_meta", default)]
+                meta: Option<MetaObject>,
+            }
+            match serde_json::from_value::<ContentlessCallToolResult>(Json::Object(result)) {
+                Ok(helper)
+                    if helper
+                        .result_type
+                        .as_ref()
+                        .is_none_or(ResultType::is_complete) =>
+                {
+                    let mut out = CallToolResult::default();
+                    out.result_type = helper.result_type;
+                    out.meta = helper.meta;
+                    Ok(out)
+                }
+                _ => Err(original_err),
+            }
+        }
+    }
+}
+
+/// Polls a SEP-2663 task to a terminal state, fulfilling opted-in elicitation
+/// rounds via `tasks/update` and cancelling the task best-effort whenever this
+/// host walks away from it.
+#[allow(clippy::too_many_arguments)]
+async fn await_task_inner(
+    server_id: &str,
+    tool_name: &str,
     peer: &Peer<RoleClient>,
     created: CreateTaskResult,
     tasks: Option<&McpTasksConfig>,
     cancellation: &CancellationToken,
-) -> Result<CallToolResult, BoxError> {
+    request_timeout: Duration,
+    elicitation: Option<&super::interaction::ElicitationDispatcher>,
+) -> Result<TaskOutcome, BoxError> {
     let task_id = created.task.task_id.clone();
     let mut cleanup = TaskCleanup {
         peer: peer.clone(),
@@ -156,9 +299,8 @@ async fn await_task(
         cleanup.armed = false;
         cancel_task(peer, &task_id).await;
         return Err(format!(
-            "MCP tool {} returned a task handle, but the tasks extension is not enabled \
-             for server {}",
-            route.name, route.server_id
+            "MCP tool {tool_name} returned a task handle, but the tasks extension is not enabled \
+             for server {server_id}"
         )
         .into());
     };
@@ -166,6 +308,8 @@ async fn await_task(
     let max_wait = tasks.max_wait();
     let deadline = Instant::now() + max_wait;
     let mut interval = task_poll_interval(created.task.poll_interval_ms);
+    let mut answered_keys = BTreeSet::new();
+    let mut input_rounds = 0usize;
     loop {
         let poll = tokio::select! {
             biased;
@@ -185,8 +329,7 @@ async fn await_task(
                 cleanup.armed = false;
                 cancel_task(peer, &task_id).await;
                 return Err(format!(
-                    "MCP tool {} task {task_id} did not finish within {}s",
-                    route.name,
+                    "MCP tool {tool_name} task {task_id} did not finish within {}s",
                     max_wait.as_secs()
                 )
                 .into());
@@ -199,41 +342,128 @@ async fn await_task(
                 cleanup.armed = false;
                 // The payload mirrors the result of the original request, so it
                 // deserializes as the `tools/call` result it stands in for.
-                return serde_json::from_value(Json::Object(result)).map_err(|err| {
-                    format!(
-                        "MCP tool {} returned an unreadable task result: {err}",
-                        route.name
-                    )
-                    .into()
-                });
+                let call_result = decode_task_call_tool_result(result).map_err(|err| {
+                    format!("MCP tool {tool_name} returned an unreadable task result: {err}")
+                })?;
+                return Ok(TaskOutcome::Complete(call_result));
             }
             TaskPayload::Failed { error } => {
                 cleanup.armed = false;
                 return Err(format!(
-                    "MCP tool {} task {task_id} failed: {}",
-                    route.name,
+                    "MCP tool {tool_name} task {task_id} failed: {}",
                     Json::Object(error)
                 )
                 .into());
             }
             TaskPayload::Cancelled => {
                 cleanup.armed = false;
-                return Err(format!("MCP tool {} task {task_id} was cancelled", route.name).into());
+                return Err(format!("MCP tool {tool_name} task {task_id} was cancelled").into());
             }
             TaskPayload::InputRequired { input_requests } => {
-                cleanup.armed = false;
-                // Same reasoning as the MRTR round above: nothing here can answer a
-                // sampling, elicitation, or roots request.
-                cancel_task(peer, &task_id).await;
-                return Ok(unsupported_input_error(
-                    route,
-                    input_requests.keys().map(String::as_str),
-                ));
+                // SEP-2663 `tasks/update` is eventually consistent: a subsequent
+                // `tasks/get` may still list keys we already answered.
+                let pending: Vec<(&String, &rmcp::model::InputRequest)> = input_requests
+                    .iter()
+                    .filter(|(key, _)| !answered_keys.contains(key.as_str()))
+                    .collect();
+                if pending.is_empty() {
+                    continue;
+                }
+                input_rounds += 1;
+                if input_rounds > DEFAULT_MRTR_MAX_ROUNDS {
+                    cleanup.armed = false;
+                    cancel_task(peer, &task_id).await;
+                    return Err(format!(
+                        "MCP tool {tool_name} task {task_id} did not complete within \
+                         {DEFAULT_MRTR_MAX_ROUNDS} input_required rounds"
+                    )
+                    .into());
+                }
+                // Validate the entire round before opening any application prompt.
+                let Some(dispatcher) = elicitation.filter(|_| {
+                    pending
+                        .iter()
+                        .all(|(_, req)| matches!(req, rmcp::model::InputRequest::Elicitation(_)))
+                }) else {
+                    cleanup.armed = false;
+                    cancel_task(peer, &task_id).await;
+                    return Ok(TaskOutcome::UnsupportedInput(
+                        pending.into_iter().map(|(key, _)| key.clone()).collect(),
+                    ));
+                };
+                let mut responses = BTreeMap::new();
+                for (key, request) in &pending {
+                    let rmcp::model::InputRequest::Elicitation(request) = request else {
+                        unreachable!()
+                    };
+                    let elicited = tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => {
+                            cleanup.armed = false;
+                            cancel_task(peer, &task_id).await;
+                            return Err("MCP task cancelled".into());
+                        }
+                        res = tokio::time::timeout_at(
+                            deadline,
+                            dispatcher.elicit(request.params.clone(), cancellation),
+                        ) => res,
+                    };
+                    let response = match elicited {
+                        Ok(Ok(response)) => response,
+                        Ok(Err(err)) => {
+                            cleanup.armed = false;
+                            cancel_task(peer, &task_id).await;
+                            return Err(err);
+                        }
+                        Err(_) => {
+                            cleanup.armed = false;
+                            cancel_task(peer, &task_id).await;
+                            return Err(format!(
+                                "MCP tool {tool_name} task {task_id} did not finish within {}s",
+                                max_wait.as_secs()
+                            )
+                            .into());
+                        }
+                    };
+                    responses.insert((*key).clone(), serde_json::to_value(response)?);
+                }
+                let update_deadline = deadline.min(Instant::now() + request_timeout);
+                let updated = tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => {
+                        cleanup.armed = false;
+                        cancel_task(peer, &task_id).await;
+                        return Err("MCP task cancelled".into());
+                    }
+                    res = tokio::time::timeout_at(
+                        update_deadline,
+                        peer.update_task(UpdateTaskParams::new(task_id.clone(), responses)),
+                    ) => res,
+                };
+                match updated {
+                    Ok(Ok(())) => {
+                        for (key, _) in pending {
+                            answered_keys.insert(key.clone());
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        cleanup.armed = false;
+                        cancel_task(peer, &task_id).await;
+                        return Err(err.into());
+                    }
+                    Err(_) => {
+                        cleanup.armed = false;
+                        cancel_task(peer, &task_id).await;
+                        return Err(format!(
+                            "MCP tool {tool_name} task {task_id} update timed out"
+                        )
+                        .into());
+                    }
+                }
             }
             _ => {
                 return Err(format!(
-                    "MCP tool {} task {task_id} reported an unsupported status",
-                    route.name
+                    "MCP tool {tool_name} task {task_id} reported an unsupported status"
                 )
                 .into());
             }

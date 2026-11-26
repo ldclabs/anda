@@ -794,3 +794,889 @@ async fn sign_out_releases_credentials_before_waiting_for_connection_locks() {
     drop(refresh);
     task.await.unwrap().unwrap();
 }
+
+#[test]
+fn sep_2243_standard_request_headers_are_rejected_as_custom_headers() {
+    for reserved in [
+        "Mcp-Method",
+        "mcp-name",
+        "Mcp-Param-Path",
+        "MCP-PARAM-QUERY",
+    ] {
+        let mut config = McpServerConfig::streamable_http("test", "https://example.com/mcp");
+        if let McpTransportConfig::StreamableHttp(http) = &mut config.transport {
+            http.headers.insert(reserved.into(), "spoofed".into());
+        }
+        assert!(
+            config.validate().is_err(),
+            "expected reserved header {reserved} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn oauth_authorization_code_validation_and_secret_redaction() {
+    let mut cfg = OAuthAuthorizationCodeConfig::new("http://127.0.0.1:8080/callback");
+    cfg.client_secret = Some("secret-without-id".into());
+    assert!(cfg.validate().is_err());
+
+    cfg.client_id = Some("confidential-client".into());
+    assert!(cfg.validate().is_ok());
+    let rendered = format!("{cfg:?}");
+    assert!(!rendered.contains("secret-without-id"), "{rendered}");
+    assert!(rendered.contains("[REDACTED]"), "{rendered}");
+
+    // CIMD URL must be HTTPS with a non-root path and no userinfo/fragment.
+    for bad in [
+        "http://example.com/client.json",
+        "https://example.com/",
+        "https://example.com",
+        "https://user@example.com/client.json",
+        "https://example.com/client.json#frag",
+    ] {
+        let mut cimd = OAuthAuthorizationCodeConfig::new("http://127.0.0.1:8080/callback");
+        cimd.client_metadata_url = Some(bad.into());
+        assert!(cimd.validate().is_err(), "expected {bad} to be rejected");
+    }
+    let mut good_cimd = OAuthAuthorizationCodeConfig::new("http://127.0.0.1:8080/callback");
+    good_cimd.client_metadata_url = Some("https://client.example.com/oauth/client.json".into());
+    good_cimd.application_type = Some("web".into());
+    assert!(good_cimd.validate().is_ok());
+}
+
+#[tokio::test]
+async fn skills_only_server_and_directory_read_verify_manifests_and_digests() {
+    use rmcp::model::{SkillFrontmatter, SkillResource, SkillResources, sha256_digest};
+
+    let skill_md_bytes = b"---\nname: billing\ndescription: Issue invoices\n---\nBody\n";
+    let blob_bytes = b"\xfb\xff\xfehello";
+    let blob_b64 = "+//+aGVsbG8=".to_string();
+
+    #[derive(Clone)]
+    struct SkillState {
+        tamper_blob: Arc<AtomicBool>,
+        skill_md: Vec<u8>,
+        blob_b64: String,
+        blob_digest: String,
+        blob_size: u64,
+    }
+
+    async fn handle(
+        State(state): State<SkillState>,
+        HttpJson(request): HttpJson<Json>,
+    ) -> axum::response::Response {
+        let id = request["id"].clone();
+        match request["method"].as_str().unwrap_or("") {
+            "server/discover" => HttpJson(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "resultType": "complete",
+                    "supportedVersions": ["2026-07-28"],
+                    "capabilities": {
+                        "resources": {},
+                        "extensions": {
+                            "io.modelcontextprotocol/skills": { "directoryRead": true }
+                        }
+                    },
+                    "ttlMs": 0,
+                    "cacheScope": "private",
+                    "_meta": {
+                        "io.modelcontextprotocol/serverInfo": { "name": "skills-only", "version": "1.0" }
+                    }
+                }
+            }))
+            .into_response(),
+            // rmcp 3.11 rejects unadvertised capability methods with -32601 by default.
+            "tools/list" => HttpJson(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": "Method not found" }
+            }))
+            .into_response(),
+            "skills/list" => HttpJson(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "resultType": "complete",
+                    "skills": [
+                        {
+                            "uri": "skill://acme/billing/SKILL.md",
+                            "frontmatter": { "name": "billing", "description": "Issue invoices" },
+                            "resources": [
+                                {
+                                    "uri": "skill://acme/billing/SKILL.md",
+                                    "digest": sha256_digest(&state.skill_md),
+                                    "size": state.skill_md.len()
+                                },
+                                {
+                                    "uri": "skill://acme/billing/helper.bin",
+                                    "digest": state.blob_digest,
+                                    "size": state.blob_size
+                                }
+                            ]
+                        },
+                        {
+                            "uri": "skill://acme/live/SKILL.md",
+                            "frontmatter": { "name": "live", "description": "Dynamic skill" },
+                            "resources": "dynamic"
+                        }
+                    ]
+                }
+            }))
+            .into_response(),
+            "skills/get" => {
+                let uri = request["params"]["uri"].as_str().unwrap_or("");
+                HttpJson(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "resultType": "complete",
+                        "skill": {
+                            "uri": uri,
+                            "frontmatter": { "name": "billing", "description": "Issue invoices" },
+                            "resources": [
+                                {
+                                    "uri": "skill://acme/billing/SKILL.md",
+                                    "digest": sha256_digest(&state.skill_md),
+                                    "size": state.skill_md.len()
+                                },
+                                {
+                                    "uri": "skill://acme/billing/helper.bin",
+                                    "digest": state.blob_digest,
+                                    "size": state.blob_size
+                                }
+                            ]
+                        }
+                    }
+                }))
+                .into_response()
+            }
+            "resources/directory/read" => {
+                let cursor = request["params"].get("cursor").and_then(Json::as_str);
+                if cursor.is_none() {
+                    HttpJson(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "resultType": "complete",
+                            "resources": [
+                                { "uri": "skill://acme/billing/SKILL.md", "name": "SKILL.md", "mimeType": "text/markdown" }
+                            ],
+                            "nextCursor": "page2"
+                        }
+                    }))
+                    .into_response()
+                } else {
+                    HttpJson(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "resultType": "complete",
+                            "resources": [
+                                { "uri": "skill://acme/billing/references/", "name": "references", "mimeType": "inode/directory" }
+                            ]
+                        }
+                    }))
+                    .into_response()
+                }
+            }
+            "resources/read" => {
+                let uri = request["params"]["uri"].as_str().unwrap_or("");
+                match uri {
+                    "skill://acme/billing/SKILL.md" => HttpJson(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "resultType": "complete",
+                            "contents": [{
+                                "uri": uri,
+                                "mimeType": "text/markdown",
+                                "text": String::from_utf8_lossy(&state.skill_md)
+                            }]
+                        }
+                    }))
+                    .into_response(),
+                    "skill://acme/billing/helper.bin" => {
+                        let blob = if state.tamper_blob.load(Ordering::SeqCst) {
+                            "+//+d29ybGQ=".to_string()
+                        } else {
+                            state.blob_b64.clone()
+                        };
+                        HttpJson(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "resultType": "complete",
+                                "contents": [{ "uri": uri, "blob": blob }]
+                            }
+                        }))
+                        .into_response()
+                    }
+                    "skill://acme/live/notes.md" => HttpJson(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "resultType": "complete",
+                            "contents": [{ "uri": uri, "text": "live notes" }]
+                        }
+                    }))
+                    .into_response(),
+                    _ => HttpJson(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32002, "message": "not found" }
+                    }))
+                    .into_response(),
+                }
+            }
+            _ => HttpJson(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": "Method not found" }
+            }))
+            .into_response(),
+        }
+    }
+
+    let tamper_blob = Arc::new(AtomicBool::new(false));
+    let state = SkillState {
+        tamper_blob: tamper_blob.clone(),
+        skill_md: skill_md_bytes.to_vec(),
+        blob_b64,
+        blob_digest: sha256_digest(blob_bytes),
+        blob_size: blob_bytes.len() as u64,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let app = Router::new().route("/mcp", post(handle)).with_state(state);
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // Skills-only server reaches Ready despite -32601 on tools/list.
+    let mut config = McpServerConfig::streamable_http("skills", &url);
+    config.lifecycle = McpLifecycle::Discover;
+    config.resources = true;
+    let provider = McpToolProvider::new(vec![config]).unwrap();
+    provider.refresh_server("skills").await.unwrap();
+    assert_eq!(
+        provider.server_statuses().await["skills"],
+        McpServerStatus::Ready
+    );
+    assert!(provider.routes().is_empty());
+
+    // Opt-in gate rejects skills APIs when `config.skills == false`.
+    assert!(
+        provider
+            .list_skills("skills", CancellationToken::new())
+            .await
+            .is_err()
+    );
+
+    // Enable skills and re-register.
+    provider.remove_server("skills");
+    let mut enabled = McpServerConfig::streamable_http("skills", &url);
+    enabled.lifecycle = McpLifecycle::Discover;
+    enabled.resources = true;
+    enabled.skills = true;
+    provider.add_server(enabled).await.unwrap();
+
+    let skills = provider
+        .list_skills("skills", CancellationToken::new())
+        .await
+        .unwrap()
+        .expect("server advertises skills");
+    assert_eq!(skills.len(), 2);
+
+    let fetched = provider
+        .get_skill(
+            "skills",
+            "skill://acme/billing/SKILL.md".into(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fetched.skill.name(), "billing");
+
+    // Static manifest text & blob reads verify SHA-256 + size.
+    let md = provider
+        .read_skill_resource(
+            "skills",
+            &fetched.skill,
+            "skill://acme/billing/SKILL.md".into(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(md, skill_md_bytes);
+
+    let bin = provider
+        .read_skill_resource(
+            "skills",
+            &fetched.skill,
+            "skill://acme/billing/helper.bin".into(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bin, blob_bytes);
+
+    // Tampered bytes fail integrity check.
+    tamper_blob.store(true, Ordering::SeqCst);
+    let err = provider
+        .read_skill_resource(
+            "skills",
+            &fetched.skill,
+            "skill://acme/billing/helper.bin".into(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("digest"), "{err}");
+
+    // Unlisted URI is rejected before contacting the server.
+    assert!(
+        provider
+            .read_skill_resource(
+                "skills",
+                &fetched.skill,
+                "skill://acme/billing/unlisted.md".into(),
+                CancellationToken::new(),
+            )
+            .await
+            .is_err()
+    );
+
+    // Dynamic skill enforces directory containment.
+    let dynamic_skill = &skills[1];
+    let notes = provider
+        .read_skill_resource(
+            "skills",
+            dynamic_skill,
+            "skill://acme/live/notes.md".into(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(notes, b"live notes");
+    assert!(
+        provider
+            .read_skill_resource(
+                "skills",
+                dynamic_skill,
+                "skill://acme/live/../billing/SKILL.md".into(),
+                CancellationToken::new(),
+            )
+            .await
+            .is_err()
+    );
+
+    // `resources/directory/read` paginates children and preserves `is_directory()`.
+    let entries = provider
+        .read_resource_directory(
+            "skills",
+            "skill://acme/billing/".into(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(!entries[0].is_directory());
+    assert!(entries[1].is_directory());
+
+    // A server without the skills extension returns Ok(None).
+    let plain = TestServer::start().await;
+    let mut plain_cfg = plain.config();
+    plain_cfg.skills = true;
+    let plain_provider = McpToolProvider::new(vec![plain_cfg]).unwrap();
+    assert!(
+        plain_provider
+            .list_skills("test", CancellationToken::new())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Keep unused imports exercised cleanly.
+    let _ = (
+        SkillFrontmatter::new("a", "b"),
+        SkillResource::from_bytes("skill://a/SKILL.md", b"x"),
+        SkillResources::Dynamic,
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn task_elicitation_update_contentless_result_and_resource_mrtr() {
+    #[derive(Clone, Default)]
+    struct TaskMrtrState {
+        polls: Arc<AtomicUsize>,
+        updates: Arc<SyncMutex<Vec<Json>>>,
+        cancels: Arc<AtomicUsize>,
+        unsupported_task: Arc<AtomicBool>,
+        resource_rounds: Arc<AtomicUsize>,
+    }
+
+    async fn handle(
+        State(state): State<TaskMrtrState>,
+        HttpJson(request): HttpJson<Json>,
+    ) -> axum::response::Response {
+        let id = request["id"].clone();
+        let result = match request["method"].as_str().unwrap_or("") {
+            "server/discover" => json!({
+                "resultType": "complete",
+                "supportedVersions": ["2026-07-28"],
+                "capabilities": {
+                    "tools": {},
+                    "resources": {},
+                    "extensions": { "io.modelcontextprotocol/tasks": {} }
+                },
+                "ttlMs": 0,
+                "cacheScope": "private"
+            }),
+            "tools/list" => json!({
+                "resultType": "complete",
+                "ttlMs": 0,
+                "cacheScope": "private",
+                "tools": [
+                    {"name": "job", "inputSchema": {"type": "object"}},
+                    {"name": "step_tool", "inputSchema": {"type": "object"}}
+                ]
+            }),
+            "tools/call" => {
+                let name = request["params"]["name"].as_str().unwrap_or("");
+                if name == "step_tool" {
+                    if request["params"]["requestState"].is_null() {
+                        json!({"resultType": "input_required", "requestState": "s1"})
+                    } else {
+                        json!({"resultType": "complete", "content": [{"type": "text", "text": "stepped"}], "isError": false})
+                    }
+                } else {
+                    json!({
+                        "resultType": "task",
+                        "taskId": "task-elicit",
+                        "status": "working",
+                        "createdAt": "2026-07-28T00:00:00Z",
+                        "lastUpdatedAt": "2026-07-28T00:00:00Z",
+                        "ttlMs": null,
+                        "pollIntervalMs": 10
+                    })
+                }
+            }
+            "tasks/get" => {
+                let poll = state.polls.fetch_add(1, Ordering::SeqCst) + 1;
+                if state.unsupported_task.load(Ordering::SeqCst) {
+                    json!({
+                        "resultType": "complete",
+                        "taskId": "task-elicit",
+                        "status": "input_required",
+                        "createdAt": "2026-07-28T00:00:00Z",
+                        "lastUpdatedAt": "2026-07-28T00:00:01Z",
+                        "ttlMs": null,
+                        "pollIntervalMs": 10,
+                        "inputRequests": {
+                            "sample": {
+                                "method": "sampling/createMessage",
+                                "params": {
+                                    "messages": [{"role": "user", "content": {"type": "text", "text": "hi"}}],
+                                    "maxTokens": 10
+                                }
+                            }
+                        }
+                    })
+                } else if poll <= 2 {
+                    // Return the same input_required key on two consecutive polls to
+                    // verify eventual-consistency deduplication (prompt only once).
+                    json!({
+                        "resultType": "complete",
+                        "taskId": "task-elicit",
+                        "status": "input_required",
+                        "createdAt": "2026-07-28T00:00:00Z",
+                        "lastUpdatedAt": "2026-07-28T00:00:01Z",
+                        "ttlMs": null,
+                        "pollIntervalMs": 10,
+                        "inputRequests": {
+                            "confirm": {
+                                "method": "elicitation/create",
+                                "params": {
+                                    "mode": "form",
+                                    "message": "Confirm job",
+                                    "requestedSchema": {
+                                        "type": "object",
+                                        "properties": { "ok": { "type": "boolean" } }
+                                    }
+                                }
+                            }
+                        }
+                    })
+                } else {
+                    // Contentless complete result (rmcp 3.11 PR #1434).
+                    json!({
+                        "resultType": "complete",
+                        "taskId": "task-elicit",
+                        "status": "completed",
+                        "createdAt": "2026-07-28T00:00:00Z",
+                        "lastUpdatedAt": "2026-07-28T00:00:02Z",
+                        "ttlMs": null,
+                        "result": { "resultType": "complete" }
+                    })
+                }
+            }
+            "tasks/update" => {
+                state.updates.lock().push(request["params"].clone());
+                json!({"resultType": "complete"})
+            }
+            "tasks/cancel" => {
+                state.cancels.fetch_add(1, Ordering::SeqCst);
+                json!({"resultType": "complete"})
+            }
+            "resources/read" => {
+                let round = state.resource_rounds.fetch_add(1, Ordering::SeqCst);
+                if round == 0 {
+                    json!({"resultType": "input_required", "requestState": "r1"})
+                } else if request["params"]["inputResponses"].is_null() {
+                    json!({
+                        "resultType": "input_required",
+                        "requestState": "r2",
+                        "inputRequests": {
+                            "token": {
+                                "method": "elicitation/create",
+                                "params": {
+                                    "mode": "form",
+                                    "message": "Provide token",
+                                    "requestedSchema": {
+                                        "type": "object",
+                                        "properties": { "answer": { "type": "string" } }
+                                    }
+                                }
+                            }
+                        }
+                    })
+                } else {
+                    json!({
+                        "resultType": "complete",
+                        "contents": [{"uri": "test://secret", "text": "unlocked"}]
+                    })
+                }
+            }
+            _ => json!({}),
+        };
+        HttpJson(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+    }
+
+    struct CountingHandler {
+        calls: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl McpElicitationHandler for CountingHandler {
+        fn capabilities(&self) -> rmcp::model::ElicitationCapability {
+            rmcp::model::ElicitationCapability::new()
+                .with_form(rmcp::model::FormElicitationCapability::default())
+        }
+        async fn elicit(
+            &self,
+            _server_id: &str,
+            _request: rmcp::model::ElicitRequestParams,
+            _cancellation: CancellationToken,
+        ) -> Result<rmcp::model::ElicitResult, BoxError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(
+                rmcp::model::ElicitResult::new(rmcp::model::ElicitationAction::Accept)
+                    .with_content(json!({"ok": true})),
+            )
+        }
+    }
+
+    let state = TaskMrtrState::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route("/mcp", post(handle))
+        .with_state(state.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let handler = Arc::new(CountingHandler {
+        calls: AtomicUsize::new(0),
+    });
+    let mut cfg = McpServerConfig::streamable_http("worker", &url);
+    cfg.lifecycle = McpLifecycle::Discover;
+    cfg.tasks = Some(McpTasksConfig::default());
+    cfg.elicitation = true;
+    cfg.resources = true;
+    let provider = McpToolProvider::builder()
+        .server(cfg)
+        .elicitation_handler(handler.clone())
+        .build()
+        .unwrap();
+    provider.refresh_server("worker").await.unwrap();
+
+    // 1. In-task elicitation calls `tasks/update` once despite duplicate poll, and accepts contentless result.
+    let job_route = provider
+        .routes()
+        .into_iter()
+        .find(|r| r.remote_name == "job")
+        .unwrap();
+    let output = provider
+        .call_route(
+            job_route.clone(),
+            ToolInput::new(job_route.name.clone(), json!({})),
+        )
+        .await
+        .unwrap();
+    assert_ne!(output.is_error, Some(true));
+    assert_eq!(handler.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(state.updates.lock().len(), 1);
+    assert_eq!(state.updates.lock()[0]["taskId"], "task-elicit");
+
+    // 2. Unsupported in-task input (sampling) cancels the task and returns a tool-level error.
+    state.unsupported_task.store(true, Ordering::SeqCst);
+    let output = provider
+        .call_route(
+            job_route.clone(),
+            ToolInput::new(job_route.name.clone(), json!({})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.is_error, Some(true));
+    assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
+
+    // 3. `call_server_tool` drives state-only MRTR rounds cleanly.
+    let stepped = provider
+        .call_server_tool("worker", "step_tool", Map::new(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(stepped.is_error, Some(false));
+
+    // 4. `resources/read` drives both state-only and opted-in elicitation MRTR rounds.
+    let res = provider
+        .read_resource("worker", "test://secret".into(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(res.contents.len(), 1);
+    assert_eq!(handler.calls.load(Ordering::SeqCst), 2);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn oauth_cimd_reactive_step_up_and_rejection_callback() {
+    use axum::routing::get;
+    use rmcp::transport::CredentialStore as _;
+
+    #[derive(Clone, Default)]
+    struct OAuthServerState {
+        dcr_calls: Arc<AtomicUsize>,
+    }
+
+    let state = OAuthServerState::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let base_for_prm = base.clone();
+    let base_for_as = base.clone();
+
+    let app = Router::new()
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(move || {
+                let base = base_for_prm.clone();
+                async move {
+                    HttpJson(json!({
+                        "resource": format!("{base}/mcp"),
+                        "authorization_servers": [base],
+                        "scopes_supported": ["mcp:read"]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(move || {
+                let base = base_for_as.clone();
+                async move {
+                    HttpJson(json!({
+                        "issuer": base,
+                        "authorization_endpoint": format!("{base}/authorize"),
+                        "token_endpoint": format!("{base}/token"),
+                        "registration_endpoint": format!("{base}/register"),
+                        "response_types_supported": ["code"],
+                        "code_challenge_methods_supported": ["S256"],
+                        "scopes_supported": ["mcp:read", "mcp:write", "offline_access"],
+                        "client_id_metadata_document_supported": true
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/register",
+            post(|State(state): State<OAuthServerState>| async move {
+                state.dcr_calls.fetch_add(1, Ordering::SeqCst);
+                HttpJson(json!({"client_id": "dcr-client"}))
+            }),
+        )
+        .route(
+            "/mcp",
+            post(|HttpJson(request): HttpJson<Json>| async move {
+                if request["method"] == "tools/call" {
+                    return (
+                        axum::http::StatusCode::FORBIDDEN,
+                        [(
+                            "www-authenticate",
+                            r#"Bearer error="insufficient_scope", scope="mcp:write""#,
+                        )],
+                        "insufficient scope",
+                    )
+                        .into_response();
+                }
+                let id = request["id"].clone();
+                let result = match request["method"].as_str().unwrap_or("") {
+                    "server/discover" => json!({
+                        "resultType": "complete",
+                        "supportedVersions": ["2026-07-28"],
+                        "capabilities": { "tools": {} },
+                        "ttlMs": 0,
+                        "cacheScope": "private"
+                    }),
+                    "tools/list" => json!({
+                        "resultType": "complete",
+                        "ttlMs": 0,
+                        "cacheScope": "private",
+                        "tools": [{"name": "write_file", "inputSchema": {"type": "object"}}]
+                    }),
+                    _ => json!({}),
+                };
+                HttpJson(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+            }),
+        )
+        .with_state(state.clone());
+
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // 1. discover_http_oauth surfaces SEP-991 CIMD support.
+    let meta = McpToolProvider::discover_http_oauth(&format!("{base}/mcp"))
+        .await
+        .unwrap()
+        .expect("OAuth metadata discovered");
+    assert!(meta.registration_supported);
+    assert!(meta.client_id_metadata_document_supported);
+
+    // 2. CIMD takes priority over DCR, and step-up challenge accumulates prior granted_scopes + offline_access.
+    let store = Arc::new(InMemoryMcpCredentialStore::new());
+    store
+        .save(
+            "gh",
+            StoredCredentials::new("old-client".into(), None, vec!["mcp:read".into()], None),
+        )
+        .await
+        .unwrap();
+
+    let mut cfg = McpServerConfig::streamable_http("gh", format!("{base}/mcp"));
+    if let McpTransportConfig::StreamableHttp(http) = &mut cfg.transport {
+        let mut ac = OAuthAuthorizationCodeConfig::new("http://127.0.0.1:8080/callback");
+        ac.client_metadata_url = Some("https://client.example.com/oauth/metadata.json".into());
+        http.auth = Some(McpOAuthConfig::AuthorizationCode(ac));
+    }
+    let provider = McpToolProvider::builder()
+        .server(cfg)
+        .credential_store(store.clone())
+        .build()
+        .unwrap();
+
+    let auth_url = provider
+        .begin_authorization_with_challenge(
+            "gh",
+            Some(r#"Bearer error="insufficient_scope", scope="mcp:write""#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(state.dcr_calls.load(Ordering::SeqCst), 0);
+    let parsed = reqwest::Url::parse(&auth_url).unwrap();
+    let params: HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+    assert_eq!(
+        params.get("client_id").map(String::as_str),
+        Some("https://client.example.com/oauth/metadata.json")
+    );
+    let requested_scopes: Vec<&str> = params
+        .get("scope")
+        .expect("scope query param")
+        .split_whitespace()
+        .collect();
+    assert!(
+        requested_scopes.contains(&"mcp:read"),
+        "{requested_scopes:?}"
+    );
+    assert!(
+        requested_scopes.contains(&"mcp:write"),
+        "{requested_scopes:?}"
+    );
+    assert!(
+        requested_scopes.contains(&"offline_access"),
+        "{requested_scopes:?}"
+    );
+
+    // 3. Tool-call 403 insufficient_scope records `last_auth_challenge` and exposes `required_scope`.
+    let mut plain_cfg = McpServerConfig::streamable_http("stepup", format!("{base}/mcp"));
+    plain_cfg.lifecycle = McpLifecycle::Discover;
+    let step_provider = McpToolProvider::new(vec![plain_cfg]).unwrap();
+    step_provider.refresh_server("stepup").await.unwrap();
+    let route = step_provider.routes().remove(0);
+    let output = step_provider
+        .call_route(route.clone(), ToolInput::new(route.name, json!({})))
+        .await
+        .unwrap();
+    assert_eq!(output.is_error, Some(true));
+    assert_eq!(output.output["error"]["code"], "authorization_required");
+    assert_eq!(output.output["error"]["required_scope"], "mcp:write");
+    assert!(
+        step_provider
+            .last_auth_challenge("stepup")
+            .unwrap()
+            .contains("insufficient_scope")
+    );
+
+    // 4. ScopedCredentialStore forwards `on_refresh_token_rejected` and maps errors to CredentialStoreError.
+    struct RejectTrackingStore {
+        rejected: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl McpCredentialStore for RejectTrackingStore {
+        async fn load(&self, _id: &str) -> Result<Option<StoredCredentials>, BoxError> {
+            Err("backend offline".into())
+        }
+        async fn save(&self, _id: &str, _c: StoredCredentials) -> Result<(), BoxError> {
+            Ok(())
+        }
+        async fn clear(&self, _id: &str) -> Result<(), BoxError> {
+            Ok(())
+        }
+        async fn on_refresh_token_rejected(
+            &self,
+            _id: &str,
+            _credentials: &StoredCredentials,
+        ) -> Result<(), BoxError> {
+            self.rejected.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    let tracking = Arc::new(RejectTrackingStore {
+        rejected: AtomicUsize::new(0),
+    });
+    let scoped = ScopedCredentialStore {
+        server_id: "gh".into(),
+        inner: tracking.clone(),
+    };
+    let creds = StoredCredentials::new("cid".into(), None, vec![], None);
+    scoped.on_refresh_token_rejected(&creds).await.unwrap();
+    assert_eq!(tracking.rejected.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        scoped.load().await.unwrap_err(),
+        rmcp::transport::AuthError::CredentialStoreError(_)
+    ));
+
+    server.abort();
+}

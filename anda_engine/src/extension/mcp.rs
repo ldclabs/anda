@@ -20,13 +20,21 @@
 //!
 //! Two `2026-07-28` response shapes replace what used to be a plain result:
 //!
-//! - MRTR (SEP-2322) `input_required` rounds. Standard elicitation is opt-in via
-//!   an application handler. Sampling, Roots, and other disabled inputs produce
-//!   tool-level errors; state-only rounds are echoed back and bounded.
+//! - MRTR (SEP-2322) `input_required` rounds for `tools/call` and
+//!   `resources/read`. Standard elicitation is opt-in via an application
+//!   handler. Sampling, Roots, and other disabled inputs produce errors;
+//!   state-only rounds are echoed back and bounded.
 //! - Tasks (SEP-2663). Opt in per server with [`McpTasksConfig`]; the provider
-//!   then polls `tasks/get` until the task finishes, so a long-running tool no
-//!   longer has to hold its response open. Without the opt-in the extension is
-//!   not declared and servers must answer inline.
+//!   then polls `tasks/get` until the task finishes, answering opted-in
+//!   elicitation requests via `tasks/update`, so a long-running tool no longer
+//!   has to hold its response open. Without the opt-in the extension is not
+//!   declared and servers must answer inline.
+//!
+//! Opt-in resources ([`McpServerConfig::resources`]) expose `resources/list`,
+//! `resources/templates/list`, `resources/directory/read`, and MRTR-capable
+//! `resources/read`. Opt-in MCP Skills ([`McpServerConfig::skills`], SEP-2640)
+//! expose `skills/list`, `skills/get`, and manifest/digest-verified skill file
+//! reads.
 //!
 //! # Authentication
 //!
@@ -36,11 +44,15 @@
 //!
 //! - [`McpOAuthConfig::ClientCredentials`] — headless server-to-server auth,
 //!   obtained automatically when a session is established.
-//! - [`McpOAuthConfig::AuthorizationCode`] — interactive, browser-based auth.
-//!   As a library, this module only drives the protocol: it returns the
-//!   authorization URL from [`McpToolProvider::begin_authorization`] and
-//!   consumes the redirect via [`McpToolProvider::complete_authorization`]. The
-//!   consuming application owns the browser, the redirect callback, and — via
+//! - [`McpOAuthConfig::AuthorizationCode`] — interactive, browser-based auth
+//!   supporting pre-registered public or confidential clients, Client ID
+//!   Metadata Documents (SEP-991), and RFC 7591 dynamic client registration,
+//!   plus reactive `WWW-Authenticate` discovery and cumulative step-up scopes
+//!   (SEP-2350). As a library, this module only drives the protocol: it returns
+//!   the authorization URL from [`McpToolProvider::begin_authorization`] (or
+//!   [`McpToolProvider::begin_authorization_with_challenge`]) and consumes the
+//!   redirect via [`McpToolProvider::complete_authorization`]. The consuming
+//!   application owns the browser, the redirect callback, and — via
 //!   [`McpCredentialStore`] — where tokens are persisted.
 //!
 //! The browser does not have to run on the machine hosting the engine. On a
@@ -142,6 +154,7 @@ mod interaction;
 mod policy;
 mod presentation;
 mod resources;
+mod skills;
 pub use interaction::McpElicitationHandler;
 
 use catalog::{DirtyGuard, Registration, Snapshot, collect_pages};
@@ -161,11 +174,15 @@ pub use events::{
 pub use router::McpToolRoute;
 pub use session::{McpStdioTransport, McpStreamableHttpTransport, McpTransportConfig};
 
-use auth::{ScopedCredentialStore, authorization_required_hint, is_authorization_error};
+use auth::{
+    ScopedCredentialStore, authorization_required_hint, extract_auth_challenge,
+    extract_required_scope, is_authorization_error,
+};
 use events::{EventRouter, EventTap};
 use router::{
-    DEFAULT_TASK_MAX_WAIT_SECS, MAX_LOCAL_NAME_ATTEMPTS, MAX_TASK_MAX_WAIT_SECS, call_tool_rounds,
-    mcp_result_to_tool_output, sanitize_name_part, shorten_with_hash,
+    DEFAULT_TASK_MAX_WAIT_SECS, MAX_LOCAL_NAME_ATTEMPTS, MAX_TASK_MAX_WAIT_SECS,
+    call_server_tool_rounds, call_tool_rounds, mcp_result_to_tool_output, sanitize_name_part,
+    shorten_with_hash,
 };
 use session::{
     AndaMcpClient, DISCOVERY_PROBE_TIMEOUT, McpSession, SUBSCRIPTION_ACK_TIMEOUT,
@@ -373,6 +390,9 @@ impl McpToolProvider {
             result = self.fetch_registration_snapshot(config.clone(), clear_dirty) => result,
         };
         if let Err(err) = &result {
+            if let Some(challenge) = extract_auth_challenge(err.as_ref()) {
+                *config.last_auth_challenge.lock() = Some(challenge);
+            }
             *config.status.lock() = if is_authorization_error(err.as_ref()) {
                 McpServerStatus::AuthorizationRequired
             } else {
@@ -408,13 +428,32 @@ impl McpToolProvider {
         if metadata_bytes > config.limits.server_metadata_bytes {
             return Err("MCP server metadata limit exceeded".into());
         }
+        // Servers that only advertise resources, skills, or events may reject
+        // `tools/list` with -32601 when `capabilities.tools` is omitted.
+        let declares_tools = peer
+            .peer_info()
+            .is_some_and(|info| info.capabilities.tools.is_some());
         let tools = tokio::time::timeout(
             Duration::from_secs(config.timeouts.list_secs),
             collect_pages(&config.limits, |params| {
                 let peer = peer.clone();
+                let is_first_page = params.is_none();
                 async move {
-                    let page = http_client::retry_read(|| peer.list_tools(params.clone())).await?;
-                    Ok((page.tools, page.next_cursor))
+                    match http_client::retry_read(|| peer.list_tools(params.clone())).await {
+                        Ok(page) => Ok((page.tools, page.next_cursor)),
+                        Err(err)
+                            if is_first_page
+                                && !declares_tools
+                                && matches!(
+                                    err.downcast_ref::<rmcp::service::ServiceError>(),
+                                    Some(rmcp::service::ServiceError::McpError(mcp_err))
+                                        if mcp_err.code == rmcp::model::ErrorCode::METHOD_NOT_FOUND
+                                ) =>
+                        {
+                            Ok((Vec::new(), None))
+                        }
+                        Err(err) => Err(err),
+                    }
                 }
             }),
         )
@@ -585,7 +624,13 @@ impl McpToolProvider {
             }
             Err(err) => Err(err),
         } }).await.map_err(|_| format!("MCP server {} setup timed out", config.id))?;
-        let session = attempt.map_err(|err| authorization_required_hint(config, err))?;
+        let session = attempt.map_err(|err| {
+            if let Some(challenge) = extract_auth_challenge(err.as_ref()) {
+                *config.last_auth_challenge.lock() = Some(challenge);
+            }
+            authorization_required_hint(config, err)
+        })?;
+        *config.last_auth_challenge.lock() = None;
 
         let servers = self.inner.servers.read();
         if !servers
@@ -610,7 +655,7 @@ impl McpToolProvider {
     /// mode when it sends the first message.
     async fn connect(
         &self,
-        config: &McpServerConfig,
+        config: &Registration,
         lifecycle: ClientLifecycleMode,
     ) -> Result<Arc<McpSession>, BoxError> {
         tokio::time::timeout(session::SESSION_SETUP_TIMEOUT, async {
@@ -631,7 +676,7 @@ impl McpToolProvider {
 
     async fn connect_inner(
         &self,
-        config: &McpServerConfig,
+        config: &Registration,
         lifecycle: ClientLifecycleMode,
     ) -> Result<Arc<McpSession>, BoxError> {
         let dirty = Arc::new(AtomicBool::new(true));
@@ -664,8 +709,11 @@ impl McpToolProvider {
                 let (child, (read, write)) =
                     bounded::spawn(stdio.command(), config.limits.message_bytes)?;
                 process = Some(child);
-                let transport =
-                    EventTap::new(AsyncRwTransport::new_client(read, write), events.clone());
+                let transport = EventTap::new(
+                    AsyncRwTransport::new_client(read, write)
+                        .with_max_line_length(config.limits.message_bytes.saturating_add(1)),
+                    events.clone(),
+                );
                 serve_bounded(
                     serve_client_with_lifecycle(handler, transport, lifecycle),
                     probe_timeout,
@@ -678,7 +726,8 @@ impl McpToolProvider {
                         StreamableHttpClientTransport::with_client(
                             http_client::McpHttpClient::new(config.limits.message_bytes)?,
                             http.transport_config()?
-                                .max_sse_event_size(config.limits.message_bytes),
+                                .max_sse_event_size(config.limits.message_bytes)
+                                .max_json_response_size(config.limits.message_bytes),
                         ),
                         events.clone(),
                     );
@@ -702,7 +751,8 @@ impl McpToolProvider {
                                 manager,
                             ),
                             http.base_transport_config()?
-                                .max_sse_event_size(config.limits.message_bytes),
+                                .max_sse_event_size(config.limits.message_bytes)
+                                .max_json_response_size(config.limits.message_bytes),
                         ),
                         events.clone(),
                     );
@@ -712,13 +762,16 @@ impl McpToolProvider {
                     )
                     .await?
                 }
-                Some(McpOAuthConfig::AuthorizationCode(_)) => {
+                Some(McpOAuthConfig::AuthorizationCode(ac)) => {
                     // Interactive: reuse credentials persisted by a prior
                     // begin/complete_authorization; refresh happens on demand.
+                    let challenge = config.last_auth_challenge.lock().clone();
                     let manager = auth::authorize_from_store(
                         &config.id,
                         http.url.as_str(),
+                        ac,
                         self.scoped_store(&config.id),
+                        challenge.as_deref(),
                     )
                     .await?;
                     let transport = EventTap::new(
@@ -728,7 +781,8 @@ impl McpToolProvider {
                                 manager,
                             ),
                             http.base_transport_config()?
-                                .max_sse_event_size(config.limits.message_bytes),
+                                .max_sse_event_size(config.limits.message_bytes)
+                                .max_json_response_size(config.limits.message_bytes),
                         ),
                         events.clone(),
                     );
@@ -822,8 +876,25 @@ impl McpToolProvider {
         auth::discover_http_oauth(url).await
     }
 
+    /// Returns the most recent `WWW-Authenticate` challenge received from
+    /// `server_id` (401 `AuthRequired` or 403 `InsufficientScope`), if any.
+    ///
+    /// Cleared automatically after a successful session establishment,
+    /// [`Self::complete_authorization`], or [`Self::clear_credentials`].
+    pub fn last_auth_challenge(&self, server_id: &str) -> Option<String> {
+        self.server_config(server_id)
+            .ok()
+            .and_then(|config| config.last_auth_challenge.lock().clone())
+    }
+
     /// Starts the interactive OAuth Authorization Code flow for `server_id` and
     /// returns the authorization URL to open in a browser.
+    ///
+    /// If a `WWW-Authenticate` challenge was recorded from a recent 401 or 403
+    /// response on `server_id`, it is automatically used to seed reactive
+    /// metadata discovery and cumulative step-up scope selection (SEP-2350).
+    /// Pass an explicit challenge via [`Self::begin_authorization_with_challenge`]
+    /// to override or suppress the recorded challenge.
     ///
     /// `anda_engine` is a library: it does not open the browser or receive the
     /// redirect. The consuming application presents the URL however it likes
@@ -835,6 +906,19 @@ impl McpToolProvider {
     /// The server must be registered and configured with
     /// [`McpOAuthConfig::AuthorizationCode`]; otherwise this returns an error.
     pub async fn begin_authorization(&self, server_id: &str) -> Result<String, BoxError> {
+        let challenge = self.last_auth_challenge(server_id);
+        self.begin_authorization_with_challenge(server_id, challenge.as_deref())
+            .await
+    }
+
+    /// Starts the interactive OAuth Authorization Code flow for `server_id`,
+    /// optionally seeded from an explicit `WWW-Authenticate` header value
+    /// (reactive discovery / SEP-2350 step-up scope upgrade).
+    pub async fn begin_authorization_with_challenge(
+        &self,
+        server_id: &str,
+        www_authenticate: Option<&str>,
+    ) -> Result<String, BoxError> {
         let config = self.server_config(server_id)?;
         let McpTransportConfig::StreamableHttp(http) = &config.transport else {
             return Err(format!("MCP server {server_id} does not use the HTTP transport").into());
@@ -846,9 +930,13 @@ impl McpToolProvider {
             .into());
         };
 
-        let (manager, auth_url) =
-            auth::begin_authorization_manager(http.url.as_str(), ac, self.scoped_store(server_id))
-                .await?;
+        let (manager, auth_url) = auth::begin_authorization_manager(
+            http.url.as_str(),
+            ac,
+            self.scoped_store(server_id),
+            www_authenticate,
+        )
+        .await?;
 
         let servers = self.inner.servers.read();
         if !servers
@@ -909,6 +997,7 @@ impl McpToolProvider {
         {
             return Err("MCP server changed during authorization".into());
         }
+        *registration.last_auth_challenge.lock() = None;
         self.disconnect_server(server_id).await;
         Ok(())
     }
@@ -973,6 +1062,9 @@ impl McpToolProvider {
         // A connecting client can be waiting for this credential guard while it
         // owns the refresh lock. Release it before retiring that connection.
         drop(_guard);
+        if let Ok(config) = self.server_config(server_id) {
+            *config.last_auth_challenge.lock() = None;
+        }
         self.disconnect_server(server_id).await;
         Ok(())
     }
@@ -980,8 +1072,9 @@ impl McpToolProvider {
     /// Calls one of a server's tools for the application, not the model: the
     /// tool is named by its remote name, it does not have to be visible to
     /// the model, and the result is returned as the server sent it. The call
-    /// follows the server's concurrency policy and deadlines. A result that
-    /// asks for more input is an error.
+    /// follows the server's concurrency policy, task settings, and deadlines.
+    /// State-only MRTR continuation rounds and opted-in tasks are resolved
+    /// transparently; a result that asks for client-side input is an error.
     pub async fn call_server_tool(
         &self,
         server_id: &str,
@@ -999,16 +1092,22 @@ impl McpToolProvider {
             };
             let peer = session.service.lock().await.peer().clone();
             let params = CallToolRequestParams::new(name.to_string()).with_arguments(arguments);
-            match tokio::time::timeout(
+            let result = call_server_tool_rounds(
+                &config.id,
+                name,
+                &peer,
+                params,
+                config.tasks.as_ref(),
+                &cancellation,
                 Duration::from_secs(config.timeouts.request_secs),
-                peer.call_tool_once(params),
             )
-            .await
-            .map_err(|_| format!("MCP tool {name} request timed out"))??
+            .await;
+            if let Err(err) = &result
+                && let Some(challenge) = extract_auth_challenge(err.as_ref())
             {
-                rmcp::model::CallToolResponse::Complete(result) => Ok(result),
-                _ => Err(format!("MCP tool {name} asked for input").into()),
+                *config.last_auth_challenge.lock() = Some(challenge);
             }
+            result
         };
         tokio::select! {
             biased;
@@ -1283,10 +1382,18 @@ impl McpToolProvider {
         let result = match result {
             Ok(result) => result,
             Err(err) if is_authorization_error(err.as_ref()) => {
+                if let Some(challenge) = extract_auth_challenge(err.as_ref()) {
+                    *config.last_auth_challenge.lock() = Some(challenge);
+                }
                 *config.status.lock() = McpServerStatus::AuthorizationRequired;
-                let mut output = ToolOutput::new(
-                    serde_json::json!({"error": {"code": "authorization_required", "server_id": config.id}}),
-                );
+                let mut error_obj = serde_json::json!({
+                    "code": "authorization_required",
+                    "server_id": config.id,
+                });
+                if let Some(required_scope) = extract_required_scope(err.as_ref()) {
+                    error_obj["required_scope"] = Json::String(required_scope);
+                }
+                let mut output = ToolOutput::new(serde_json::json!({ "error": error_obj }));
                 output.is_error = Some(true);
                 return Ok(output);
             }
@@ -1687,10 +1794,16 @@ pub struct McpServerConfig {
     /// Opt in to standard elicitation using the provider's application handler.
     #[serde(default)]
     pub elicitation: bool,
-    /// Enable explicit resources/list, resources/templates/list, and resources/read.
+    /// Enable explicit resources/list, resources/templates/list,
+    /// resources/directory/read, and resources/read.
     /// Resources are not registered as model-facing tools automatically.
     #[serde(default)]
     pub resources: bool,
+    /// Enable explicit SEP-2640 MCP Skills access (`skills/list`, `skills/get`,
+    /// and manifest-verified skill file reads). Skills remain untrusted remote
+    /// content and are never installed or executed implicitly.
+    #[serde(default)]
+    pub skills: bool,
 }
 
 impl McpServerConfig {
@@ -1713,6 +1826,7 @@ impl McpServerConfig {
             startup: McpStartup::default(),
             elicitation: false,
             resources: false,
+            skills: false,
         }
     }
 
@@ -1735,6 +1849,7 @@ impl McpServerConfig {
             startup: McpStartup::default(),
             elicitation: false,
             resources: false,
+            skills: false,
         }
     }
 
@@ -2241,6 +2356,7 @@ done
                     scopes: vec!["mcp:tools".to_string()],
                     client_name: Some("test".to_string()),
                     client_id: client_id.map(str::to_string),
+                    ..Default::default()
                 },
             ));
         }
