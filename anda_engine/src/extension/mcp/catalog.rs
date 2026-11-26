@@ -1,6 +1,9 @@
 //! Bounded catalog collection and cancellation-safe publication.
 
-use super::{McpLimits, McpServerConfig, McpServerMeta, McpServerStatus, McpSession, McpToolRoute};
+use super::{
+    McpLimits, McpServerConfig, McpServerMeta, McpServerStatus, McpSession, McpToolRoute,
+    McpTransportConfig,
+};
 use anda_core::{BoxError, CancellationToken};
 use parking_lot::Mutex as SyncMutex;
 use rmcp::model::PaginatedRequestParams;
@@ -27,6 +30,8 @@ pub(super) struct Registration {
     pub cancelled: CancellationToken,
     pub status: SyncMutex<McpServerStatus>,
     pub last_auth_challenge: SyncMutex<Option<String>>,
+    // Discovery is still needed after an authorization error has been resolved.
+    auth_resource_metadata: SyncMutex<Option<String>>,
 }
 
 impl Registration {
@@ -44,12 +49,49 @@ impl Registration {
             cancelled: CancellationToken::new(),
             status: SyncMutex::new(McpServerStatus::Disconnected),
             last_auth_challenge: SyncMutex::new(None),
+            auth_resource_metadata: SyncMutex::new(None),
         }
     }
 
     pub fn record_auth_challenge(&self, err: &(dyn std::error::Error + 'static)) {
         if let Some(challenge) = super::auth::extract_auth_challenge(err) {
+            self.remember_auth_metadata(&challenge);
             *self.last_auth_challenge.lock() = Some(challenge);
+        }
+    }
+
+    fn resource_metadata_url(&self, challenge: &str) -> Option<String> {
+        let McpTransportConfig::StreamableHttp(http) = &self.transport else {
+            return None;
+        };
+        let url = reqwest::Url::parse(&http.url).ok()?;
+        rmcp::transport::auth::WWWAuthenticateParams::parse(challenge, &url)
+            .resource_metadata_url
+            .map(|url| url.to_string())
+    }
+
+    pub fn remember_auth_metadata(&self, challenge: &str) {
+        if let Some(url) = self.resource_metadata_url(challenge) {
+            *self.auth_resource_metadata.lock() = Some(url);
+        }
+    }
+
+    /// Retains the discovered resource metadata location without retaining stale
+    /// scope errors. rmcp still validates and fetches the metadata on each login.
+    pub fn authorization_challenge(&self, challenge: Option<&str>) -> Option<String> {
+        if let Some(challenge) = challenge
+            && self.resource_metadata_url(challenge).is_some()
+        {
+            return Some(challenge.to_string());
+        }
+        match self.auth_resource_metadata.lock().as_deref() {
+            Some(url) => Some(
+                match challenge.filter(|value| !value.eq_ignore_ascii_case("Bearer")) {
+                    Some(challenge) => format!("{challenge}, resource_metadata=\"{url}\""),
+                    None => format!("Bearer resource_metadata=\"{url}\""),
+                },
+            ),
+            None => challenge.map(str::to_owned),
         }
     }
 }

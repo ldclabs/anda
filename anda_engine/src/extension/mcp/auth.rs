@@ -33,25 +33,17 @@ use super::session::McpTransportConfig;
 
 /// How far ahead of a client-credentials token's expiry to re-establish the session.
 ///
-/// Comfortably wider than rmcp's own 30s refresh buffer, so the reconnect happens before any
-/// request can fail with `AuthorizationRequired`.
+/// Long-lived tokens reconnect before rmcp's proactive refresh threshold.
 pub(crate) const CLIENT_CREDENTIALS_RENEW_BUFFER: Duration = Duration::from_secs(120);
-
-/// Minimum buffer that stays just ahead of rmcp's 30-second proactive refresh threshold.
-pub(crate) const CLIENT_CREDENTIALS_MIN_RENEW_BUFFER: Duration = Duration::from_secs(31);
 
 /// Computes the reconnect deadline for a client-credentials token.
 ///
-/// Long-lived tokens renew 120 seconds early. Shorter tokens keep at least half their useful
-/// lifetime while still staying ahead of rmcp's 30-second proactive refresh threshold. A remote
+/// Long-lived tokens renew 120 seconds early. Shorter tokens keep half their useful
+/// lifetime, matching rmcp 3.11's capped half-lifetime refresh buffer. A remote
 /// authorization server controls `expires_in`, so `checked_add` turns an unrepresentable duration
 /// into "no local deadline" instead of panicking the process.
 pub(crate) fn client_credentials_deadline(now: Instant, ttl: Duration) -> Option<Instant> {
-    let buffer = if ttl >= CLIENT_CREDENTIALS_RENEW_BUFFER.saturating_mul(2) {
-        CLIENT_CREDENTIALS_RENEW_BUFFER
-    } else {
-        (ttl / 2).max(CLIENT_CREDENTIALS_MIN_RENEW_BUFFER).min(ttl)
-    };
+    let buffer = CLIENT_CREDENTIALS_RENEW_BUFFER.min(ttl / 2);
     now.checked_add(ttl.saturating_sub(buffer))
 }
 
@@ -615,11 +607,8 @@ pub(crate) async fn begin_authorization_manager(
     challenge: Option<&str>,
 ) -> Result<(AuthorizationManager, String), BoxError> {
     let prior_scopes = store
-        .inner
-        .load(&store.server_id)
-        .await
-        .ok()
-        .flatten()
+        .load()
+        .await?
         .map(|stored| stored.granted_scopes)
         .unwrap_or_default();
 
@@ -758,7 +747,7 @@ pub(crate) async fn authorize_client_credentials(
         })
         .await?;
 
-    // Renew before rmcp's own 30s refresh buffer would kick in and fail. `expires_in` is
+    // Renew before rmcp's proactive refresh would require a new grant. `expires_in` is
     // read through the token response's `Serialize` impl so this does not depend on
     // `oauth2` directly, which would risk a version skew with the one rmcp uses.
     let expires_at = match state.get_credentials().await {

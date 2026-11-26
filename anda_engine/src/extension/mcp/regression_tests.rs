@@ -844,6 +844,230 @@ fn oauth_authorization_code_validation_and_secret_redaction() {
     assert!(good_cimd.validate().is_ok());
 }
 
+#[test]
+fn oauth_discovery_survives_resolved_errors_and_scope_only_challenges() {
+    use rmcp::transport::auth::WWWAuthenticateParams;
+    use rmcp::transport::streamable_http_client::{AuthRequiredError, StreamableHttpError};
+
+    let base = reqwest::Url::parse("https://example.com/mcp").unwrap();
+    let registration = Registration::new(McpServerConfig::streamable_http("test", base.as_str()));
+    let challenge =
+        r#"Bearer resource_metadata="https://example.com/tenant/metadata", scope="read""#;
+    let error = StreamableHttpError::<http_client::HttpError>::AuthRequired(
+        AuthRequiredError::new(challenge.into()),
+    );
+    registration.record_auth_challenge(&error);
+    assert_eq!(
+        registration.last_auth_challenge.lock().as_deref(),
+        Some(challenge)
+    );
+
+    // Completing login or establishing a session clears the error, not discovery.
+    *registration.last_auth_challenge.lock() = None;
+    let discovery = registration.authorization_challenge(None).unwrap();
+    let params = WWWAuthenticateParams::parse(&discovery, &base);
+    assert_eq!(
+        params.resource_metadata_url.unwrap().as_str(),
+        "https://example.com/tenant/metadata"
+    );
+    assert!(params.scope.is_none());
+    assert!(params.error.is_none());
+
+    let step_up = registration
+        .authorization_challenge(Some(r#"Bearer error="insufficient_scope", scope="write""#))
+        .unwrap();
+    let params = WWWAuthenticateParams::parse(&step_up, &base);
+    assert_eq!(params.scope.as_deref(), Some("write"));
+    assert!(params.is_insufficient_scope());
+    assert_eq!(
+        params.resource_metadata_url.unwrap().as_str(),
+        "https://example.com/tenant/metadata"
+    );
+
+    let replacement = r#"Bearer resource_metadata="https://example.com/new/metadata""#;
+    assert_eq!(
+        registration
+            .authorization_challenge(Some(replacement))
+            .as_deref(),
+        Some(replacement)
+    );
+    registration.remember_auth_metadata(replacement);
+    assert!(
+        registration
+            .authorization_challenge(None)
+            .unwrap()
+            .contains("/new/metadata")
+    );
+}
+
+#[tokio::test]
+async fn oauth_authorization_preserves_credential_store_failures() {
+    struct UnavailableStore;
+    #[async_trait::async_trait]
+    impl McpCredentialStore for UnavailableStore {
+        async fn load(&self, _: &str) -> Result<Option<StoredCredentials>, BoxError> {
+            Err("credential store unavailable".into())
+        }
+        async fn save(&self, _: &str, _: StoredCredentials) -> Result<(), BoxError> {
+            panic!("must not replace an unreadable grant");
+        }
+        async fn clear(&self, _: &str) -> Result<(), BoxError> {
+            panic!("must not clear an unreadable grant");
+        }
+    }
+    let result = auth::begin_authorization_manager(
+        "https://example.com/mcp",
+        &OAuthAuthorizationCodeConfig::new("http://127.0.0.1/callback"),
+        ScopedCredentialStore {
+            server_id: "test".into(),
+            inner: Arc::new(UnavailableStore),
+        },
+        Some(r#"Bearer error="insufficient_scope", scope="write""#),
+    )
+    .await;
+    let err = match result {
+        Err(err) => err,
+        Ok(_) => panic!("must not authorize without the prior granted scopes"),
+    };
+    assert!(matches!(
+        err.downcast_ref::<rmcp::transport::AuthError>(),
+        Some(rmcp::transport::AuthError::CredentialStoreError(message))
+            if message == "credential store unavailable"
+    ));
+}
+
+#[tokio::test]
+async fn reactive_oauth_reconnects_and_refreshes_with_custom_metadata_and_client_secret() {
+    use axum::{Form, routing::get};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let resource = format!("{base}/mcp");
+    let issuer = format!("{base}/as");
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route(
+            "/resource-info",
+            get({
+                let resource = resource.clone();
+                let issuer = issuer.clone();
+                move || {
+                    let (resource, issuer) = (resource.clone(), issuer.clone());
+                    async move {
+                        HttpJson(json!({
+                            "resource": resource, "authorization_servers": [issuer],
+                            "scopes_supported": ["read"]
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server/as",
+            get({
+                let issuer = issuer.clone();
+                move || {
+                    let issuer = issuer.clone();
+                    async move {
+                        HttpJson(json!({
+                            "issuer": issuer,
+                            "authorization_endpoint": format!("{issuer}/authorize"),
+                            "token_endpoint": format!("{issuer}/token"),
+                            "response_types_supported": ["code"],
+                            "code_challenge_methods_supported": ["S256"],
+                            "token_endpoint_auth_methods_supported": ["client_secret_post"]
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/as/token",
+            post({
+                let refreshes = refreshes.clone();
+                move |Form(params): Form<HashMap<String, String>>| {
+                    let refreshes = refreshes.clone();
+                    async move {
+                        assert_eq!(params["client_id"], "confidential");
+                        assert_eq!(params["client_secret"], "test-secret");
+                        if params["grant_type"] == "refresh_token" {
+                            refreshes.fetch_add(1, Ordering::SeqCst);
+                        }
+                        HttpJson(json!({
+                            "access_token": "access", "refresh_token": "refresh",
+                            "token_type": "Bearer", "expires_in": 3600, "scope": "read"
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/mcp",
+            post(|HttpJson(request): HttpJson<Json>| async move {
+                let result = match request["method"].as_str().unwrap() {
+                    "server/discover" => json!({
+                        "resultType": "complete", "supportedVersions": ["2026-07-28"],
+                        "capabilities": {"tools": {}}, "ttlMs": 0, "cacheScope": "private"
+                    }),
+                    "tools/list" => json!({"tools": []}),
+                    method => panic!("unexpected method: {method}"),
+                };
+                HttpJson(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+            }),
+        );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let store = Arc::new(InMemoryMcpCredentialStore::new());
+    let mut config = McpServerConfig::streamable_http("test", &resource);
+    config.lifecycle = McpLifecycle::Discover;
+    let mut ac = OAuthAuthorizationCodeConfig::new("http://127.0.0.1/callback");
+    ac.client_id = Some("confidential".into());
+    ac.client_secret = Some("test-secret".into());
+    if let McpTransportConfig::StreamableHttp(http) = &mut config.transport {
+        http.auth = Some(McpOAuthConfig::AuthorizationCode(ac));
+    }
+    let provider = McpToolProvider::builder()
+        .server(config)
+        .credential_store(store.clone())
+        .build()
+        .unwrap();
+    let challenge = format!(r#"Bearer resource_metadata="{base}/resource-info""#);
+    let auth_url = provider
+        .begin_authorization_with_challenge("test", Some(&challenge))
+        .await
+        .unwrap();
+    let auth_url = reqwest::Url::parse(&auth_url).unwrap();
+    let state = auth_url
+        .query_pairs()
+        .find(|(key, _)| key == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let mut redirect = reqwest::Url::parse("http://127.0.0.1/callback").unwrap();
+    redirect
+        .query_pairs_mut()
+        .append_pair("code", "code")
+        .append_pair("state", &state)
+        .append_pair("iss", &issuer);
+    provider
+        .complete_authorization("test", redirect.as_str())
+        .await
+        .unwrap();
+    assert!(provider.last_auth_challenge("test").is_none());
+
+    for expected_refreshes in 1..=2 {
+        let mut stored = store.load("test").await.unwrap().unwrap();
+        stored.token_received_at = Some(0);
+        store.save("test", stored).await.unwrap();
+        provider.refresh_server("test").await.unwrap();
+        assert_eq!(refreshes.load(Ordering::SeqCst), expected_refreshes);
+        assert!(provider.last_auth_challenge("test").is_none());
+        provider.disconnect_server("test").await;
+    }
+    server.abort();
+}
+
 #[tokio::test]
 async fn skills_only_server_and_directory_read_verify_manifests_and_digests() {
     use rmcp::model::{SkillFrontmatter, SkillResource, SkillResources, sha256_digest};

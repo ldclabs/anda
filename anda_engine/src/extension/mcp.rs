@@ -175,8 +175,8 @@ pub use router::McpToolRoute;
 pub use session::{McpStdioTransport, McpStreamableHttpTransport, McpTransportConfig};
 
 use auth::{
-    ScopedCredentialStore, authorization_required_hint, extract_auth_challenge,
-    extract_required_scope, is_authorization_error,
+    ScopedCredentialStore, authorization_required_hint, extract_required_scope,
+    is_authorization_error,
 };
 use events::{EventRouter, EventTap};
 use router::{
@@ -390,9 +390,7 @@ impl McpToolProvider {
             result = self.fetch_registration_snapshot(config.clone(), clear_dirty) => result,
         };
         if let Err(err) = &result {
-            if let Some(challenge) = extract_auth_challenge(err.as_ref()) {
-                *config.last_auth_challenge.lock() = Some(challenge);
-            }
+            config.record_auth_challenge(err.as_ref());
             *config.status.lock() = if is_authorization_error(err.as_ref()) {
                 McpServerStatus::AuthorizationRequired
             } else {
@@ -625,9 +623,7 @@ impl McpToolProvider {
             Err(err) => Err(err),
         } }).await.map_err(|_| format!("MCP server {} setup timed out", config.id))?;
         let session = attempt.map_err(|err| {
-            if let Some(challenge) = extract_auth_challenge(err.as_ref()) {
-                *config.last_auth_challenge.lock() = Some(challenge);
-            }
+            config.record_auth_challenge(err.as_ref());
             authorization_required_hint(config, err)
         })?;
         *config.last_auth_challenge.lock() = None;
@@ -765,7 +761,8 @@ impl McpToolProvider {
                 Some(McpOAuthConfig::AuthorizationCode(ac)) => {
                     // Interactive: reuse credentials persisted by a prior
                     // begin/complete_authorization; refresh happens on demand.
-                    let challenge = config.last_auth_challenge.lock().clone();
+                    let challenge = config
+                        .authorization_challenge(config.last_auth_challenge.lock().as_deref());
                     let manager = auth::authorize_from_store(
                         &config.id,
                         http.url.as_str(),
@@ -881,6 +878,8 @@ impl McpToolProvider {
     ///
     /// Cleared automatically after a successful session establishment,
     /// [`Self::complete_authorization`], or [`Self::clear_credentials`].
+    /// The resource metadata location is retained separately for reconnects
+    /// within this server registration.
     pub fn last_auth_challenge(&self, server_id: &str) -> Option<String> {
         self.server_config(server_id)
             .ok()
@@ -914,6 +913,8 @@ impl McpToolProvider {
     /// Starts the interactive OAuth Authorization Code flow for `server_id`,
     /// optionally seeded from an explicit `WWW-Authenticate` header value
     /// (reactive discovery / SEP-2350 step-up scope upgrade).
+    /// A previously discovered resource metadata location is reused unless the
+    /// supplied challenge specifies a replacement.
     pub async fn begin_authorization_with_challenge(
         &self,
         server_id: &str,
@@ -930,11 +931,12 @@ impl McpToolProvider {
             .into());
         };
 
+        let challenge = config.authorization_challenge(www_authenticate);
         let (manager, auth_url) = auth::begin_authorization_manager(
             http.url.as_str(),
             ac,
             self.scoped_store(server_id),
-            www_authenticate,
+            challenge.as_deref(),
         )
         .await?;
 
@@ -944,6 +946,9 @@ impl McpToolProvider {
             .is_some_and(|current| Arc::ptr_eq(current, &config))
         {
             return Err("MCP server changed during authorization".into());
+        }
+        if let Some(challenge) = &challenge {
+            config.remember_auth_metadata(challenge);
         }
         self.inner
             .pending_auth
@@ -1102,10 +1107,8 @@ impl McpToolProvider {
                 Duration::from_secs(config.timeouts.request_secs),
             )
             .await;
-            if let Err(err) = &result
-                && let Some(challenge) = extract_auth_challenge(err.as_ref())
-            {
-                *config.last_auth_challenge.lock() = Some(challenge);
+            if let Err(err) = &result {
+                config.record_auth_challenge(err.as_ref());
             }
             result
         };
@@ -1382,9 +1385,7 @@ impl McpToolProvider {
         let result = match result {
             Ok(result) => result,
             Err(err) if is_authorization_error(err.as_ref()) => {
-                if let Some(challenge) = extract_auth_challenge(err.as_ref()) {
-                    *config.last_auth_challenge.lock() = Some(challenge);
-                }
+                config.record_auth_challenge(err.as_ref());
                 *config.status.lock() = McpServerStatus::AuthorizationRequired;
                 let mut error_obj = serde_json::json!({
                     "code": "authorization_required",
@@ -2469,10 +2470,12 @@ done
         assert_eq!(after(3_600), Duration::from_secs(3_480));
         assert_eq!(after(240), Duration::from_secs(120));
         assert_eq!(after(120), Duration::from_secs(60));
-        // Stay just ahead of rmcp's 30-second refresh threshold without throwing away 90% of
-        // a one-minute token's lifetime.
-        assert_eq!(after(60), Duration::from_secs(29));
-        assert_eq!(after(30), Duration::ZERO);
+        // rmcp 3.11 caps its refresh buffer at half the token's lifetime.
+        assert_eq!(after(60), Duration::from_secs(30));
+        assert_eq!(after(30), Duration::from_secs(15));
+        assert_eq!(after(20), Duration::from_secs(10));
+        assert_eq!(after(1), Duration::from_millis(500));
+        assert_eq!(after(0), Duration::ZERO);
 
         assert!(
             client_credentials_deadline(now, Duration::MAX).is_none(),

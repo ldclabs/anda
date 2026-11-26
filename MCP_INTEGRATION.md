@@ -218,9 +218,10 @@ supports a static `bearer_token`, or `McpOAuthConfig` for OAuth 2.1:
 - **Client Credentials** (`McpOAuthConfig::ClientCredentials`) is headless: the
   token is obtained during session setup with no human in the loop. Per
   RFC 6749 §4.4.3 this grant issues no refresh token, so the session carries the
-  token's deadline and re-establishes itself shortly before expiry to mint a new
-  one. `resource` (RFC 8707) is required by the MCP auth spec even though the
-  field is optional in the config type.
+  token's deadline and re-establishes itself early to mint a new one. The renewal
+  buffer is capped at half the token lifetime, so short-lived tokens remain usable
+  with rmcp 3.11. `resource` (RFC 8707) is required by the MCP auth spec even though
+  the field is optional in the config type.
 - **Authorization Code** (`McpOAuthConfig::AuthorizationCode`) is interactive.
   `anda_engine` is a library and does not open a browser or receive the redirect:
   call `begin_authorization` (or `begin_authorization_with_challenge`) to get
@@ -238,6 +239,11 @@ supports a static `bearer_token`, or `McpOAuthConfig` for OAuth 2.1:
   preserving previously granted scopes). A present RFC 9207 `iss` on the
   redirect is validated against the recorded issuer before the code is redeemed
   (SEP-2468). Refresh happens on demand from the stored credentials.
+  Within a server registration, the discovered `resource_metadata` location
+  survives successful authorization and session reconnects, even after the
+  last auth error is cleared. Scope-only challenges reuse that location.
+  Credential-store read failures abort authorization instead of dropping
+  previously granted scopes from a step-up request.
 - `discover_http_oauth` probes an endpoint (RFC 9728 / RFC 8414) and reports
   `scopes_supported`, `registration_supported`, and
   `client_id_metadata_document_supported` so an application can decide from a
