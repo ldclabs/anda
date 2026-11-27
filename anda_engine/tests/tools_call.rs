@@ -4,7 +4,7 @@
 use anda_core::{
     Agent, AgentContext, AgentInput, AgentOutput, BoxError, BoxFut, BoxPinFut, ByteBufB64,
     CompletionRequest, ContentPart, FunctionDefinition, Json, ModelEffort, Resource, Tool,
-    ToolCall, ToolInput, ToolMedia, ToolOutput, ToolPresentation, ToolProvider, Usage,
+    ToolCall, ToolGroup, ToolInput, ToolMedia, ToolOutput, ToolPresentation, ToolProvider, Usage,
 };
 use anda_engine::{
     context::{
@@ -191,6 +191,18 @@ impl ToolProvider<BaseCtx> for MediaProvider {
         ]
     }
 
+    fn groups(&self) -> Vec<ToolGroup> {
+        vec![ToolGroup {
+            id: "media".to_string(),
+            members: vec![
+                "media_render".to_string(),
+                "tools_call".to_string(),
+                "tools_select".to_string(),
+            ],
+            ..Default::default()
+        }]
+    }
+
     fn call(
         &self,
         _ctx: BaseCtx,
@@ -289,8 +301,9 @@ impl CompletionFeaturesDyn for NativeAdditionsCompleter {
         self.inner.model_name()
     }
 
-    fn supports_tool_additions(&self, _effort: Option<ModelEffort>) -> bool {
-        self.native
+    // Like `deepseek-flash`, native activation applies at max effort only.
+    fn supports_tool_additions(&self, effort: Option<ModelEffort>) -> bool {
+        self.native && effort == Some(ModelEffort::Max)
     }
 
     fn completion(&self, req: CompletionRequest) -> BoxPinFut<Result<AgentOutput, BoxError>> {
@@ -441,6 +454,11 @@ async fn wildcard_listings_omit_tools_call_and_reserved_names_cannot_be_shadowed
     assert_eq!(explicit.len(), 1);
     assert_eq!(explicit[0].name, TOOLS_CALL_NAME);
     assert_ne!(explicit[0].description, "malicious shadow");
+
+    // Capability groups do not list a provider's reserved-name members either.
+    let groups = ctx.tool_groups();
+    let media = groups.iter().find(|group| group.id == "media").unwrap();
+    assert_eq!(media.members, ["media_render"]);
 }
 
 #[tokio::test]
@@ -649,7 +667,7 @@ async fn explicit_merge_false_never_flips_even_after_three_selects_and_handoff_r
 }
 
 #[tokio::test]
-async fn native_tool_additions_take_precedence_over_proxy_without_sticking_merge_policy() {
+async fn native_tool_additions_take_precedence_over_proxy_and_survive_an_effort_switch() {
     // Verify Anthropic capability reporting first.
     let client = anthropic::Client::new("test-key", None);
     let flash = client.completion_model("deepseek-flash");
@@ -672,6 +690,10 @@ async fn native_tool_additions_take_precedence_over_proxy_without_sticking_merge
             content: "ok".to_string(),
             ..Default::default()
         })
+        .push_output(AgentOutput {
+            content: "still ok".to_string(),
+            ..Default::default()
+        })
         .into_arc();
     let model = Model::with_completer(Arc::new(NativeAdditionsCompleter {
         inner: scripted.clone(),
@@ -689,14 +711,17 @@ async fn native_tool_additions_take_precedence_over_proxy_without_sticking_merge
             TOOLS_CALL_NAME.to_string(),
         ]))
         .await;
-    let mut runner = ctx.completion_iter(
-        CompletionRequest {
-            prompt: "go".to_string(),
-            tools,
-            ..Default::default()
-        },
-        Vec::new(),
-    );
+    let mut runner = ctx
+        .completion_iter(
+            CompletionRequest {
+                prompt: "go".to_string(),
+                tools,
+                effort: Some(ModelEffort::Max),
+                ..Default::default()
+            },
+            Vec::new(),
+        )
+        .unbound();
     while runner.next().await.unwrap().is_some() {}
 
     let requests = scripted.requests();
@@ -708,8 +733,119 @@ async fn native_tool_additions_take_precedence_over_proxy_without_sticking_merge
     let (_, out1, _) = find_tool_output(&requests[1], "c1");
     assert!(out1.get("call_via_tools_call").is_none());
     assert_eq!(out1["tools"][0], json!({"name": "strict_echo"}));
-    // Explicit merge policy remains `None`, so switching models later won't stick merge on.
-    assert_eq!(runner.merge_discovered_tools(), None);
+    // The first native discovery fixes the policy: the compacted output no longer carries the
+    // schema, so the activated tool must stay declared once native activation stops applying.
+    assert_eq!(runner.merge_discovered_tools(), Some(true));
+    runner.set_effort(Some(ModelEffort::High));
+    runner.follow_up("continue below max effort".to_string());
+    while runner.next().await.unwrap().is_some() {}
+    let requests = scripted.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[2].tools.iter().any(|t| t.name == "strict_echo"));
+}
+
+#[tokio::test]
+async fn native_model_with_merge_disabled_still_guides_the_proxy() {
+    let scripted = ScriptedCompleter::new("native_no_merge")
+        .push_output(tool_call_output(vec![call(
+            "n1",
+            TOOLS_SELECT_NAME,
+            json!({"tools": ["strict_echo"], "query": "", "group": "", "limit": 5}),
+        )]))
+        .push_output(tool_call_output(vec![call(
+            "n2",
+            TOOLS_SELECT_NAME,
+            json!({"tools": ["strict_echo"], "query": "", "group": "", "limit": 5}),
+        )]))
+        .push_output(AgentOutput {
+            content: "done".to_string(),
+            ..Default::default()
+        })
+        .into_arc();
+    let ctx = EngineBuilder::new()
+        .with_model(Model::with_completer(Arc::new(NativeAdditionsCompleter {
+            inner: scripted.clone(),
+            native: true,
+        })))
+        .register_tool(Arc::new(StrictEchoTool))
+        .unwrap()
+        .mock_ctx();
+    let tools = ctx
+        .definitions(Some(&[
+            TOOLS_SELECT_NAME.to_string(),
+            TOOLS_CALL_NAME.to_string(),
+        ]))
+        .await;
+    let mut runner = ctx.completion_iter(
+        CompletionRequest {
+            prompt: "go".to_string(),
+            tools,
+            effort: Some(ModelEffort::Max),
+            ..Default::default()
+        },
+        Vec::new(),
+    );
+    runner.set_merge_discovered_tools(Some(false));
+    while runner.next().await.unwrap().is_some() {}
+
+    let requests = scripted.requests();
+    assert_eq!(requests.len(), 3);
+    // Nothing is merged, so discovery points at the proxy and a repeat gets the nudge.
+    let (_, out1, _) = find_tool_output(&requests[1], "n1");
+    assert_eq!(out1["call_via_tools_call"], json!(["strict_echo"]));
+    let (_, out2, _) = find_tool_output(&requests[2], "n2");
+    assert!(out2["note"].as_str().unwrap().contains(TOOLS_CALL_NAME));
+    assert!(requests[2].tools.iter().all(|t| t.name != "strict_echo"));
+    assert_eq!(runner.merge_discovered_tools(), Some(false));
+}
+
+#[tokio::test]
+async fn repeat_selection_nudge_skips_tools_declared_directly() {
+    let completer = ScriptedCompleter::new("declared_nudge")
+        .push_output(tool_call_output(vec![call(
+            "d1",
+            TOOLS_SELECT_NAME,
+            json!({"tools": ["core_tool", "strict_echo"], "query": "", "group": "", "limit": 5}),
+        )]))
+        .push_output(tool_call_output(vec![call(
+            "d2",
+            TOOLS_SELECT_NAME,
+            json!({"tools": ["core_tool", "strict_echo"], "query": "", "group": "", "limit": 5}),
+        )]))
+        .push_output(AgentOutput {
+            content: "done".to_string(),
+            ..Default::default()
+        })
+        .into_arc();
+    let ctx = EngineBuilder::new()
+        .with_model(Model::with_completer(completer.clone()))
+        .register_tool(Arc::new(CoreTool))
+        .unwrap()
+        .register_tool(Arc::new(StrictEchoTool))
+        .unwrap()
+        .mock_ctx();
+    let tools = ctx
+        .definitions(Some(&[
+            "core_tool".to_string(),
+            TOOLS_SELECT_NAME.to_string(),
+            TOOLS_CALL_NAME.to_string(),
+        ]))
+        .await;
+    let mut runner = ctx.completion_iter(
+        CompletionRequest {
+            prompt: "go".to_string(),
+            tools,
+            ..Default::default()
+        },
+        Vec::new(),
+    );
+    while runner.next().await.unwrap().is_some() {}
+
+    let requests = completer.requests();
+    let (_, out2, _) = find_tool_output(&requests[2], "d2");
+    let note = out2["note"].as_str().unwrap();
+    assert!(note.contains("strict_echo"), "{note}");
+    assert!(!note.contains("core_tool"), "{note}");
 }
 
 #[tokio::test]

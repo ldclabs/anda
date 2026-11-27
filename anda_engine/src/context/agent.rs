@@ -321,7 +321,8 @@ impl AgentCtx {
             let mut provider_names = BTreeMap::new();
             for definition in provider.definitions(None) {
                 let lowercase = definition.name.to_ascii_lowercase();
-                if visible_names.insert(lowercase.clone()) {
+                if !is_reserved_builtin_name(&lowercase) && visible_names.insert(lowercase.clone())
+                {
                     provider_names.insert(lowercase.clone(), lowercase);
                 }
             }

@@ -176,7 +176,9 @@ pub(super) enum DiscoveryMode {
 ///
 /// The merge policy is `Some(true)` to force request-side merging,
 /// `Some(false)` to keep schemas only in discovery-tool output context, and
-/// `None` to choose automatically: use native `tool_additions` when supported,
+/// `None` to choose automatically: use native `tool_additions` when supported
+/// (the first native discovery then fixes the policy at `Some(true)`, so the
+/// activated tools stay declared after a switch to another model or effort),
 /// keep `req.tools` static with `tools_call` when the proxy is active (nudging
 /// on a second selection and falling back to merging on a third), or probe via
 /// repeated `tools_select` otherwise.
@@ -287,6 +289,11 @@ impl DiscoveredTools {
                 self.scoped_revisions.insert(key.clone(), revision.clone());
             } else {
                 self.scoped_revisions.remove(&key);
+            }
+            // Natively activated tools stay declared even if a later turn runs on a model or
+            // effort without native activation: their discovery output is compacted once merged.
+            if mode == DiscoveryMode::NativeAdditions && self.merge.is_none() {
+                self.merge = Some(true);
             }
             if is_select {
                 match mode {
@@ -1176,6 +1183,11 @@ const MAX_ERROR_SCHEMA_BYTES: usize = 4096;
 /// Checks missing `required` keys, basic primitive types for declared properties,
 /// and unknown keys when `additionalProperties: false` is set alongside explicit
 /// `properties`. Returns `Ok(())` when the schema is not a simple object schema.
+///
+/// A required property that is nullable or declares a `default` may be omitted:
+/// strict normalization ([`anda_core::gen_schema_for`]) lists every property in
+/// `required`, including `Option` and `#[serde(default)]` fields that serde fills
+/// in, and a proxied call has no strict decoding to force those keys.
 pub(super) fn validate_top_level_tool_args(
     target_name: &str,
     schema: &Json,
@@ -1197,11 +1209,23 @@ pub(super) fn validate_top_level_tool_args(
         ));
     };
 
+    let props = schema_obj.get("properties").and_then(Json::as_object);
     if let Some(required) = schema_obj.get("required").and_then(Json::as_array) {
+        let omittable = |key: &str| {
+            props
+                .and_then(|props| props.get(key))
+                .and_then(Json::as_object)
+                .is_some_and(|prop| {
+                    prop.contains_key("default")
+                        || prop
+                            .get("type")
+                            .is_some_and(|ty| json_matches_schema_type(&Json::Null, ty))
+                })
+        };
         let missing: Vec<&str> = required
             .iter()
             .filter_map(Json::as_str)
-            .filter(|key| !arg_map.contains_key(*key))
+            .filter(|key| !arg_map.contains_key(*key) && !omittable(key))
             .collect();
         if !missing.is_empty() {
             return Err(format!(
@@ -1211,7 +1235,6 @@ pub(super) fn validate_top_level_tool_args(
         }
     }
 
-    let props = schema_obj.get("properties").and_then(Json::as_object);
     let reject_unknown = schema_obj.get("additionalProperties") == Some(&Json::Bool(false))
         && props.is_some_and(|p| !p.is_empty());
 
@@ -2935,6 +2958,44 @@ mod tools_call_tests {
             })
             .is_none()
         );
+    }
+
+    #[test]
+    fn validate_top_level_tool_args_lets_strict_normalized_optional_fields_be_omitted() {
+        // `tool_definition` schemas list every property in `required`, so optional
+        // fields must stay omittable for proxied calls, which have no strict decoding.
+        let schema = crate::extension::tool_definition::<crate::extension::fs::ReadFileArgs>(
+            "read_file".into(),
+            String::new(),
+        )
+        .parameters;
+        let required: BTreeSet<&str> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Json::as_str)
+            .collect();
+        assert_eq!(required, BTreeSet::from(["limit", "offset", "path"]));
+        assert!(
+            validate_top_level_tool_args("read_file", &schema, &json!({"path": "a.rs"})).is_ok()
+        );
+        let missing =
+            validate_top_level_tool_args("read_file", &schema, &json!({"limit": 1})).unwrap_err();
+        assert!(
+            missing.contains("missing required field(s): [path]"),
+            "{missing}"
+        );
+
+        let nullable = json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "encoding": {"type": ["string", "null"]}
+            },
+            "required": ["path", "encoding"],
+            "additionalProperties": false
+        });
+        assert!(validate_top_level_tool_args("read", &nullable, &json!({"path": "a.rs"})).is_ok());
     }
 
     #[test]

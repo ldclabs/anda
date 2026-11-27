@@ -200,7 +200,9 @@ Completion adapter behavior:
   tools natively while preserving the cached prompt prefix: for `deepseek-flash`
   at max effort the Anthropic adapter declares them with `defer_loading: true`
   after the initial tools and activates them from a system `tool_addition`
-  message (beta `mid-conversation-tool-changes-2026-07-01`). Below max effort
+  message (beta `mid-conversation-tool-changes-2026-07-01`). The first native
+  discovery sets the merge policy to `Some(true)`, so activated tools stay
+  declared if a later turn runs on another model or effort. Below max effort
   the model often answers that an activated tool does not exist, so those
   requests report `supports_tool_additions = false`. `CompletionModel::with_tool_additions`
   switches this for other models; Anthropic's own API accepts no system

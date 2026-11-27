@@ -152,11 +152,14 @@ impl CallableDispatch {
         self.permits(base, TOOLS_CALL_NAME)
     }
 
-    /// Returns whether discovery output should advertise `call_via_tools_call`.
+    /// Returns whether discovery output should advertise `call_via_tools_call`:
+    /// the proxy is usable and discovered tools are not merged into the request.
     pub(super) fn should_hint_proxy(&self, base: &BaseCtx) -> bool {
-        !self.native_tool_additions
-            && self.proxy_active(base)
-            && self.discovered.lock().merge_policy() != Some(true)
+        self.proxy_active(base)
+            && !self
+                .discovered
+                .lock()
+                .effective_merge(self.native_tool_additions)
     }
 
     /// Checks request identity, host execution policy and the runner allowlist.
@@ -380,19 +383,27 @@ impl CallableDispatch {
                     if let Some(revisions) = revisions
                         && !result.is_error.unwrap_or(false)
                     {
-                        let mode = if dispatch.native_tool_additions {
+                        // An explicit `Some(false)` disables native merging too, so the proxy
+                        // path (hints and repeat nudges) applies.
+                        let native = dispatch.native_tool_additions
+                            && dispatch.discovered.lock().merge_policy() != Some(false);
+                        let mode = if native {
                             DiscoveryMode::NativeAdditions
                         } else if dispatch.proxy_active(&ctx.base) {
                             DiscoveryMode::ProxyActive
                         } else {
                             DiscoveryMode::LegacyProbe
                         };
-                        let repeated = dispatch.discovered.lock().observe_scoped(
+                        let mut repeated = dispatch.discovered.lock().observe_scoped(
                             &name,
                             &result.output,
                             &revisions,
                             mode,
                         );
+                        // Declared tools are called directly, never through the proxy.
+                        repeated.retain(|name| {
+                            !dispatch.declared_tools.contains(&name.to_ascii_lowercase())
+                        });
                         append_proxy_nudge_note(&mut result.output, &repeated);
                     }
                     Ok(result)
