@@ -184,8 +184,8 @@ pub(super) enum DiscoveryMode {
 /// `None` to choose automatically: use native `tool_additions` when supported
 /// (the first native discovery then fixes the policy at `Some(true)`, so the
 /// activated tools stay declared after a switch to another model or effort),
-/// keep `req.tools` static with `tools_call` when the proxy is active (nudging
-/// on a second selection and falling back to merging on a third), or probe via
+/// keep `req.tools` static with `tools_call` when the proxy is active (repeat
+/// selections only get a reminder note and never enable merging), or probe via
 /// repeated `tools_select` otherwise.
 #[derive(Debug, Clone, Default)]
 pub struct DiscoveredTools {
@@ -308,6 +308,10 @@ impl DiscoveredTools {
                             self.merge = Some(true);
                         }
                     }
+                    // The proxy keeps `req.tools` (and the cached prompt prefix) fixed, so a
+                    // repeat selection only earns a reminder and never flips the merge policy.
+                    // Counts accumulate over the session and include `query` results, so they
+                    // would otherwise merge every discovered schema in a long session.
                     DiscoveryMode::ProxyActive(proxy_targets)
                         if self.merge != Some(true)
                             && proxy_targets.contains(definition.name.as_str()) =>
@@ -317,9 +321,7 @@ impl DiscoveredTools {
                             .entry(key.clone())
                             .and_modify(|count| *count += 1)
                             .or_insert(1);
-                        if *count >= 3 && self.merge.is_none() {
-                            self.merge = Some(true);
-                        } else if *count >= 2 {
+                        if *count >= 2 {
                             repeated_proxy.push(definition.name.clone());
                         }
                     }

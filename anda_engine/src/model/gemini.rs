@@ -18,48 +18,18 @@ pub mod types;
 impl From<ModelEffort> for types::ThinkingLevel {
     fn from(value: ModelEffort) -> Self {
         match value {
-            ModelEffort::Minimal => Self::Minimal,
-            ModelEffort::Low => Self::Low,
+            ModelEffort::Minimal | ModelEffort::Low => Self::Low,
             ModelEffort::Medium => Self::Medium,
             ModelEffort::High => Self::High,
-            ModelEffort::Max => Self::High,
+            ModelEffort::Max => Self::XHigh,
         }
     }
 }
 
-fn apply_effort(config: &mut types::GenerationConfig, model: &str, effort: ModelEffort) {
-    let model = model.trim_start_matches("models/");
+fn apply_effort(config: &mut types::GenerationConfig, effort: ModelEffort) {
     let thinking = config.thinking_config.get_or_insert_default();
-    if model.starts_with("gemini-2.5-") {
-        let pro = model.contains("-pro");
-        thinking.thinking_level = None;
-        thinking.thinking_budget = Some(match effort {
-            ModelEffort::Minimal => {
-                if pro {
-                    128
-                } else {
-                    0
-                }
-            }
-            ModelEffort::Low => 1024,
-            ModelEffort::Medium => 4096,
-            ModelEffort::High => 16384,
-            ModelEffort::Max => {
-                if pro {
-                    32768
-                } else {
-                    24576
-                }
-            }
-        });
-    } else {
-        thinking.thinking_budget = None;
-        thinking.thinking_level = Some(match effort {
-            ModelEffort::Minimal if model.contains("-pro") => types::ThinkingLevel::Low,
-            ModelEffort::Medium if model.starts_with("gemini-3-pro") => types::ThinkingLevel::High,
-            effort => effort.into(),
-        });
-    }
+    thinking.thinking_budget = None;
+    thinking.thinking_level = Some(effort.into());
 }
 
 // ================================================================
@@ -68,7 +38,7 @@ fn apply_effort(config: &mut types::GenerationConfig, model: &str, effort: Model
 const API_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 
 /// Default Gemini completion model used when no model is configured.
-pub static DEFAULT_COMPLETION_MODEL: &str = "gemini-flash-latest";
+pub static DEFAULT_COMPLETION_MODEL: &str = "gemini-4-hydrogen";
 
 /// Gemini API client configuration and HTTP client
 #[derive(Clone)]
@@ -164,11 +134,7 @@ impl CompletionModel {
     /// Sets the default thinking effort for compatible models
     pub fn with_effort(mut self, effort: Option<ModelEffort>) -> Self {
         if let Some(effort) = effort {
-            apply_effort(
-                &mut self.default_request.generation_config,
-                &self.model,
-                effort,
-            );
+            apply_effort(&mut self.default_request.generation_config, effort);
         }
         self
     }
@@ -318,25 +284,6 @@ fn response_from_stream_chunks(
     })
 }
 
-// Gemini 3 function responses support images/documents; older models require
-// a textual result. Only adapt the wire copy, preserving neutral and raw history.
-fn prepare_tool_presentations(message: &mut Message, model: &str) {
-    if model
-        .rsplit('/')
-        .next()
-        .is_some_and(|model| model.starts_with("gemini-3"))
-    {
-        return;
-    }
-    for part in &mut message.content {
-        if let anda_core::ContentPart::ToolOutput { output, .. } = part
-            && let Some(view) = anda_core::ToolPresentation::from_output(output)
-        {
-            *output = Json::String(view.text_fallback());
-        }
-    }
-}
-
 impl CompletionFeaturesDyn for CompletionModel {
     fn model_name(&self) -> String {
         self.model.clone()
@@ -373,8 +320,7 @@ impl WireFormat for CompletionModel {
         r.contents.len()
     }
 
-    fn push_message(r: &mut Self::Request, mut msg: Message, model: &str) -> Result<(), BoxError> {
-        prepare_tool_presentations(&mut msg, model);
+    fn push_message(r: &mut Self::Request, msg: Message, _model: &str) -> Result<(), BoxError> {
         let val = types::Content::from(msg);
         r.contents.push(serde_json::to_value(val)?);
         Ok(())
@@ -383,7 +329,7 @@ impl WireFormat for CompletionModel {
     fn apply_sampling(
         r: &mut Self::Request,
         options: SamplingOptions,
-        model: &str,
+        _model: &str,
     ) -> Result<(), BoxError> {
         if let Some(temperature) = options.temperature {
             r.generation_config.temperature = Some(temperature);
@@ -392,7 +338,7 @@ impl WireFormat for CompletionModel {
             r.generation_config.max_output_tokens = Some(max_tokens as i32);
         }
         if let Some(effort) = options.effort {
-            apply_effort(&mut r.generation_config, model, effort);
+            apply_effort(&mut r.generation_config, effort);
         }
         if let Some(output_schema) = options.output_schema {
             r.generation_config.response_mime_type = Some("application/json".to_string());
@@ -489,40 +435,7 @@ mod tests {
     use serde_json::{Value, json};
 
     #[test]
-    fn thinking_configuration_matches_model_generation() {
-        for (model, minimal, maximum) in [
-            ("gemini-2.5-pro", 128, 32768),
-            ("gemini-2.5-flash", 0, 24576),
-            ("gemini-2.5-flash-lite", 0, 24576),
-        ] {
-            let mut request = Client::new("fake", None)
-                .completion_model(model)
-                .with_effort(Some(ModelEffort::Minimal))
-                .default_request;
-            let config = request.generation_config.thinking_config.as_ref().unwrap();
-            assert_eq!(config.thinking_budget, Some(minimal));
-            assert!(config.thinking_level.is_none());
-            <CompletionModel as WireFormat>::apply_sampling(
-                &mut request,
-                SamplingOptions {
-                    effort: Some(ModelEffort::Max),
-                    temperature: None,
-                    max_output_tokens: None,
-                    output_schema: None,
-                    stop: None,
-                },
-                model,
-            )
-            .unwrap();
-            assert_eq!(
-                request
-                    .generation_config
-                    .thinking_config
-                    .unwrap()
-                    .thinking_budget,
-                Some(maximum)
-            );
-        }
+    fn explicit_effort_replaces_a_template_budget_and_preserves_thoughts() {
         let mut config = types::GenerationConfig {
             thinking_config: Some(
                 serde_json::from_value(json!({"includeThoughts": true, "thinkingBudget": -1}))
@@ -534,16 +447,11 @@ mod tests {
             serde_json::to_value(&config).unwrap()["thinkingConfig"]["thinkingBudget"],
             -1
         );
-        apply_effort(&mut config, "gemini-3-flash-preview", ModelEffort::Medium);
-        let thinking = config.thinking_config.as_ref().unwrap();
+        apply_effort(&mut config, ModelEffort::Max);
+        let thinking = config.thinking_config.unwrap();
         assert!(thinking.thinking_budget.is_none());
         assert!(thinking.include_thoughts);
-        assert_eq!(thinking.thinking_level, Some(types::ThinkingLevel::Medium));
-        apply_effort(&mut config, "gemini-3-pro-preview", ModelEffort::Minimal);
-        assert_eq!(
-            config.thinking_config.unwrap().thinking_level,
-            Some(types::ThinkingLevel::Low)
-        );
+        assert_eq!(thinking.thinking_level, Some(types::ThinkingLevel::XHigh));
     }
 
     #[test]
@@ -617,8 +525,8 @@ mod tests {
     #[test]
     fn completion_model_applies_default_effort() {
         let model = Client::new("test-key", Some("http://localhost".into()))
-            .completion_model("gemini-3-pro")
-            .with_effort(Some(ModelEffort::High));
+            .completion_model("")
+            .with_effort(Some(ModelEffort::Max));
 
         let thinking_config = model
             .default_request
@@ -627,7 +535,7 @@ mod tests {
             .expect("thinking config should be configured");
         assert_eq!(
             thinking_config.thinking_level,
-            Some(types::ThinkingLevel::High)
+            Some(types::ThinkingLevel::XHigh)
         );
     }
 
@@ -659,7 +567,7 @@ mod tests {
     fn client_defaults_effort_mapping_and_default_request_are_covered() {
         assert_eq!(
             types::ThinkingLevel::from(ModelEffort::Minimal),
-            types::ThinkingLevel::Minimal
+            types::ThinkingLevel::Low
         );
         assert_eq!(
             types::ThinkingLevel::from(ModelEffort::Low),
@@ -675,7 +583,7 @@ mod tests {
         );
         assert_eq!(
             types::ThinkingLevel::from(ModelEffort::Max),
-            types::ThinkingLevel::High
+            types::ThinkingLevel::XHigh
         );
 
         let default_client = Client::new("test-key", None);
@@ -826,6 +734,45 @@ mod tests {
         assert!(first.grounding_metadata.is_some());
         assert!(first.logprobs_result.is_some());
         assert!(first.url_context_metadata.is_some());
+    }
+
+    #[tokio::test]
+    async fn generate_content_sends_effort_without_model_specific_overrides() {
+        let body = json!({
+            "candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}]
+        });
+        let (endpoint, state) =
+            spawn_mock_server(StatusCode::OK, HeaderMap::new(), body.to_string()).await;
+        let client = Client::new_with_client("test-key", Some(endpoint), no_proxy_client());
+        for (name, effort, expected) in [
+            ("gemini-4-neon", None, "LOW"),
+            ("gemini-4-neon", Some(ModelEffort::Low), "LOW"),
+            ("gemini-4-neon", Some(ModelEffort::Medium), "MEDIUM"),
+            ("gemini-4-neon", Some(ModelEffort::High), "HIGH"),
+            ("gemini-4-neon", Some(ModelEffort::Max), "XHIGH"),
+            ("gemini-4-carbon", Some(ModelEffort::Max), "XHIGH"),
+        ] {
+            let model = client
+                .completion_model(name)
+                .with_stream(false)
+                .with_effort(Some(ModelEffort::Minimal));
+            complete(
+                &model,
+                CompletionRequest {
+                    prompt: "hello".into(),
+                    effort,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let req = recorded(&state);
+            assert_eq!(req.uri.path(), format!("/{name}:generateContent"));
+            let sent: Value = serde_json::from_slice(&req.body).unwrap();
+            let thinking = &sent["generationConfig"]["thinkingConfig"];
+            assert_eq!(thinking["thinkingLevel"], expected);
+            assert!(thinking.get("thinkingBudget").is_none());
+        }
     }
 
     #[tokio::test]
@@ -1166,7 +1113,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tool_presentation_compat_tests {
+mod tool_presentation_tests {
     use super::*;
     use crate::model::test_support::{no_proxy_client, recorded, spawn_mock_server};
     use anda_core::{ByteBufB64, ContentPart, ToolMedia, ToolPresentation};
@@ -1174,7 +1121,7 @@ mod tool_presentation_compat_tests {
     use serde_json::json;
 
     #[tokio::test]
-    async fn text_fallback_preserves_neutral_media_for_later_model_replay() {
+    async fn gemini_4_receives_tool_images_on_the_call_and_on_replay() {
         let presentation = ToolPresentation {
             text: "result".into(),
             media: vec![
@@ -1193,7 +1140,7 @@ mod tool_presentation_compat_tests {
             call_id: Some("call-1".into()),
             is_error: None,
             remote_id: None,
-            output: presentation.clone().into_output(),
+            output: presentation.into_output(),
         };
         let history = vec![
             Message {
@@ -1225,7 +1172,10 @@ mod tool_presentation_compat_tests {
         let (endpoint, state) = spawn_mock_server(StatusCode::OK, HeaderMap::new(), body).await;
         let client = Client::new_with_client("test-key", Some(endpoint), no_proxy_client());
 
-        for model in ["gemini-2.5-pro", "gemini-flash-latest"] {
+        for (model, replay_model) in [
+            ("gemini-4-neon", "gemini-4-hydrogen"),
+            ("gemini-4-hydrogen", "gemini-4-neon"),
+        ] {
             let output = client
                 .completion_model(model)
                 .with_stream(false)
@@ -1241,16 +1191,22 @@ mod tool_presentation_compat_tests {
             assert_eq!(&sent["contents"].as_array().unwrap()[..2], &raw_history);
             let result = &sent["contents"][2]["parts"][0]["functionResponse"];
             assert_eq!(result["id"], "call-1");
-            assert_eq!(result["response"]["output"], presentation.text_fallback());
-            assert!(result.get("parts").is_none());
+            assert_eq!(result["name"], "echo");
+            assert_eq!(
+                result["parts"],
+                json!([{"inlineData": {"mimeType": "image/png", "data": "AQID"}}])
+            );
+            assert_eq!(
+                result["response"]["output"],
+                "result\n[audio/wav tool media omitted: unsupported by this model API]"
+            );
             assert_eq!(output.chat_history[0].role, "tool");
             assert_eq!(output.chat_history[0].content, vec![content.clone()]);
 
-            // Replay the persisted neutral result to a model that supports tool images.
             let mut replay = history.clone();
             replay.extend(output.chat_history);
             client
-                .completion_model("gemini-3-flash")
+                .completion_model(replay_model)
                 .with_stream(false)
                 .completion(CompletionRequest {
                     chat_history: replay,
@@ -1260,22 +1216,7 @@ mod tool_presentation_compat_tests {
                 .await
                 .unwrap();
             let sent: Json = serde_json::from_slice(&recorded(&state).body).unwrap();
-            let result = &sent["contents"][2]["parts"][0]["functionResponse"];
-            assert_eq!(result["id"], "call-1");
-            assert_eq!(result["parts"][0]["inlineData"]["data"], "AQID");
-            assert_eq!(result["parts"][0]["inlineData"]["mimeType"], "image/png");
-            assert!(
-                result["response"]["output"]
-                    .as_str()
-                    .unwrap()
-                    .contains("audio/wav")
-            );
-            assert!(
-                !result["response"]["output"]
-                    .as_str()
-                    .unwrap()
-                    .contains("image/png")
-            );
+            assert_eq!(&sent["contents"][2]["parts"][0]["functionResponse"], result);
         }
     }
 }

@@ -4,6 +4,27 @@ All notable changes to the Anda project will be documented in this file.
 
 ## [Unreleased]
 
+## [anda_engine 0.18.3] — 2026-11-27
+
+- The Gemini client now defaults to `gemini-4-hydrogen` when no model is specified.
+- Gemini uses the same `thinkingLevel` mapping for every model. Minimal and low
+  map to `LOW`, medium to `MEDIUM`, high to `HIGH`, and max to `XHIGH`. This
+  removes the automatic Gemini 2.5 thinking budgets and Gemini 3 Pro effort
+  overrides.
+- Gemini sends supported tool images and documents in `functionResponse.parts`
+  during tool calls and history replay. The old model-name-based text fallback
+  has been removed.
+- Updated the workspace `rmcp` dependency to 3.12.
+- While the `tools_call` proxy is active, repeated `tools_select` calls no
+  longer switch the discovered-tool merge policy to `Some(true)`. Selection
+  counts accumulate over the session and include `query` results, so the old
+  third-selection fallback merged every discovered schema into
+  `CompletionRequest::tools` and invalidated the prompt prefix cache. Repeat
+  selections still get the reminder note; `tools_select` now matches
+  `tools_search`. Hosts that want merging can still call
+  `set_merge_discovered_tools(Some(true))`. The repeated-selection probe for
+  runners without the proxy is unchanged.
+
 ## [anda_engine 0.18.2] — 2026-11-27
 
 - Rust callers using struct literals must account for new fields on

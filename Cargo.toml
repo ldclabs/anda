@@ -84,7 +84,7 @@ reqwest = { version = "0.13", features = [
 sse-stream = "0.3"
 # rmcp 3.11 exposes 0.2 event types in BoxedSseResponse.
 rmcp-sse-stream = { package = "sse-stream", version = "0.2" }
-rmcp = { version = "3.11", default-features = false, features = [
+rmcp = { version = "3.12", default-features = false, features = [
   "client",
   "reqwest",
   "auth",

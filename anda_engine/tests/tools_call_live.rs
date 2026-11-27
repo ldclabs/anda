@@ -266,7 +266,7 @@ async fn openai_tools_call_preserves_prefix_cache() {
 #[ignore = "calls Gemini API; set GEMINI_API_KEY and run with --ignored"]
 async fn gemini_tools_call_preserves_prefix_cache() {
     let key = std::env::var("GEMINI_API_KEY").expect("GEMINI_API_KEY is required");
-    let model_name = std::env::var("GEMINI_MODEL").unwrap_or_else(|_| "gemini-2.5-flash".into());
+    let model_name = std::env::var("GEMINI_MODEL").unwrap_or_default();
     let model = gemini::Client::new(&key, None).completion_model(&model_name);
     run_proxy_cache_flow(Arc::new(model)).await;
 }

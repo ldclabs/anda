@@ -426,9 +426,9 @@ spec's compatibility copy) is shown once; other text blocks are kept.
 The runner persists the explicitly tagged presentation inside the existing
 `ContentPart::ToolOutput.output`, preserving call IDs and tool/user boundaries.
 OpenAI Responses and Anthropic project images into native tool-result blocks;
-Chat Completions falls back to text. Gemini 3 projects supported image/document
-MIME types into `functionResponse.parts`; older or unknown Gemini model names
-fall back to text. Audio remains available to callers and in the neutral view,
+Chat Completions falls back to text. Gemini sends supported images and documents
+in `functionResponse.parts` on both the tool turn and history replay.
+Audio remains available to callers and in the neutral view,
 but these model APIs currently receive a text notice instead of audio bytes.
 Media fallbacks affect only provider requests; persisted neutral history retains
 the original presentation for replay with another model. Anthropic omits blank

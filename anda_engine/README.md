@@ -178,11 +178,12 @@ Completion adapter behavior:
   reason and `message_stop`.
 - Anthropic maps minimal/low effort to `low`, and medium/high/max to their
   corresponding API values; on a DeepSeek model, which thinks unless told not
-  to, minimal sends `thinking: {"type": "disabled"}` instead. Gemini 2.5 maps
-  minimal/low/medium/high/max to budgets of 0/1024/4096/16384/24576 tokens; Pro
-  uses 128 for minimal and 32768 for max. Gemini 3 uses thinking levels,
-  mapping minimal to low on Pro and medium to high on the original Gemini 3
-  Pro. Use a default request template for other provider-specific settings.
+  to, minimal sends `thinking: {"type": "disabled"}` instead.
+- Gemini uses `generateContent` and defaults to `gemini-4-hydrogen`. Minimal
+  and low effort map to `LOW`, medium to `MEDIUM`, high to `HIGH`, and max to
+  `XHIGH` for every model. Choose high for models whose highest supported
+  level is `HIGH`, such as Gemini 4 Carbon.
+  Use a default request template for other provider-specific settings.
   `ThinkingConfig::thinking_budget` is signed so `-1` can request dynamic
   thinking.
 - Anthropic maps `tool_choice_required` to `tool_choice: any`. Claude Opus 5.5,
@@ -211,8 +212,10 @@ Completion adapter behavior:
   Wildcard `None` listings omit it. The proxy invokes discovered callables
   without changing `CompletionRequest::tools`. Discovery outputs advertise
   executable, undeclared targets via `call_via_tools_call`. Selecting a
-  suggested target a second time adds a reminder. The third selection enables
-  merging unless `set_merge_discovered_tools(Some(false))` is set. Argument or
+  suggested target again adds a reminder, but neither `tools_search` nor
+  `tools_select` changes `CompletionRequest::tools` while the proxy is active,
+  so the cached prompt prefix survives repeated discovery. Use
+  `set_merge_discovered_tools(Some(true))` to force merging instead. Argument or
   lookup errors attach bounded target schemas or visible `did_you_mean` suggestions.
   Proxied calls trade away provider-side `strict` decoding for target arguments;
   `AgentOutput.tool_calls` keeps the wire name `tools_call` (parse with

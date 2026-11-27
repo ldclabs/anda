@@ -523,8 +523,7 @@ async fn tools_call_requires_a_declaration_on_the_turn_that_requested_it() {
 }
 
 #[tokio::test]
-async fn tools_call_preserves_req_tools_across_discovery_nudges_on_repeat_and_falls_back_on_third()
-{
+async fn tools_call_preserves_req_tools_across_repeated_selections_and_only_nudges() {
     let completer = ScriptedCompleter::new("proxy_model")
         // Turn 1: select both declared `core_tool` and undeclared `strict_echo`.
         .push_output(tool_call_output(vec![call(
@@ -538,15 +537,20 @@ async fn tools_call_preserves_req_tools_across_discovery_nudges_on_repeat_and_fa
             TOOLS_CALL_NAME,
             json!({"name": "strict_echo", "arguments": "{\"text\":\"hello\",\"count\":2}"}),
         )]))
-        // Turn 3: select `strict_echo` a 2nd time -> should NOT merge yet, should append `note`.
+        // Turn 3: select `strict_echo` a 2nd time -> should NOT merge, should append `note`.
         .push_output(tool_call_output(vec![call(
             "c3",
             TOOLS_SELECT_NAME,
             json!({"tools": ["strict_echo"], "query": "", "group": "", "limit": 5}),
         )]))
-        // Turn 4: select `strict_echo` a 3rd time -> hard loop-breaker flips merge to Some(true).
+        // Turns 4-5: further selections keep nudging and never merge into `req.tools`.
         .push_output(tool_call_output(vec![call(
             "c4",
+            TOOLS_SELECT_NAME,
+            json!({"tools": ["strict_echo"], "query": "", "group": "", "limit": 5}),
+        )]))
+        .push_output(tool_call_output(vec![call(
+            "c5",
             TOOLS_SELECT_NAME,
             json!({"tools": ["strict_echo"], "query": "", "group": "", "limit": 5}),
         )]))
@@ -588,10 +592,10 @@ async fn tools_call_preserves_req_tools_across_discovery_nudges_on_repeat_and_fa
     }
 
     let requests = completer.requests();
-    assert_eq!(requests.len(), 5);
+    assert_eq!(requests.len(), 6);
 
-    // Turns 0..=3 keep `req.tools` strictly unchanged and `tool_additions` empty.
-    for req in &requests[0..=3] {
+    // Every turn keeps `req.tools` strictly unchanged and `tool_additions` empty.
+    for req in &requests {
         let names: Vec<String> = req.tools.iter().map(|t| t.name.clone()).collect();
         assert_eq!(names, initial_names);
         assert!(req.tool_additions.is_empty());
@@ -614,14 +618,13 @@ async fn tools_call_preserves_req_tools_across_discovery_nudges_on_repeat_and_fa
     assert!(out3["note"].as_str().unwrap().contains("strict_echo"));
     assert!(out3["note"].as_str().unwrap().contains(TOOLS_CALL_NAME));
 
-    // Turn 4 (3rd select) breaks weak-model loop by merging `strict_echo` into `req.tools`.
-    assert!(
-        requests[4]
-            .tools
-            .iter()
-            .any(|tool| tool.name == "strict_echo")
-    );
-    assert_eq!(runner.merge_discovered_tools(), Some(true));
+    // Later selections keep pointing at the proxy and never enable merging.
+    for (index, call_id) in [(4, "c4"), (5, "c5")] {
+        let (_, out, _) = find_tool_output(&requests[index], call_id);
+        assert_eq!(out["call_via_tools_call"], json!(["strict_echo"]));
+        assert!(out["note"].as_str().unwrap().contains(TOOLS_CALL_NAME));
+    }
+    assert_eq!(runner.merge_discovered_tools(), None);
 
     // `tools_usage` credits `strict_echo`, while `tool_calls` keeps outer `tools_call`.
     assert_eq!(final_out.tools_usage["strict_echo"].requests, 1);
