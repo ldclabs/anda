@@ -5,9 +5,9 @@ use super::{
     compaction::COMPACT_CONTEXT_TOOL,
     strip_routing_prefix,
     tool::{
-        DiscoveryMode, TOOLS_CALL_NAME, append_proxy_nudge_note, attach_schema_to_error,
-        is_invalid_args_error, observes_discovery, parse_tools_call_payload, suggest_similar_names,
-        validate_top_level_tool_args,
+        DiscoveryMode, TOOLS_CALL_NAME, TOOLS_SELECT_NAME, ToolsOutput, append_proxy_nudge_note,
+        attach_schema_to_error, is_invalid_args_error, observes_discovery,
+        parse_tools_call_payload, suggest_similar_names, validate_top_level_tool_args,
     },
 };
 use crate::subagent::SubAgentSet;
@@ -16,6 +16,7 @@ use anda_core::{
     Resource, ToolInput, ToolOutput, ToolProvider,
 };
 use parking_lot::Mutex;
+use serde::Deserialize;
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -87,8 +88,10 @@ pub struct CallableDispatch {
     allowed: Option<Arc<BTreeSet<String>>>,
     discovered: Arc<Mutex<DiscoveredTools>>,
     resources: Arc<tokio::sync::Mutex<Vec<Resource>>>,
-    /// Lowercased tool names actually declared on the model turn that emitted these calls.
-    declared_tools: Arc<BTreeSet<String>>,
+    /// Whether the model that emitted these calls was offered the proxy.
+    proxy_declared: bool,
+    /// Explicit tools offered for the next turn, which receives the discovery guidance.
+    offered_tools: Arc<BTreeSet<String>>,
     /// Whether the active model activates mid-conversation `tool_additions` natively.
     native_tool_additions: bool,
     /// Whether runner-intrinsic `compact_context` is active on this runner.
@@ -111,7 +114,8 @@ impl CallableDispatch {
             allowed: allowed.map(Arc::new),
             discovered: Arc::new(Mutex::new(discovered)),
             resources,
-            declared_tools: Arc::new(BTreeSet::new()),
+            proxy_declared: false,
+            offered_tools: Arc::default(),
             native_tool_additions: false,
             self_compaction_active: false,
             call_id: None,
@@ -120,11 +124,22 @@ impl CallableDispatch {
 
     pub(super) fn with_runner_policy(
         mut self,
-        declared_tools: BTreeSet<String>,
+        history_tools: Option<&BTreeSet<String>>,
+        next_tools: &[FunctionDefinition],
         native_tool_additions: bool,
         self_compaction_active: bool,
     ) -> Self {
-        self.declared_tools = Arc::new(declared_tools);
+        self.proxy_declared = history_tools.is_some_and(|tools| {
+            tools
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(TOOLS_CALL_NAME))
+        });
+        self.offered_tools = Arc::new(
+            next_tools
+                .iter()
+                .map(|tool| tool.name.to_ascii_lowercase())
+                .collect(),
+        );
         self.native_tool_additions = native_tool_additions;
         self.self_compaction_active = self_compaction_active;
         self
@@ -134,28 +149,19 @@ impl CallableDispatch {
         std::mem::take(&mut *self.discovered.lock())
     }
 
-    pub(super) fn declared_tools(&self) -> &BTreeSet<String> {
-        &self.declared_tools
+    pub(super) fn proxy_target(&self, base: &BaseCtx, name: &str) -> bool {
+        !self.offered_tools.contains(&name.to_ascii_lowercase())
+            && RequestToolCatalog::permits_execution(base, name)
     }
 
-    /// Returns whether `tools_call` proxy mode is actively usable on this turn:
-    /// declared to the model, visible in any request catalog, executable, and permitted.
-    pub(super) fn proxy_active(&self, base: &BaseCtx) -> bool {
-        if !self.declared_tools.contains(TOOLS_CALL_NAME) {
-            return false;
-        }
-        if let Some(catalog) = base.get_state::<RequestToolCatalog>()
-            && !catalog.is_visible(base, TOOLS_CALL_NAME)
-        {
-            return false;
-        }
-        self.permits(base, TOOLS_CALL_NAME)
+    fn proxy_offered_next(&self, base: &BaseCtx) -> bool {
+        self.offered_tools.contains(TOOLS_CALL_NAME) && self.policy_permits(base, TOOLS_CALL_NAME)
     }
 
     /// Returns whether discovery output should advertise `call_via_tools_call`:
     /// the proxy is usable and discovered tools are not merged into the request.
     pub(super) fn should_hint_proxy(&self, base: &BaseCtx) -> bool {
-        self.proxy_active(base)
+        self.proxy_offered_next(base)
             && !self
                 .discovered
                 .lock()
@@ -163,20 +169,26 @@ impl CallableDispatch {
     }
 
     /// Checks request identity, host execution policy and the runner allowlist.
+    /// The opt-in `tools_call` proxy must also be declared on the calling turn and visible.
     pub fn permits(&self, base: &BaseCtx, name: &str) -> bool {
-        if self.cancellation.is_cancelled()
-            || !self.ctx.base.shares_request(base)
-            || !RequestToolCatalog::permits_execution(base, name)
+        (!name.eq_ignore_ascii_case(TOOLS_CALL_NAME) || self.proxy_declared)
+            && self.policy_permits(base, name)
+    }
+
+    fn policy_permits(&self, base: &BaseCtx, name: &str) -> bool {
+        if self.cancellation.is_cancelled() || !self.ctx.base.shares_request(base) {
+            return false;
+        }
+        let name = name.to_ascii_lowercase();
+        let is_proxy = name == TOOLS_CALL_NAME;
+        if let Some(catalog) = base.get_state::<RequestToolCatalog>()
+            && (!catalog.0.executable(base, &name) || (is_proxy && !catalog.0.visible(base, &name)))
         {
             return false;
         }
         let mut discovered = self.discovered.lock();
         discovered.refresh_scoped(base);
-        callable_allowed(
-            self.allowed.as_deref(),
-            &discovered,
-            &name.to_ascii_lowercase(),
-        )
+        callable_allowed(self.allowed.as_deref(), &discovered, &name)
     }
 
     /// Dispatch with a snapshot of the invoking tool's state in the same request.
@@ -226,11 +238,11 @@ impl CallableDispatch {
                 return Err(format!("tool {} is not permitted for this agent", parsed.name).into());
             }
             if self
-                .declared_tools
+                .offered_tools
                 .contains(&parsed.name.to_ascii_lowercase())
             {
                 log::debug!(
-                    "{TOOLS_CALL_NAME} invoked already-declared callable {}",
+                    "{TOOLS_CALL_NAME} invoked directly offered callable {}",
                     parsed.name
                 );
             }
@@ -246,7 +258,7 @@ impl CallableDispatch {
         let is_tool = ctx.has_tool_lowercase(&lower);
         let has_agent = ctx.agents.contains_lowercase(&lower)
             || strip_routing_prefix(&lower)
-                .is_some_and(|sub| ctx.subagents.get_lowercase(sub).is_some());
+                .is_some_and(|sub| ctx.subagents.contains_lowercase(sub));
         if !is_tool && !has_agent {
             if via_proxy {
                 let candidates: Vec<FunctionDefinition> = ctx
@@ -277,23 +289,18 @@ impl CallableDispatch {
         }
 
         if via_proxy && is_tool {
-            let target_schema = visible_target_schema(&ctx, &lower, true);
-            if is_raw_string {
-                let output = attach_schema_to_error(
-                    format!(
-                        "invalid {TOOLS_CALL_NAME} arguments: \"arguments\" for tool {name} must be a JSON object"
-                    ),
-                    target_schema.as_ref(),
-                );
-                return Ok(PreparedCall {
-                    target_name: name,
-                    run: Box::pin(async move { Ok(output) }),
-                });
-            }
-            if let Some(schema) = &target_schema
-                && let Err(err) = validate_top_level_tool_args(&name, schema, &args)
-            {
-                let output = attach_schema_to_error(err, Some(schema));
+            let target = visible_target_definition(&ctx, &lower, true);
+            let error = if is_raw_string {
+                Some(format!(
+                    "invalid {TOOLS_CALL_NAME} arguments: \"arguments\" for tool {name} must be a JSON object"
+                ))
+            } else {
+                target
+                    .as_ref()
+                    .and_then(|def| validate_top_level_tool_args(def, &args).err())
+            };
+            if let Some(error) = error {
+                let output = attach_schema_to_error(error, target.as_ref());
                 return Ok(PreparedCall {
                     target_name: name,
                     run: Box::pin(async move { Ok(output) }),
@@ -354,34 +361,33 @@ impl CallableDispatch {
                             .map_err(|err| format!("agent run failed: {err}").into())
                             .map(anda_core::AgentOutput::into_tool_output)
                     };
+                    let argument_error = |message| {
+                        let target = dispatch
+                            .permits(&ctx.base, &name)
+                            .then(|| visible_target_definition(&ctx, &lower, is_tool))
+                            .flatten();
+                        attach_schema_to_error(message, target.as_ref())
+                    };
                     let mut result = match exec_res {
                         Ok(output) => output,
                         Err(err) if via_proxy && is_invalid_args_error(&err.to_string()) => {
-                            let schema = dispatch
-                                .permits(&ctx.base, &name)
-                                .then(|| visible_target_schema(&ctx, &lower, is_tool))
-                                .flatten();
-                            return Ok(attach_schema_to_error(err.to_string(), schema.as_ref()));
+                            return Ok(argument_error(err.to_string()));
                         }
                         Err(err) => return Err(err),
                     };
                     if via_proxy
                         && result.is_error == Some(true)
                         && result.model_output.is_none()
-                        && result.output.as_str().is_some_and(is_invalid_args_error)
+                        && let Some(text) = result
+                            .output
+                            .as_str()
+                            .filter(|text| is_invalid_args_error(text))
                     {
-                        let schema = dispatch
-                            .permits(&ctx.base, &name)
-                            .then(|| visible_target_schema(&ctx, &lower, is_tool))
-                            .flatten();
-                        if let Some(err_text) = result.output.as_str() {
-                            let enriched =
-                                attach_schema_to_error(err_text.to_string(), schema.as_ref());
-                            result.output = enriched.output;
-                        }
+                        result.output = argument_error(text.to_owned()).output;
                     }
                     if let Some(revisions) = revisions
                         && !result.is_error.unwrap_or(false)
+                        && let Ok(tools) = ToolsOutput::deserialize(&result.output)
                     {
                         // An explicit `Some(false)` disables native merging too, so the proxy
                         // path (hints and repeat nudges) applies.
@@ -389,21 +395,24 @@ impl CallableDispatch {
                             && dispatch.discovered.lock().merge_policy() != Some(false);
                         let mode = if native {
                             DiscoveryMode::NativeAdditions
-                        } else if dispatch.proxy_active(&ctx.base) {
-                            DiscoveryMode::ProxyActive
+                        } else if name.eq_ignore_ascii_case(TOOLS_SELECT_NAME)
+                            && dispatch.proxy_offered_next(&ctx.base)
+                        {
+                            DiscoveryMode::ProxyActive(
+                                tools
+                                    .tools
+                                    .iter()
+                                    .filter(|tool| dispatch.proxy_target(&ctx.base, &tool.name))
+                                    .map(|tool| tool.name.clone())
+                                    .collect(),
+                            )
                         } else {
                             DiscoveryMode::LegacyProbe
                         };
-                        let mut repeated = dispatch.discovered.lock().observe_scoped(
-                            &name,
-                            &result.output,
-                            &revisions,
-                            mode,
-                        );
-                        // Declared tools are called directly, never through the proxy.
-                        repeated.retain(|name| {
-                            !dispatch.declared_tools.contains(&name.to_ascii_lowercase())
-                        });
+                        let repeated = dispatch
+                            .discovered
+                            .lock()
+                            .observe_scoped(&name, tools, &revisions, mode);
                         append_proxy_nudge_note(&mut result.output, &repeated);
                     }
                     Ok(result)
@@ -419,15 +428,21 @@ impl CallableDispatch {
     }
 }
 
-/// Returns the target callable's `parameters` schema when visible under any installed catalog.
-fn visible_target_schema(ctx: &AgentCtx, lowercase_name: &str, is_tool: bool) -> Option<Json> {
+/// Returns the requested callable's visible definition, excluding other routing names.
+fn visible_target_definition(
+    ctx: &AgentCtx,
+    lowercase_name: &str,
+    is_tool: bool,
+) -> Option<FunctionDefinition> {
     let names = [lowercase_name.to_string()];
-    let def = if is_tool {
-        ctx.tool_definitions(Some(&names)).into_iter().next()
+    let definitions = if is_tool {
+        ctx.tool_definitions(Some(&names))
     } else {
-        ctx.agent_definitions(Some(&names)).into_iter().next()
-    }?;
-    Some(def.parameters)
+        ctx.agent_definitions(Some(&names))
+    };
+    definitions
+        .into_iter()
+        .find(|d| d.name.eq_ignore_ascii_case(lowercase_name))
 }
 
 fn scoped_revisions(ctx: &AgentCtx) -> BTreeMap<String, Option<String>> {

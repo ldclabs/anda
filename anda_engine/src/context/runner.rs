@@ -282,8 +282,8 @@ impl CompletionRunner {
     /// Returns the discovered-tool merge policy.
     ///
     /// `Some(true)` forces discovered tool definitions into later requests, `Some(false)` keeps
-    /// them only in discovery-tool output context, and `None` lets the runner probe whether the
-    /// current model needs request-side merging.
+    /// them only in discovery-tool output context, and `None` selects the model's native
+    /// activation, the declared `tools_call` proxy, or the repeated-selection probe.
     pub fn merge_discovered_tools(&self) -> Option<bool> {
         self.discovered.merge_policy()
     }
@@ -342,8 +342,7 @@ impl CompletionRunner {
     /// `Some(true)` adds definitions returned by discovery tools such as `tools_search` and
     /// `tools_select` to later request tool lists, and compacts discovery output kept in
     /// conversation context. `Some(false)` keeps discovered schemas only in discovery-tool output
-    /// context. `None` enables the repeated-selection probe so the runner can discover whether the
-    /// current model needs request-side merging.
+    /// context. `None` enables the automatic policy described by [`DiscoveredTools`].
     pub fn set_merge_discovered_tools(&mut self, merge_discovered_tools: Option<bool>) {
         self.discovered.set_merge_policy(merge_discovered_tools);
     }
@@ -781,30 +780,14 @@ impl CompletionRunner {
         self.model.supports_tool_additions(self.req.effort)
     }
 
-    fn active_declared_tools(&self) -> BTreeSet<String> {
-        if let Some(history_tools) = &self.history_tools {
-            return history_tools
-                .iter()
-                .map(|name| name.to_ascii_lowercase())
-                .collect();
+    fn merge_discovered_tools_into_request(&mut self, req: &mut CompletionRequest) {
+        // A native turn can activate tools discovered earlier on a non-native turn.
+        if self
+            .discovered
+            .merge_into_request_with(req, self.native_tool_additions())
+        {
+            self.discovered.set_merge_policy(Some(true));
         }
-        let base = &self.ctx.base;
-        let catalog = base.get_state::<RequestToolCatalog>();
-        self.req
-            .tools
-            .iter()
-            .filter(|tool| {
-                catalog
-                    .as_ref()
-                    .is_none_or(|c| c.is_visible(base, &tool.name))
-            })
-            .map(|tool| tool.name.to_ascii_lowercase())
-            .collect()
-    }
-
-    fn merge_discovered_tools_into_request(&self, req: &mut CompletionRequest) {
-        self.discovered
-            .merge_into_request_with(req, self.native_tool_additions());
     }
 
     fn compact_discovery_tool_output_for_context(&self, tool_name: &str, output: &mut Json) {
@@ -1181,6 +1164,8 @@ impl CompletionRunner {
             return false;
         }
 
+        // Discovery output and activation must agree with the model that will receive them.
+        self.sync_model_for_next_turn();
         let mut tool_call_futs: Vec<BoxPinFut<(ToolCall, String, ToolOutput<Json>)>> =
             Vec::with_capacity(tool_calls.len());
         let dispatch = CallableDispatch::new(
@@ -1190,7 +1175,8 @@ impl CompletionRunner {
             self.resources.clone(),
         )
         .with_runner_policy(
-            self.active_declared_tools(),
+            self.history_tools.as_ref(),
+            &self.req.tools,
             self.native_tool_additions(),
             self.self_compaction.is_some(),
         );
@@ -1423,7 +1409,8 @@ impl CompletionRunner {
         self.discovered.refresh_scoped(base);
         self.merge_discovered_tools_into_request(req);
         if let Some(catalog) = catalog {
-            req.tools.retain(|def| catalog.is_visible(base, &def.name));
+            req.tools
+                .retain(|def| catalog.is_visible(&self.ctx.base, &def.name));
         }
     }
 

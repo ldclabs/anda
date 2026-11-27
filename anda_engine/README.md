@@ -200,20 +200,20 @@ Completion adapter behavior:
   tools natively while preserving the cached prompt prefix: for `deepseek-flash`
   at max effort the Anthropic adapter declares them with `defer_loading: true`
   after the initial tools and activates them from a system `tool_addition`
-  message (beta `mid-conversation-tool-changes-2026-07-01`). The first native
-  discovery sets the merge policy to `Some(true)`, so activated tools stay
-  declared if a later turn runs on another model or effort. Below max effort
-  the model often answers that an activated tool does not exist, so those
+  message (beta `mid-conversation-tool-changes-2026-07-01`). Native activation
+  sets the merge policy to `Some(true)`, including for tools discovered on an
+  earlier turn, so they stay declared across model and effort changes. Below
+  max effort the model often answers that an activated tool does not exist, so those
   requests report `supports_tool_additions = false`. `CompletionModel::with_tool_additions`
   switches this for other models; Anthropic's own API accepts no system
   messages. For models without native mid-conversation activation, callers can
-  opt into the built-in `tools_call` proxy (explicitly requested by name; it is
-  omitted from wildcard `None` listings) so discovered callables are invoked
+  opt into the built-in `tools_call` proxy by declaring it on the calling turn.
+  Wildcard `None` listings omit it. The proxy invokes discovered callables
   without changing `CompletionRequest::tools`. Discovery outputs advertise
-  undeclared targets via `call_via_tools_call`, repeat selections nudge once
-  before falling back to merging on the third repeat (unless
-  `set_merge_discovered_tools(Some(false))` is set), and argument or lookup
-  errors attach bounded target schemas or visible `did_you_mean` suggestions.
+  executable, undeclared targets via `call_via_tools_call`. Selecting a
+  suggested target a second time adds a reminder. The third selection enables
+  merging unless `set_merge_discovered_tools(Some(false))` is set. Argument or
+  lookup errors attach bounded target schemas or visible `did_you_mean` suggestions.
   Proxied calls trade away provider-side `strict` decoding for target arguments;
   `AgentOutput.tool_calls` keeps the wire name `tools_call` (parse with
   `ToolsCallArgs::from_tool_call`) while `AgentOutput.tools_usage` credits the

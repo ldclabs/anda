@@ -108,19 +108,24 @@ fn bounded_discovery(mut output: ToolsOutput) -> ToolsOutput {
 }
 
 /// Encodes the public schema, proxy hints, and optional language hints under one byte budget.
-fn discovery_view(ctx: &AgentCtx, selected: &ToolsOutput) -> Result<Json, BoxError> {
+fn discovery_view(
+    ctx: &AgentCtx,
+    selected: &ToolsOutput,
+    is_select: bool,
+) -> Result<Json, BoxError> {
     let mut output = serde_json::to_value(selected)?;
     let mut remaining = MAX_DISCOVERY_BYTES.saturating_sub(serde_json::to_vec(&output)?.len() + 32);
     if let Some(dispatch) = ctx.base.get_state::<super::CallableDispatch>()
         && dispatch.should_hint_proxy(&ctx.base)
     {
-        let declared = dispatch.declared_tools();
         let via_proxy: Vec<&str> = selected
             .tools
             .iter()
             .filter(|def| {
-                (def.parameters.as_object().is_some_and(|p| !p.is_empty()) || def.strict.is_some())
-                    && !declared.contains(&def.name.to_ascii_lowercase())
+                (is_select
+                    || def.parameters.as_object().is_some_and(|p| !p.is_empty())
+                    || def.strict.is_some())
+                    && dispatch.proxy_target(&ctx.base, &def.name)
             })
             .map(|def| def.name.as_str())
             .collect();
@@ -155,12 +160,12 @@ fn discovery_view(ctx: &AgentCtx, selected: &ToolsOutput) -> Result<Json, BoxErr
 }
 
 /// Strategy governing how newly discovered tools are surfaced to subsequent model turns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) enum DiscoveryMode {
     /// Model activates mid-conversation `tool_additions` natively without breaking prefix cache.
     NativeAdditions,
-    /// `tools_call` proxy is active and permitted for the current turn.
-    ProxyActive,
+    /// Undeclared targets the next turn can execute through the proxy.
+    ProxyActive(BTreeSet<String>),
     /// Legacy probe mode (no native additions, no active proxy).
     LegacyProbe,
 }
@@ -235,29 +240,25 @@ impl DiscoveredTools {
     /// are ignored. In probe mode (`None`), a repeated `tools_select` of the
     /// same name flips the policy to `Some(true)`.
     pub fn observe_output(&mut self, tool_name: &str, output: &Json) {
-        self.observe_scoped(
-            tool_name,
-            output,
-            &BTreeMap::new(),
-            DiscoveryMode::LegacyProbe,
-        );
+        if observes_discovery(tool_name)
+            && let Ok(tools) = ToolsOutput::deserialize(output)
+        {
+            self.observe_scoped(
+                tool_name,
+                tools,
+                &BTreeMap::new(),
+                DiscoveryMode::LegacyProbe,
+            );
+        }
     }
 
     pub(super) fn observe_scoped(
         &mut self,
         tool_name: &str,
-        output: &Json,
+        tools_output: ToolsOutput,
         scoped_revisions: &BTreeMap<String, Option<String>>,
         mode: DiscoveryMode,
     ) -> Vec<String> {
-        if !observes_discovery(tool_name) {
-            return Vec::new();
-        }
-
-        let Ok(tools_output) = ToolsOutput::deserialize(output) else {
-            return Vec::new();
-        };
-
         let is_select = tool_name.eq_ignore_ascii_case(TOOLS_SELECT_NAME);
         let mut added = 0;
         let mut seen = BTreeSet::new();
@@ -292,11 +293,11 @@ impl DiscoveredTools {
             }
             // Natively activated tools stay declared even if a later turn runs on a model or
             // effort without native activation: their discovery output is compacted once merged.
-            if mode == DiscoveryMode::NativeAdditions && self.merge.is_none() {
+            if matches!(mode, DiscoveryMode::NativeAdditions) && self.merge.is_none() {
                 self.merge = Some(true);
             }
             if is_select {
-                match mode {
+                match &mode {
                     DiscoveryMode::LegacyProbe if self.merge.is_none() => {
                         let count = self
                             .selection_counts
@@ -307,7 +308,10 @@ impl DiscoveredTools {
                             self.merge = Some(true);
                         }
                     }
-                    DiscoveryMode::ProxyActive if self.merge != Some(true) => {
+                    DiscoveryMode::ProxyActive(proxy_targets)
+                        if self.merge != Some(true)
+                            && proxy_targets.contains(definition.name.as_str()) =>
+                    {
                         let count = self
                             .selection_counts
                             .entry(key.clone())
@@ -383,11 +387,12 @@ impl DiscoveredTools {
         &self,
         req: &mut CompletionRequest,
         native_tool_additions: bool,
-    ) {
+    ) -> bool {
         if !self.effective_merge(native_tool_additions) || self.definitions.is_empty() {
-            return;
+            return false;
         }
 
+        let original_len = req.tools.len();
         let mut seen: BTreeSet<String> = req
             .tools
             .iter()
@@ -398,6 +403,7 @@ impl DiscoveredTools {
                 req.tools.push(definition.clone());
             }
         }
+        req.tools.len() != original_len
     }
 
     /// Compacts a discovery tool output in place once discovered definitions
@@ -494,6 +500,9 @@ pub(super) fn append_proxy_nudge_note(output: &mut Json, repeated: &[String]) {
                 repeated.join(", ")
             )),
         );
+        if serde_json::to_vec(&*obj).is_ok_and(|bytes| bytes.len() > MAX_DISCOVERY_BYTES) {
+            obj.remove("note");
+        }
     }
 }
 
@@ -639,7 +648,7 @@ impl Agent<AgentCtx> for ToolsSearch {
         rt.groups = relevant_groups(ctx.tool_groups(), &rt.tools);
         let rt = bounded_discovery(rt);
         Ok(AgentOutput {
-            content: serde_json::to_string(&discovery_view(&ctx, &rt)?)?,
+            content: serde_json::to_string(&discovery_view(&ctx, &rt, false)?)?,
             ..Default::default()
         })
     }
@@ -868,7 +877,7 @@ impl Agent<AgentCtx> for ToolsSelect {
             groups,
             total_tools,
         });
-        let output = discovery_view(&ctx, &selected)?;
+        let output = discovery_view(&ctx, &selected, true)?;
         Ok(AgentOutput {
             content: serde_json::to_string(&output)?,
             usage,
@@ -1184,16 +1193,15 @@ const MAX_ERROR_SCHEMA_BYTES: usize = 4096;
 /// and unknown keys when `additionalProperties: false` is set alongside explicit
 /// `properties`. Returns `Ok(())` when the schema is not a simple object schema.
 ///
-/// A required property that is nullable or declares a `default` may be omitted:
-/// strict normalization ([`anda_core::gen_schema_for`]) lists every property in
-/// `required`, including `Option` and `#[serde(default)]` fields that serde fills
-/// in, and a proxied call has no strict decoding to force those keys.
+/// For strict definitions, nullable or defaulted properties may be omitted.
+/// Strict normalization ([`anda_core::gen_schema_for`]) marks even serde's
+/// optional fields as required. Other definitions retain their own required keys.
 pub(super) fn validate_top_level_tool_args(
-    target_name: &str,
-    schema: &Json,
+    target: &FunctionDefinition,
     args: &Json,
 ) -> Result<(), String> {
-    let Some(schema_obj) = schema.as_object() else {
+    let target_name = &target.name;
+    let Some(schema_obj) = target.parameters.as_object() else {
         return Ok(());
     };
     if schema_obj.get("type").and_then(Json::as_str) != Some("object")
@@ -1212,15 +1220,16 @@ pub(super) fn validate_top_level_tool_args(
     let props = schema_obj.get("properties").and_then(Json::as_object);
     if let Some(required) = schema_obj.get("required").and_then(Json::as_array) {
         let omittable = |key: &str| {
-            props
-                .and_then(|props| props.get(key))
-                .and_then(Json::as_object)
-                .is_some_and(|prop| {
-                    prop.contains_key("default")
-                        || prop
-                            .get("type")
-                            .is_some_and(|ty| json_matches_schema_type(&Json::Null, ty))
-                })
+            target.strict == Some(true)
+                && props
+                    .and_then(|props| props.get(key))
+                    .and_then(Json::as_object)
+                    .is_some_and(|prop| {
+                        prop.contains_key("default")
+                            || prop
+                                .get("type")
+                                .is_some_and(|ty| json_matches_schema_type(&Json::Null, ty))
+                    })
         };
         let missing: Vec<&str> = required
             .iter()
@@ -1235,13 +1244,19 @@ pub(super) fn validate_top_level_tool_args(
         }
     }
 
+    // The target validates pattern-matched keys. They need not appear in `properties`.
     let reject_unknown = schema_obj.get("additionalProperties") == Some(&Json::Bool(false))
-        && props.is_some_and(|p| !p.is_empty());
+        && !schema_obj.contains_key("patternProperties");
 
     if let Some(props) = props {
         let mut unknown = Vec::new();
         for (key, value) in arg_map {
-            if let Some(prop_schema) = props.get(key).and_then(Json::as_object) {
+            if let Some(prop_schema) = props.get(key) {
+                if prop_schema == &Json::Bool(false) {
+                    return Err(format!(
+                        "invalid arguments for {target_name}: field \"{key}\" is not allowed"
+                    ));
+                }
                 if let Some(expected_type) = prop_schema.get("type")
                     && !json_matches_schema_type(value, expected_type)
                 {
@@ -1284,16 +1299,19 @@ fn json_matches_single_type(value: &Json, ty: &str) -> bool {
         "array" => value.is_array(),
         "object" => value.is_object(),
         "number" => value.is_number(),
-        "integer" => value.is_i64() || value.is_u64(),
+        "integer" => value.as_f64().is_some_and(|n| n.fract() == 0.0),
         _ => true,
     }
 }
 
 /// Builds a `tools_call` error [`ToolOutput`] carrying a bounded target schema when available.
-pub(super) fn attach_schema_to_error(error: String, schema: Option<&Json>) -> ToolOutput<Json> {
+pub(super) fn attach_schema_to_error(
+    error: String,
+    target: Option<&FunctionDefinition>,
+) -> ToolOutput<Json> {
     let mut payload = serde_json::Map::new();
     payload.insert("error".to_string(), Json::String(error));
-    if let Some(schema) = schema
+    if let Some(schema) = target.map(|def| &def.parameters)
         && schema.as_object().is_some_and(|obj| !obj.is_empty())
     {
         if serde_json::to_vec(schema).is_ok_and(|bytes| bytes.len() <= MAX_ERROR_SCHEMA_BYTES) {
@@ -2783,6 +2801,14 @@ mod tests {
 mod budget_tests {
     use super::*;
     #[test]
+    fn a_repeat_reminder_fits_within_the_discovery_output_budget() {
+        let mut output = json!({"tools": [], "description": "x".repeat(MAX_DISCOVERY_BYTES - 64)});
+        let before = output.clone();
+        append_proxy_nudge_note(&mut output, &["tool".into()]);
+        assert_eq!(output, before);
+    }
+
+    #[test]
     fn discovery_and_accumulated_schemas_stay_bounded() {
         let tool = |n: usize| FunctionDefinition {
             name: format!("tool_{n}"),
@@ -2964,85 +2990,118 @@ mod tools_call_tests {
     fn validate_top_level_tool_args_lets_strict_normalized_optional_fields_be_omitted() {
         // `tool_definition` schemas list every property in `required`, so optional
         // fields must stay omittable for proxied calls, which have no strict decoding.
-        let schema = crate::extension::tool_definition::<crate::extension::fs::ReadFileArgs>(
+        let read = crate::extension::tool_definition::<crate::extension::fs::ReadFileArgs>(
             "read_file".into(),
             String::new(),
-        )
-        .parameters;
-        let required: BTreeSet<&str> = schema["required"]
+        );
+        let required: BTreeSet<&str> = read.parameters["required"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(Json::as_str)
             .collect();
         assert_eq!(required, BTreeSet::from(["limit", "offset", "path"]));
-        assert!(
-            validate_top_level_tool_args("read_file", &schema, &json!({"path": "a.rs"})).is_ok()
-        );
-        let missing =
-            validate_top_level_tool_args("read_file", &schema, &json!({"limit": 1})).unwrap_err();
+        assert!(validate_top_level_tool_args(&read, &json!({"path": "a.rs"})).is_ok());
+        let missing = validate_top_level_tool_args(&read, &json!({"limit": 1})).unwrap_err();
         assert!(
             missing.contains("missing required field(s): [path]"),
             "{missing}"
         );
 
-        let nullable = json!({
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "encoding": {"type": ["string", "null"]}
-            },
-            "required": ["path", "encoding"],
-            "additionalProperties": false
-        });
-        assert!(validate_top_level_tool_args("read", &nullable, &json!({"path": "a.rs"})).is_ok());
+        let mut nullable = FunctionDefinition {
+            name: "read".into(),
+            strict: Some(true),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "encoding": {"type": ["string", "null"]},
+                    "format": {"type": "string", "default": "text"}
+                },
+                "required": ["path", "encoding", "format"],
+                "additionalProperties": false
+            }),
+            ..Default::default()
+        };
+        assert!(validate_top_level_tool_args(&nullable, &json!({"path": "a.rs"})).is_ok());
+        nullable.strict = Some(false);
+        let missing =
+            validate_top_level_tool_args(&nullable, &json!({"path": "a.rs"})).unwrap_err();
+        assert!(missing.contains("[encoding, format]"), "{missing}");
+        assert!(
+            validate_top_level_tool_args(
+                &nullable,
+                &json!({"path": "a.rs", "encoding": null, "format": "text"})
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn proxy_precheck_accepts_provider_defined_properties() {
+        let target = FunctionDefinition {
+            name: "provider_tool".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"payload": true, "deprecated": false},
+                "patternProperties": {"^tag_": {"type": "string"}},
+                "additionalProperties": false
+            }),
+            ..Default::default()
+        };
+        assert!(
+            validate_top_level_tool_args(&target, &json!({"payload": [1], "tag_id": "a"})).is_ok()
+        );
+        assert!(validate_top_level_tool_args(&target, &json!({"deprecated": null})).is_err());
     }
 
     #[test]
     fn validate_top_level_tool_args_and_bounded_error_schema() {
-        let schema = json!({
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "limit": {"type": ["integer", "null"]}
-            },
-            "required": ["path"],
-            "additionalProperties": false
-        });
-        assert!(validate_top_level_tool_args("read", &schema, &json!({"path": "a.rs"})).is_ok());
+        let read = FunctionDefinition {
+            name: "read".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "limit": {"type": ["integer", "null"]}
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+            ..Default::default()
+        };
+        assert!(validate_top_level_tool_args(&read, &json!({"path": "a.rs"})).is_ok());
         assert!(
-            validate_top_level_tool_args("read", &schema, &json!({"path": "a.rs", "limit": null}))
-                .is_ok()
+            validate_top_level_tool_args(&read, &json!({"path": "a.rs", "limit": null})).is_ok()
         );
         assert!(
-            validate_top_level_tool_args("read", &schema, &json!({"path": "a.rs", "limit": 10}))
-                .is_ok()
+            validate_top_level_tool_args(&read, &json!({"path": "a.rs", "limit": 10.0})).is_ok()
         );
-        let missing = validate_top_level_tool_args("read", &schema, &json!({})).unwrap_err();
+        let missing = validate_top_level_tool_args(&read, &json!({})).unwrap_err();
         assert!(missing.contains("missing required field(s): [path]"));
-        let bad_type =
-            validate_top_level_tool_args("read", &schema, &json!({"path": 123})).unwrap_err();
+        let bad_type = validate_top_level_tool_args(&read, &json!({"path": 123})).unwrap_err();
         assert!(bad_type.contains("field \"path\""));
-        let bad_int =
-            validate_top_level_tool_args("read", &schema, &json!({"path": "a.rs", "limit": 1.5}))
-                .unwrap_err();
+        let bad_int = validate_top_level_tool_args(&read, &json!({"path": "a.rs", "limit": 1.5}))
+            .unwrap_err();
         assert!(bad_int.contains("field \"limit\""));
-        let extra =
-            validate_top_level_tool_args("read", &schema, &json!({"path": "a.rs", "extra": true}))
-                .unwrap_err();
+        let extra = validate_top_level_tool_args(&read, &json!({"path": "a.rs", "extra": true}))
+            .unwrap_err();
         assert!(extra.contains("unknown field(s): [extra]"));
 
         // Small schema is embedded; oversized schema degrades to a hint.
-        let small = attach_schema_to_error("bad args".into(), Some(&schema));
+        let small = attach_schema_to_error("bad args".into(), Some(&read));
         assert_eq!(small.is_error, Some(true));
-        assert_eq!(small.output["parameters"], schema);
+        assert_eq!(small.output["parameters"], read.parameters);
 
-        let huge_schema = json!({
-            "type": "object",
-            "description": "x".repeat(MAX_ERROR_SCHEMA_BYTES + 256),
-            "properties": {}
-        });
-        let large = attach_schema_to_error("bad args".into(), Some(&huge_schema));
+        let huge = FunctionDefinition {
+            parameters: json!({
+                "type": "object",
+                "description": "x".repeat(MAX_ERROR_SCHEMA_BYTES + 256),
+                "properties": {}
+            }),
+            ..Default::default()
+        };
+        let large = attach_schema_to_error("bad args".into(), Some(&huge));
         assert!(large.output.get("parameters").is_none());
         assert!(
             large.output["hint"]

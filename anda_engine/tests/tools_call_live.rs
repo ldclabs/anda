@@ -8,10 +8,10 @@
 
 use anda_core::{
     AgentContext, AgentOutput, BoxError, BoxPinFut, CompletionRequest, FunctionDefinition, Json,
-    ModelEffort, Tool, ToolOutput,
+    ModelEffort, Tool, ToolCall, ToolOutput,
 };
 use anda_engine::{
-    context::{BaseCtx, TOOLS_CALL_NAME, TOOLS_SELECT_NAME},
+    context::{BaseCtx, TOOLS_CALL_NAME, TOOLS_SELECT_NAME, ToolsCallArgs},
     engine::EngineBuilder,
     model::{CompletionFeaturesDyn, Model, anthropic, gemini, openai},
 };
@@ -27,7 +27,7 @@ struct Round {
     tool_additions: Vec<String>,
     input_tokens: u64,
     cached_tokens: u64,
-    tool_calls: Vec<String>,
+    tool_calls: Vec<ToolCall>,
 }
 
 struct Recorder {
@@ -56,7 +56,7 @@ impl CompletionFeaturesDyn for Recorder {
                 tool_additions,
                 input_tokens: output.usage.input_tokens,
                 cached_tokens: output.usage.cached_tokens,
-                tool_calls: output.tool_calls.iter().map(|c| c.name.clone()).collect(),
+                tool_calls: output.tool_calls.clone(),
             });
             Ok(output)
         })
@@ -182,17 +182,33 @@ async fn run_proxy_cache_flow(completer: Arc<dyn CompletionFeaturesDyn>) {
     };
 
     drive(&mut runner).await;
-    runner.follow_up(
-        "Discover `alpha_ticket` with tools_select, invoke it via tools_call with code=\"A1\" and priority=1, and reply with its token.".to_string(),
-    );
-    let reply_a = drive(&mut runner).await;
-    assert!(reply_a.contains(&token_a), "reply_a: {reply_a:?}");
+    for (ticket, code, priority, token) in [
+        ("alpha_ticket", "A1", 1, token_a),
+        ("beta_ticket", "B2", 2, token_b),
+    ] {
+        let start = rounds.lock().unwrap().len();
+        runner.follow_up(format!(
+            "Discover `{ticket}` with tools_select, invoke it via tools_call with code=\"{code}\" and priority={priority}, and reply with its token."
+        ));
+        let reply = drive(&mut runner).await;
+        assert!(reply.contains(&token), "{ticket}: {reply:?}");
 
-    runner.follow_up(
-        "Discover `beta_ticket` with tools_select, invoke it via tools_call with code=\"B2\" and priority=2, and reply with its token.".to_string(),
-    );
-    let reply_b = drive(&mut runner).await;
-    assert!(reply_b.contains(&token_b), "reply_b: {reply_b:?}");
+        let recorded = rounds.lock().unwrap();
+        let calls = &recorded[start..];
+        let selection = calls
+            .iter()
+            .position(|r| r.tool_calls.iter().any(|c| c.name == TOOLS_SELECT_NAME))
+            .expect("the model must discover the ticket");
+        assert!(
+            calls[selection + 1..]
+                .iter()
+                .flat_map(|r| &r.tool_calls)
+                .filter_map(ToolsCallArgs::from_tool_call)
+                .any(|call| call.name == ticket
+                    && call.arguments == json!({"code": code, "priority": priority})),
+            "the model must use the proxy after discovery: {calls:?}"
+        );
+    }
 
     let rounds = rounds.lock().unwrap().clone();
     for (i, round) in rounds.iter().enumerate() {
@@ -206,6 +222,14 @@ async fn run_proxy_cache_flow(completer: Arc<dyn CompletionFeaturesDyn>) {
         );
         assert_eq!(round.tools, initial_names, "req.tools must stay static");
         assert!(round.tool_additions.is_empty());
+        assert!(
+            round
+                .tool_calls
+                .iter()
+                .all(|c| initial_names.contains(&c.name)),
+            "an undeclared direct call bypassed the proxy: {:?}",
+            round.tool_calls
+        );
     }
     let last = rounds.last().expect("at least one round");
     let first = &rounds[0];

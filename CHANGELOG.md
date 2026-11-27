@@ -23,17 +23,19 @@ All notable changes to the Anda project will be documented in this file.
 - Reserved always-registered built-in callable names (`tools_groups`,
   `tools_search`, `tools_select`, `tools_call`, `subagents_manager`) against
   shadowing by static tools, dynamic `ToolProvider`s, and `RequestToolCatalog`.
-  Capability groups no longer list a provider member with a reserved name.
-- `tools_call` argument pre-checks accept omitted nullable or defaulted fields.
+  Capability groups, direct tool calls and resource selection all exclude
+  provider tools with reserved names.
+- `tools_call` argument pre-checks accept omitted nullable or defaulted fields
+  for strict definitions. Provider schemas retain their own required fields.
   Strict-normalized schemas from `tool_definition` list every property in
   `required`, so calls like `read_file` with only `path` were rejected.
-- The first native `tool_additions` discovery sets the merge policy to
-  `Some(true)`. Activated tools stay declared when a later turn runs on another
-  model or below max effort; before, they left `CompletionRequest::tools` while
-  their compacted discovery output no longer carried the schema.
+- Native `tool_additions` activation sets the merge policy to `Some(true)`,
+  including for tools discovered earlier in proxy mode. Activated tools stay
+  declared when a later turn runs on another model or below max effort.
 - With `set_merge_discovered_tools(Some(false))` on a native model, discovery
   output now points at `tools_call` and repeat selections get the nudge. The
-  nudge no longer suggests `tools_call` for tools declared directly.
+  proxy must be declared on the calling turn. Only executable, undeclared
+  targets available through the proxy count toward the repeat-selection fallback.
 
 ## [anda_engine 0.18.2] — 2026-11-27
 

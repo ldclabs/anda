@@ -13,7 +13,7 @@ use anda_engine::{
     },
     engine::EngineBuilder,
     management::{BaseManagement, Visibility},
-    model::{CompletionFeaturesDyn, Model, anthropic, testing::ScriptedCompleter},
+    model::{CompletionFeaturesDyn, Model, Models, anthropic, testing::ScriptedCompleter},
 };
 use parking_lot::RwLock;
 use serde::Deserialize;
@@ -201,6 +201,14 @@ impl ToolProvider<BaseCtx> for MediaProvider {
             ],
             ..Default::default()
         }]
+    }
+
+    fn supported_resource_tags(&self, name: &str) -> Vec<String> {
+        if name == TOOLS_SELECT_NAME {
+            vec!["*".into()]
+        } else {
+            vec![]
+        }
     }
 
     fn call(
@@ -459,6 +467,59 @@ async fn wildcard_listings_omit_tools_call_and_reserved_names_cannot_be_shadowed
     let groups = ctx.tool_groups();
     let media = groups.iter().find(|group| group.id == "media").unwrap();
     assert_eq!(media.members, ["media_render"]);
+
+    let mut resources = vec![Resource::default()];
+    assert!(
+        ctx.select_tool_resources("Tools_Select", &mut resources)
+            .await
+            .is_empty()
+    );
+    assert_eq!(resources.len(), 1);
+    assert!(
+        ctx.tool_call(ToolInput::new("Tools_Select".into(), json!({})))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn tools_call_requires_a_declaration_on_the_turn_that_requested_it() {
+    let model = ScriptedCompleter::new("undeclared_proxy")
+        .push_output(tool_call_output(vec![call(
+            "early",
+            TOOLS_CALL_NAME,
+            json!({"name":"core_tool", "arguments":{"q":"early"}}),
+        )]))
+        .push_output(tool_call_output(vec![call(
+            "offered",
+            TOOLS_CALL_NAME,
+            json!({"name":"core_tool", "arguments":{"q":"offered"}}),
+        )]))
+        .into_arc();
+    let ctx = EngineBuilder::new()
+        .with_model(Model::with_completer(model.clone()))
+        .register_tool(Arc::new(CoreTool))
+        .unwrap()
+        .mock_ctx();
+    let proxy = ctx.agent_definitions(Some(&[TOOLS_CALL_NAME.into()]));
+    let mut runner = ctx.completion_iter(
+        CompletionRequest {
+            prompt: "go".into(),
+            ..Default::default()
+        },
+        vec![],
+    );
+    runner.next().await.unwrap();
+    runner.add_tools(proxy);
+    runner.next().await.unwrap();
+    runner.set_tools(vec![]);
+    runner.next().await.unwrap();
+
+    let requests = model.requests();
+    assert_eq!(find_tool_output(&requests[1], "early").2, Some(true));
+    let (_, output, error) = find_tool_output(&requests[2], "offered");
+    assert_eq!(error, None);
+    assert_eq!(output["core"]["q"], "offered");
 }
 
 #[tokio::test]
@@ -745,6 +806,87 @@ async fn native_tool_additions_take_precedence_over_proxy_and_survive_an_effort_
 }
 
 #[tokio::test]
+async fn pending_discovery_uses_the_model_receiving_the_result() {
+    let first = ScriptedCompleter::new("native")
+        .push_output(tool_call_output(vec![call(
+            "select",
+            TOOLS_SELECT_NAME,
+            json!({"tools":["strict_echo"]}),
+        )]))
+        .into_arc();
+    let second = ScriptedCompleter::new("proxy").into_arc();
+    let models = Arc::new(Models::default());
+    models.set_model(Model::with_completer(Arc::new(NativeAdditionsCompleter {
+        inner: first,
+        native: true,
+    })));
+    let ctx = EngineBuilder::new()
+        .with_models(models.clone())
+        .register_tool(Arc::new(StrictEchoTool))
+        .unwrap()
+        .mock_ctx();
+    let tools = ctx.agent_definitions(Some(&[TOOLS_SELECT_NAME.into(), TOOLS_CALL_NAME.into()]));
+    let mut runner = ctx.completion_iter(
+        CompletionRequest {
+            tools,
+            prompt: "discover".into(),
+            effort: Some(ModelEffort::Max),
+            ..Default::default()
+        },
+        vec![],
+    );
+    runner.next().await.unwrap();
+    models.set_model(Model::with_completer(second.clone()));
+    runner.next().await.unwrap();
+
+    let request = &second.requests()[0];
+    let (_, output, _) = find_tool_output(request, "select");
+    assert_eq!(output["call_via_tools_call"], json!(["strict_echo"]));
+    assert!(request.tools.iter().all(|t| t.name != "strict_echo"));
+    assert_eq!(runner.merge_discovered_tools(), None);
+}
+
+#[tokio::test]
+async fn a_later_native_turn_keeps_previously_discovered_tools_declared() {
+    let model = ScriptedCompleter::new("effort_switch")
+        .push_output(tool_call_output(vec![call(
+            "select",
+            TOOLS_SELECT_NAME,
+            json!({"tools":["strict_echo"]}),
+        )]))
+        .into_arc();
+    let ctx = EngineBuilder::new()
+        .with_model(Model::with_completer(Arc::new(NativeAdditionsCompleter {
+            inner: model.clone(),
+            native: true,
+        })))
+        .register_tool(Arc::new(StrictEchoTool))
+        .unwrap()
+        .mock_ctx();
+    let tools = ctx.agent_definitions(Some(&[TOOLS_SELECT_NAME.into(), TOOLS_CALL_NAME.into()]));
+    let mut runner = ctx
+        .completion_iter(
+            CompletionRequest {
+                tools,
+                prompt: "discover".into(),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .unbound();
+    while runner.next().await.unwrap().is_some() {}
+    for effort in [ModelEffort::Max, ModelEffort::High] {
+        runner.set_effort(Some(effort));
+        runner.follow_up("continue".to_string());
+        runner.next().await.unwrap();
+    }
+    let requests = model.requests();
+    assert!(requests[1].tools.iter().all(|t| t.name != "strict_echo"));
+    assert_eq!(requests[2].tool_additions, ["strict_echo"]);
+    assert!(requests[3].tools.iter().any(|t| t.name == "strict_echo"));
+}
+
+#[tokio::test]
 async fn native_model_with_merge_disabled_still_guides_the_proxy() {
     let scripted = ScriptedCompleter::new("native_no_merge")
         .push_output(tool_call_output(vec![call(
@@ -800,17 +942,34 @@ async fn native_model_with_merge_disabled_still_guides_the_proxy() {
 }
 
 #[tokio::test]
-async fn repeat_selection_nudge_skips_tools_declared_directly() {
+async fn repeat_selection_counts_only_executable_undeclared_tools() {
+    struct Catalog;
+    impl RequestCatalog for Catalog {
+        fn provider(&self, _: &BaseCtx) -> Option<Arc<dyn ToolProvider<BaseCtx>>> {
+            None
+        }
+        fn visible(&self, _: &BaseCtx, _: &str) -> bool {
+            true
+        }
+        fn executable(&self, _: &BaseCtx, name: &str) -> bool {
+            name != "preview_only"
+        }
+    }
     let completer = ScriptedCompleter::new("declared_nudge")
         .push_output(tool_call_output(vec![call(
             "d1",
             TOOLS_SELECT_NAME,
-            json!({"tools": ["core_tool", "strict_echo"], "query": "", "group": "", "limit": 5}),
+            json!({"tools": ["core_tool", "strict_echo", "preview_only"]}),
         )]))
         .push_output(tool_call_output(vec![call(
             "d2",
             TOOLS_SELECT_NAME,
-            json!({"tools": ["core_tool", "strict_echo"], "query": "", "group": "", "limit": 5}),
+            json!({"tools": ["core_tool", "strict_echo", "preview_only"]}),
+        )]))
+        .push_output(tool_call_output(vec![call(
+            "d3",
+            TOOLS_SELECT_NAME,
+            json!({"tools": ["core_tool", "preview_only"]}),
         )]))
         .push_output(AgentOutput {
             content: "done".to_string(),
@@ -819,11 +978,16 @@ async fn repeat_selection_nudge_skips_tools_declared_directly() {
         .into_arc();
     let ctx = EngineBuilder::new()
         .with_model(Model::with_completer(completer.clone()))
+        .register_tool(Arc::new(ResourceTool {
+            name: "preview_only",
+        }))
+        .unwrap()
         .register_tool(Arc::new(CoreTool))
         .unwrap()
         .register_tool(Arc::new(StrictEchoTool))
         .unwrap()
         .mock_ctx();
+    ctx.base.set_state(RequestToolCatalog(Arc::new(Catalog)));
     let tools = ctx
         .definitions(Some(&[
             "core_tool".to_string(),
@@ -843,9 +1007,13 @@ async fn repeat_selection_nudge_skips_tools_declared_directly() {
 
     let requests = completer.requests();
     let (_, out2, _) = find_tool_output(&requests[2], "d2");
+    assert_eq!(out2["call_via_tools_call"], json!(["strict_echo"]));
     let note = out2["note"].as_str().unwrap();
     assert!(note.contains("strict_echo"), "{note}");
     assert!(!note.contains("core_tool"), "{note}");
+    assert!(!note.contains("preview_only"), "{note}");
+    assert_eq!(runner.merge_discovered_tools(), None);
+    assert!(requests[3].tools.iter().all(|t| t.name != "strict_echo"));
 }
 
 #[tokio::test]
@@ -1308,12 +1476,17 @@ async fn tools_call_survives_model_switch_neutral_replay_and_steering_interrupti
 }
 
 #[tokio::test]
-async fn declared_tools_uses_history_tools_even_if_req_tools_changed_between_turns() {
+async fn discovery_guidance_tracks_changes_to_the_next_turns_tools() {
     let completer = ScriptedCompleter::new("history_source")
         .push_output(tool_call_output(vec![call(
             "c1",
             TOOLS_SELECT_NAME,
             json!({"tools": ["strict_echo"], "query": "", "group": "", "limit": 5}),
+        )]))
+        .push_output(tool_call_output(vec![call(
+            "c2",
+            TOOLS_SELECT_NAME,
+            json!({"tools": ["strict_echo"]}),
         )]))
         .push_output(AgentOutput {
             content: "done".to_string(),
@@ -1335,26 +1508,26 @@ async fn declared_tools_uses_history_tools_even_if_req_tools_changed_between_tur
     let mut runner = ctx.clone().completion_iter(
         CompletionRequest {
             prompt: "start".to_string(),
-            tools,
+            tools: tools.clone(),
             ..Default::default()
         },
         Vec::new(),
     );
 
-    // Turn 0 ran with `tools_call` declared (`history_tools` includes `tools_call`).
     runner.next().await.unwrap();
-    // Host strips `tools_call` from `self.req.tools` before the pending `tools_select` executes.
     let select_only = ctx
         .definitions(Some(&[TOOLS_SELECT_NAME.to_string()]))
         .await;
     runner.set_tools(select_only);
     runner.next().await.unwrap();
+    runner.set_tools(tools);
+    runner.next().await.unwrap();
 
-    // The `tools_select` emitted on Turn 0 still saw `history_tools` containing `tools_call`,
-    // so it produced `call_via_tools_call`.
     let requests = completer.requests();
     let (_, out1, _) = find_tool_output(&requests[1], "c1");
-    assert_eq!(out1["call_via_tools_call"], json!(["strict_echo"]));
+    assert!(out1.get("call_via_tools_call").is_none());
+    let (_, out2, _) = find_tool_output(&requests[2], "c2");
+    assert_eq!(out2["call_via_tools_call"], json!(["strict_echo"]));
 }
 
 #[tokio::test]

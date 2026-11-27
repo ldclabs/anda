@@ -422,7 +422,7 @@ impl AgentContext for AgentCtx {
         prefixed_name: &str,
         resources: &mut Vec<Resource>,
     ) -> Vec<Resource> {
-        if resources.is_empty() {
+        if resources.is_empty() || is_reserved_builtin_name(prefixed_name) {
             return Vec::new();
         }
         if self.tools.contains(prefixed_name) {
@@ -539,6 +539,9 @@ impl AgentContext for AgentCtx {
         input.name.make_ascii_lowercase();
         if !RequestToolCatalog::permits_execution(&self.base, &input.name) {
             return Err(format!("tool {} is not permitted for this agent", input.name).into());
+        }
+        if is_reserved_builtin_name(&input.name) {
+            return Err(format!("tool {} not found", input.name).into());
         }
         let ctx = self.child_base(&input.name)?;
         if let Some(tool) = self.tools.get_lowercase(&input.name) {
