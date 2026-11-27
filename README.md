@@ -34,7 +34,7 @@ The core engine lets developers register agents and tools, route model requests 
    Notes support bounded lookup and optional context indexes; validated session tasks survive context compression. See [notes and tasks](./docs/note-todo.md).
 
 6. **Discovery-aware tool bundles**
-   Static tools, dynamic providers, and MCP servers can expose capability groups so agents can survey related tool bundles with `tools_groups`, then expand a group with `tools_select` only when its schemas are needed.
+   Static tools, dynamic providers, and MCP servers can expose capability groups so agents can survey related tool bundles with `tools_groups`, expand schemas on demand with `tools_select`, and optionally invoke discovered callables through the built-in `tools_call` proxy without mutating the request's declared tool prefix.
 
    MCP integrations include bounded catalogs and transport input, stable routes, model-facing image results, configurable call policies, and opt-in elicitation/resource APIs. See [MCP integration](MCP_INTEGRATION.md).
 

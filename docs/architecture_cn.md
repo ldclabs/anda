@@ -12,7 +12,7 @@
 - [`context/agent.rs`](../anda_engine/src/context/agent.rs)：`AgentCtx`、本地与 subagent 路由。
 - [`context/runner.rs`](../anda_engine/src/context/runner.rs)：`CompletionRunner`、`CompletionStream`、输入队列与压缩。
 - [`context/base.rs`](../anda_engine/src/context/base.rs)：`BaseCtx`、隔离 state、cache、store、keys、HTTP、signed RPC、cancellation。
-- [`context/tool.rs`](../anda_engine/src/context/tool.rs)：内置发现 agents：`tools_groups`、`tools_search` 和 `tools_select`。
+- [`context/tool.rs`](../anda_engine/src/context/tool.rs)：内置发现与代理助手：`tools_groups`、`tools_search`、`tools_select` 以及显式按名启用的 `tools_call`。
 - [`model.rs`](../anda_engine/src/model.rs)：`Models` 标签路由、provider adapters、重试和 streaming 解析。
 - [`subagent.rs`](../anda_engine/src/subagent.rs)：可复用 subagents、后台 sessions、compaction 和 handoff。
 - [`memory.rs`](../anda_engine/src/memory.rs)：conversation/resource 存储和 KIP/Cognitive Nexus tools。
@@ -82,7 +82,7 @@
 <div class="anda-layer registry">
 <div class="anda-layer-title">可调用对象注册表</div>
 <div class="anda-grid three">
-<div class="anda-box"><strong>AgentSet</strong><small>本地 agents，包括内置 `tools_groups`、`tools_search`、`tools_select`、`subagents_manager`。</small></div>
+<div class="anda-box"><strong>AgentSet</strong><small>本地 agents，包括内置 `tools_groups`、`tools_search`、`tools_select`、`tools_call`、`subagents_manager`。</small></div>
 <div class="anda-box"><strong>ToolSet / ToolProviderSet</strong><small>静态 tools 和运行时发现的 providers，提供 function definitions、resource tags 和 capability groups。</small></div>
 <div class="anda-box"><strong>SubAgentSet</strong><small>通过 `SA_` 前缀路由的 subagents，可内联运行或作为后台会话运行。</small></div>
 </div>
@@ -218,7 +218,7 @@ Host --> Caller : response
 - `EngineBuilder` 默认使用 in-memory store、not-implemented Web3 client、无外部模型，并注册 discovery/subagent control agents。
 - `AgentCtx` 是主要调度面。它暴露本地 tools、动态 tool providers、本地 agents 和 subagents。
 - `CompletionRunner` 是迭代式执行器。模型回合可以返回 tool calls；runner 执行它们，再把 tool outputs 回灌到下一轮模型请求。长任务 runner 可以把过长的历史压缩为 continuation handoff，并从摘要继续：待处理的 tool outputs 随历史一起被摘要；待处理的请求输入、排队的 follow-up/steering 以及 implicit context 则移交给替换 runner。压缩摘要验证成功后才提交状态，失败时原 runner 仍可重试；stream 在正常终态提交前处理等待期间追加的输入，某一步失败后即结束。
-- `tools_groups`、`tools_search` 和 `tools_select` 是 agents，不是旁路机制。`tools_groups` 返回当前可见 capability bundles 的紧凑目录；`tools_select` 可以把一个 group 展开成 schemas，发现到的 schemas 仍保留在 tool-output context 中，并压缩 conversation context 中重复的 schema payload。
+- `tools_groups`、`tools_search`、`tools_select` 和 `tools_call` 是注册在 `AgentSet` 中的内置助手（受统一保留名保护，防止被自定义工具或动态 provider 遮蔽）。`tools_groups` 返回当前可见 capability bundles 的紧凑目录；`tools_select` 可按组或精确名称展开 schemas；`tools_call` 不出现在通配列表（`names == None`）中，仅在显式按名请求时提供。在不支持原生会话中途激活 `tool_additions` 的模型上，`tools_call` 让已发现的 callable 无需修改 `CompletionRequest::tools` 即可被调用，从而避免发现流程破坏前缀缓存（支持原生 `tool_additions` 的模型在自动模式下仍优先走原生激活）。运行时由 `CallableDispatch` 在执行前原地解包 `tools_call`，同时校验 `tools_call` 与目标双重权限、按序预留资源、保留多模态 `ToolPresentation` 输出与 typed hooks，脱离 runner 的直接调用则 fail-closed。输出口径上，`AgentOutput.tool_calls` 与 `chat_history` 保留外层名 `tools_call`（宿主可用 `ToolsCallArgs::from_tool_call` 解包），`AgentOutput.tools_usage` 归因到真实目标名。经 `tools_call` 调用会失去目标参数的 Provider 侧 `strict` 约束解码，引擎通过顶层轻量预校验与错误附带有界目标 schema（以及相近名称提示）降低重试成本并缓解 `handoff` 后 schema 丢失。
 - `BaseCtx` 创建命名空间隔离的 child contexts。Agent 路径使用 `a_<agent>`，tool 路径使用 `t_<tool>`，store/cache 操作都在该 path 下解析。首次写入或初始化缓存值时，引擎才为该命名空间分配内存缓存。
 - `Models` 先按 label 路由，再回落到 primary/default model。provider 真实模型名留在 adapter 配置内部。
 - 对话历史有两套视图，这个区分是有约束意义的。`chat_history`（由 `ContentPart` 组成的 `Vec<Message>`）是 provider-neutral 的视图，用于持久化并跨越 RPC 边界。`raw_history`（`Vec<Json>`）原样保存 provider 自己的消息 JSON，存在的目的就是让每轮的不透明中间态 —— Anthropic 的 `thinking.signature`、Gemini 的 `thoughtSignature` —— 在一轮推理内不丢失，而不必把它们建模进 `ContentPart`。每轮 runner 把响应的 `raw_history` 追加到请求的 `raw_history` 并清空 `chat_history`；所有 adapter 都先发送 `raw_history`，再发送由 `chat_history` 转换出来的消息。engine 在 RPC 边界清空它，因此它的作用域仅限进程内的一轮推理。恢复的对话只能从 `chat_history` 重放，按设计就没有 provider 中间态 —— adapter 必须容忍这一点，而不是发出 provider 会拒绝的块。设置了 `set_transient_inline_data(true)` 的 runner 把内联附件字节限定在当前任务内：它们不会进入 `chat_history`；runner 进入空闲或任务被停止时，`CompletionFeaturesDyn::prune_inline_media` 会把 `raw_history` 中的它们替换为一段文字说明。

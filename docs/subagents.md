@@ -4,7 +4,11 @@
 A nonempty session alias runs it in the background; an empty alias uses blocking
 mode. Instructions, selected resources, model routing, and the execution-time
 callable allowlist continue to apply. Discovery through explicitly allowed
-discovery agents retains its existing semantics.
+discovery agents retains its existing semantics; including `tools_call` in a
+subagent's `tools` list allows it to invoke discovered callables without
+mutating `CompletionRequest::tools` on models that do not natively activate
+`tool_additions` (while still enforcing the subagent's allowlist and host
+catalog policy on both `tools_call` and the target callable).
 
 ## Root ownership and migration
 

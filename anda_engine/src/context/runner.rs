@@ -777,13 +777,43 @@ impl CompletionRunner {
         self.discovered.observe_output(tool_name, output);
     }
 
+    fn native_tool_additions(&self) -> bool {
+        self.model.supports_tool_additions(self.req.effort)
+    }
+
+    fn active_declared_tools(&self) -> BTreeSet<String> {
+        if let Some(history_tools) = &self.history_tools {
+            return history_tools
+                .iter()
+                .map(|name| name.to_ascii_lowercase())
+                .collect();
+        }
+        let base = &self.ctx.base;
+        let catalog = base.get_state::<RequestToolCatalog>();
+        self.req
+            .tools
+            .iter()
+            .filter(|tool| {
+                catalog
+                    .as_ref()
+                    .is_none_or(|c| c.is_visible(base, &tool.name))
+            })
+            .map(|tool| tool.name.to_ascii_lowercase())
+            .collect()
+    }
+
     fn merge_discovered_tools_into_request(&self, req: &mut CompletionRequest) {
-        self.discovered.merge_into_request(req);
+        self.discovered
+            .merge_into_request_with(req, self.native_tool_additions());
     }
 
     fn compact_discovery_tool_output_for_context(&self, tool_name: &str, output: &mut Json) {
-        self.discovered
-            .compact_output_for_request(tool_name, output, &self.req.tools);
+        self.discovered.compact_output_for_request_with(
+            tool_name,
+            output,
+            &self.req.tools,
+            self.native_tool_additions(),
+        );
     }
 
     // Drains all queued input into a single user turn. Follow-up messages are placed before
@@ -1030,6 +1060,7 @@ impl CompletionRunner {
         runner.resources = std::mem::take(&mut self.resources);
         runner.scoped_offers.append(&mut self.scoped_offers);
         runner.discovered = std::mem::take(&mut self.discovered);
+        runner.discovered.reset_selection_counts();
         runner.follow_up_message = std::mem::take(&mut self.follow_up_message);
         runner.steering_message = std::mem::take(&mut self.steering_message);
         runner.implicit_context = self.implicit_context.take();
@@ -1150,13 +1181,18 @@ impl CompletionRunner {
             return false;
         }
 
-        let mut tool_call_futs: Vec<BoxPinFut<(ToolCall, ToolOutput<Json>)>> =
+        let mut tool_call_futs: Vec<BoxPinFut<(ToolCall, String, ToolOutput<Json>)>> =
             Vec::with_capacity(tool_calls.len());
         let dispatch = CallableDispatch::new(
             self.ctx.clone(),
             self.allowed_callables.clone(),
             self.discovered.clone(),
             self.resources.clone(),
+        )
+        .with_runner_policy(
+            self.active_declared_tools(),
+            self.native_tool_additions(),
+            self.self_compaction.is_some(),
         );
         let round_guard = dispatch.cancellation.clone().drop_guard();
         for tool in tool_calls {
@@ -1171,7 +1207,8 @@ impl CompletionRunner {
                         "{COMPACT_CONTEXT_TOOL} is unavailable in this session; continue without it"
                     )),
                 };
-                tool_call_futs.push(Box::pin(async move { (tool, output) }));
+                let target_name = tool.name.clone();
+                tool_call_futs.push(Box::pin(async move { (tool, target_name, output) }));
                 continue;
             }
 
@@ -1181,31 +1218,36 @@ impl CompletionRunner {
                 .prepare_call(&self.ctx.base, tool.name.clone(), tool.args.clone())
                 .await;
             tool_call_futs.push(Box::pin(async move {
-                let output = match prepared {
-                    Ok(run) => run.await,
-                    Err(err) => Err(err),
-                }
-                .unwrap_or_else(|err| tool_error(err.to_string()));
-                (tool, output)
+                let (target_name, output) = match prepared {
+                    Ok(prepared) => (
+                        prepared.target_name,
+                        prepared
+                            .run
+                            .await
+                            .unwrap_or_else(|err| tool_error(err.to_string())),
+                    ),
+                    Err(err) => (tool.name.clone(), tool_error(err.to_string())),
+                };
+                (tool, target_name, output)
             }));
         }
 
         let results = futures::future::join_all(tool_call_futs).await;
         drop(round_guard);
         self.discovered = dispatch.take_discovered();
-        for (mut tool, mut res) in results {
+        for (mut tool, target_name, mut res) in results {
             let mut usage = res.usage.clone();
             // usage.requests originally counts internal calls; reset it to 1 so it
             // represents this single model-triggered invocation, keeping per-tool call
             // counts meaningful.
             usage.requests = 1;
             self.tools_usage
-                .entry(tool.name.to_ascii_lowercase())
+                .entry(target_name.to_ascii_lowercase())
                 .or_default()
                 .accumulate(&usage);
             self.accumulate_tools_usage(&res.tools_usage);
             self.accumulate(&res.usage);
-            self.compact_discovery_tool_output_for_context(&tool.name, &mut res.output);
+            self.compact_discovery_tool_output_for_context(&target_name, &mut res.output);
 
             // Every call needs an output, even a failed one.
             // GPT-5: An assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id'.

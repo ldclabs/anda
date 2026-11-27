@@ -34,7 +34,7 @@ Anda 是一个用于构建 AI 智能体的 Rust 框架，可以把模型、工�
    笔记支持有界检索和可选的上下文索引；会话任务提供严格校验，并在上下文压缩后恢复活动清单。参见 [笔记与任务](./docs/note-todo.md)。
 
 6. **支持发现流程的工具组**
-   静态 tools、动态 providers 和 MCP servers 可以暴露 capability groups，让 agents 先用 `tools_groups` 浏览相关工具包，再在需要 schema 时通过 `tools_select` 展开某个 group。
+   静态 tools、动态 providers 和 MCP servers 可以暴露 capability groups，让 agents 先用 `tools_groups` 浏览相关工具包，按需通过 `tools_select` 展开 schema，并可选通过内置 `tools_call` 代理在不改动请求前缀工具列表的情况下调用已发现的能力。
 
    MCP 集成支持有界目录与传输入站数据、稳定路由、面向模型的图片结果、可配置调用策略，以及按需启用的 elicitation 和资源接口。参见 [MCP 集成说明](MCP_INTEGRATION.md)。
 

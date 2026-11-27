@@ -42,6 +42,7 @@ use super::{
     base::BaseCtx,
     dispatch::RequestToolCatalog,
     runner::{CompletionRunner, CompletionStream},
+    tool::{TOOLS_CALL_NAME, is_reserved_builtin_name},
 };
 use crate::{
     extension::todo::todo_session,
@@ -250,6 +251,9 @@ impl AgentCtx {
     }
 
     pub(crate) fn has_tool_lowercase(&self, lowercase_name: &str) -> bool {
+        if is_reserved_builtin_name(lowercase_name) {
+            return false;
+        }
         self.has_registered_tool_lowercase(lowercase_name)
             || self
                 .request_provider()
@@ -279,6 +283,7 @@ impl AgentCtx {
             selected
                 .as_ref()
                 .is_none_or(|names| names.binary_search(&def.name).is_ok())
+                && !is_reserved_builtin_name(&def.name)
                 && !self.has_registered_tool_lowercase(&def.name)
                 && seen.insert(def.name.clone())
         });
@@ -397,6 +402,9 @@ impl AgentContext for AgentCtx {
             .into_iter()
             .chain(self.scoped_tool_definitions(names))
         {
+            if is_reserved_builtin_name(&definition.name) {
+                continue;
+            }
             if seen.insert(definition.name.to_ascii_lowercase()) {
                 definitions.push(definition);
             }
@@ -445,6 +453,11 @@ impl AgentContext for AgentCtx {
         }
 
         let mut defs = self.agents.definitions(names);
+        if names.is_none() {
+            // `tools_call` is opt-in by explicit name so wildcard listings keep
+            // existing behavior and never expose the proxy when all tools are declared.
+            defs.retain(|d| !d.name.eq_ignore_ascii_case(TOOLS_CALL_NAME));
+        }
         let sub_names = names.map(|names| {
             names
                 .iter()

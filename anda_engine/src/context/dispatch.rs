@@ -1,11 +1,22 @@
 //! A host may add request-scoped tools and compose them through the same
 //! dispatch path as a model turn. Neither capability is exported over RPC.
-use super::{AgentCtx, BaseCtx, DiscoveredTools, strip_routing_prefix, tool::observes_discovery};
+use super::{
+    AgentCtx, BaseCtx, DiscoveredTools,
+    compaction::COMPACT_CONTEXT_TOOL,
+    strip_routing_prefix,
+    tool::{
+        DiscoveryMode, TOOLS_CALL_NAME, append_proxy_nudge_note, attach_schema_to_error,
+        is_invalid_args_error, observes_discovery, parse_tools_call_payload, suggest_similar_names,
+        validate_top_level_tool_args,
+    },
+};
+use crate::subagent::SubAgentSet;
 use anda_core::{
     AgentContext, AgentInput, BoxError, BoxPinFut, CancellationToken, FunctionDefinition, Json,
     Resource, ToolInput, ToolOutput, ToolProvider,
 };
 use parking_lot::Mutex;
+use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -62,6 +73,13 @@ pub(super) fn callable_allowed(
     })
 }
 
+/// Prepared callable invocation returned by [`CallableDispatch::prepare_call`].
+pub(super) struct PreparedCall {
+    /// Resolved callable name (the unwrapped target for `tools_call`, otherwise the called name).
+    pub(super) target_name: String,
+    pub(super) run: BoxPinFut<Result<ToolOutput<Json>, BoxError>>,
+}
+
 /// A runner round’s dispatch handle, available to tools through [`BaseCtx::get_state`].
 #[derive(Clone)]
 pub struct CallableDispatch {
@@ -69,6 +87,12 @@ pub struct CallableDispatch {
     allowed: Option<Arc<BTreeSet<String>>>,
     discovered: Arc<Mutex<DiscoveredTools>>,
     resources: Arc<tokio::sync::Mutex<Vec<Resource>>>,
+    /// Lowercased tool names actually declared on the model turn that emitted these calls.
+    declared_tools: Arc<BTreeSet<String>>,
+    /// Whether the active model activates mid-conversation `tool_additions` natively.
+    native_tool_additions: bool,
+    /// Whether runner-intrinsic `compact_context` is active on this runner.
+    self_compaction_active: bool,
     pub(super) cancellation: CancellationToken,
     /// Provider-supplied ID of the outer model call, when present.
     pub call_id: Option<String>,
@@ -87,12 +111,52 @@ impl CallableDispatch {
             allowed: allowed.map(Arc::new),
             discovered: Arc::new(Mutex::new(discovered)),
             resources,
+            declared_tools: Arc::new(BTreeSet::new()),
+            native_tool_additions: false,
+            self_compaction_active: false,
             call_id: None,
         }
     }
 
+    pub(super) fn with_runner_policy(
+        mut self,
+        declared_tools: BTreeSet<String>,
+        native_tool_additions: bool,
+        self_compaction_active: bool,
+    ) -> Self {
+        self.declared_tools = Arc::new(declared_tools);
+        self.native_tool_additions = native_tool_additions;
+        self.self_compaction_active = self_compaction_active;
+        self
+    }
+
     pub(super) fn take_discovered(&self) -> DiscoveredTools {
         std::mem::take(&mut *self.discovered.lock())
+    }
+
+    pub(super) fn declared_tools(&self) -> &BTreeSet<String> {
+        &self.declared_tools
+    }
+
+    /// Returns whether `tools_call` proxy mode is actively usable on this turn:
+    /// declared to the model, visible in any request catalog, executable, and permitted.
+    pub(super) fn proxy_active(&self, base: &BaseCtx) -> bool {
+        if !self.declared_tools.contains(TOOLS_CALL_NAME) {
+            return false;
+        }
+        if let Some(catalog) = base.get_state::<RequestToolCatalog>()
+            && !catalog.is_visible(base, TOOLS_CALL_NAME)
+        {
+            return false;
+        }
+        self.permits(base, TOOLS_CALL_NAME)
+    }
+
+    /// Returns whether discovery output should advertise `call_via_tools_call`.
+    pub(super) fn should_hint_proxy(&self, base: &BaseCtx) -> bool {
+        !self.native_tool_additions
+            && self.proxy_active(base)
+            && self.discovered.lock().merge_policy() != Some(true)
     }
 
     /// Checks request identity, host execution policy and the runner allowlist.
@@ -120,33 +184,120 @@ impl CallableDispatch {
         name: String,
         args: Json,
     ) -> Result<ToolOutput<Json>, BoxError> {
-        self.prepare_call(base, name, args).await?.await
+        self.prepare_call(base, name, args).await?.run.await
     }
 
     // Reserve all direct model calls' inputs before starting any of them.
     pub(super) async fn prepare_call(
         &self,
         base: &BaseCtx,
-        name: String,
-        args: Json,
-    ) -> Result<BoxPinFut<Result<ToolOutput<Json>, BoxError>>, BoxError> {
+        mut name: String,
+        mut args: Json,
+    ) -> Result<PreparedCall, BoxError> {
         if self.cancellation.is_cancelled() || base.cancellation_token.is_cancelled() {
             return Err("tool call cancelled".into());
         }
         if !self.permits(base, &name) {
             return Err(format!("tool {name} is not permitted for this agent").into());
         }
+
+        let via_proxy = name.eq_ignore_ascii_case(TOOLS_CALL_NAME);
+        let mut is_raw_string = false;
+        if via_proxy {
+            let (parsed, raw_str) =
+                parse_tools_call_payload(&args).map_err(|err| -> BoxError { err.into() })?;
+            if parsed.name.eq_ignore_ascii_case(TOOLS_CALL_NAME) {
+                return Err(format!(
+                    "{TOOLS_CALL_NAME} cannot invoke itself; pass the target callable name directly"
+                )
+                .into());
+            }
+            if self.self_compaction_active && parsed.name.eq_ignore_ascii_case(COMPACT_CONTEXT_TOOL)
+            {
+                return Err(format!(
+                    "{COMPACT_CONTEXT_TOOL} cannot be invoked via {TOOLS_CALL_NAME}; call it directly as the sole call in your response"
+                )
+                .into());
+            }
+            if !self.permits(base, &parsed.name) {
+                return Err(format!("tool {} is not permitted for this agent", parsed.name).into());
+            }
+            if self
+                .declared_tools
+                .contains(&parsed.name.to_ascii_lowercase())
+            {
+                log::debug!(
+                    "{TOOLS_CALL_NAME} invoked already-declared callable {}",
+                    parsed.name
+                );
+            }
+            name = parsed.name;
+            args = parsed.arguments;
+            is_raw_string = raw_str;
+        }
+
         let mut ctx = self.ctx.clone();
         ctx.base = base.with_caller(base.caller);
         ctx.base.set_state(self.clone());
         let lower = name.to_ascii_lowercase();
         let is_tool = ctx.has_tool_lowercase(&lower);
-        if !is_tool
-            && !ctx.agents.contains_lowercase(&lower)
-            && strip_routing_prefix(&lower).is_none()
-        {
+        let has_agent = ctx.agents.contains_lowercase(&lower)
+            || strip_routing_prefix(&lower)
+                .is_some_and(|sub| ctx.subagents.get_lowercase(sub).is_some());
+        if !is_tool && !has_agent {
+            if via_proxy {
+                let candidates: Vec<FunctionDefinition> = ctx
+                    .definitions(None)
+                    .await
+                    .into_iter()
+                    .filter(|def| self.permits(&ctx.base, &def.name))
+                    .collect();
+                let suggestions = suggest_similar_names(&candidates, &name, 3);
+                let mut payload = serde_json::Map::new();
+                payload.insert(
+                    "error".to_string(),
+                    Json::String(format!("tool call failed: {name} not found")),
+                );
+                if !suggestions.is_empty() {
+                    payload.insert("did_you_mean".to_string(), json!(suggestions));
+                }
+                let output = ToolOutput {
+                    is_error: Some(true),
+                    ..ToolOutput::new(Json::Object(payload))
+                };
+                return Ok(PreparedCall {
+                    target_name: TOOLS_CALL_NAME.to_string(),
+                    run: Box::pin(async move { Ok(output) }),
+                });
+            }
             return Err(format!("tool call failed: {name} not found").into());
         }
+
+        if via_proxy && is_tool {
+            let target_schema = visible_target_schema(&ctx, &lower, true);
+            if is_raw_string {
+                let output = attach_schema_to_error(
+                    format!(
+                        "invalid {TOOLS_CALL_NAME} arguments: \"arguments\" for tool {name} must be a JSON object"
+                    ),
+                    target_schema.as_ref(),
+                );
+                return Ok(PreparedCall {
+                    target_name: name,
+                    run: Box::pin(async move { Ok(output) }),
+                });
+            }
+            if let Some(schema) = &target_schema
+                && let Err(err) = validate_top_level_tool_args(&name, schema, &args)
+            {
+                let output = attach_schema_to_error(err, Some(schema));
+                return Ok(PreparedCall {
+                    target_name: name,
+                    run: Box::pin(async move { Ok(output) }),
+                });
+            }
+        }
+
         let resources = {
             let mut pool = self.resources.lock().await;
             if is_tool {
@@ -157,61 +308,115 @@ impl CallableDispatch {
         };
         let cancellation = base.cancellation_token.clone();
         let dispatch = self.clone();
-        Ok(Box::pin(async move {
-            let run = async {
-                if !dispatch.permits(&ctx.base, &name) {
-                    return Err(format!("tool {name} is not permitted for this agent").into());
-                }
-                // Capture revisions before discovery can await its selector model.
-                let revisions = observes_discovery(&name).then(|| scoped_revisions(&ctx));
-                let result = if is_tool {
-                    ctx.tool_call(ToolInput {
-                        name: name.clone(),
-                        args,
-                        resources,
-                        meta: None,
-                    })
-                    .await
-                    .map_err(|err| format!("tool call failed: {err}"))?
-                } else {
-                    let prompt = if let Some(prompt) = args.as_str() {
-                        prompt.to_owned()
-                    } else if let Some(object) = args.as_object()
-                        && object.len() == 1
-                        && let Some(prompt) = object.get("prompt").and_then(Json::as_str)
+        let target_name = name.clone();
+        Ok(PreparedCall {
+            target_name,
+            run: Box::pin(async move {
+                let run = async {
+                    if (via_proxy && !dispatch.permits(&ctx.base, TOOLS_CALL_NAME))
+                        || !dispatch.permits(&ctx.base, &name)
                     {
-                        prompt.to_owned()
+                        return Err(format!("tool {name} is not permitted for this agent").into());
+                    }
+                    // Capture revisions before discovery can await its selector model.
+                    let revisions = observes_discovery(&name).then(|| scoped_revisions(&ctx));
+                    let exec_res: Result<ToolOutput<Json>, BoxError> = if is_tool {
+                        ctx.tool_call(ToolInput {
+                            name: name.clone(),
+                            args,
+                            resources,
+                            meta: None,
+                        })
+                        .await
+                        .map_err(|err| format!("tool call failed: {err}").into())
                     } else {
-                        args.to_string()
+                        let prompt = if let Some(prompt) = args.as_str() {
+                            prompt.to_owned()
+                        } else if let Some(object) = args.as_object()
+                            && object.len() == 1
+                            && let Some(prompt) = object.get("prompt").and_then(Json::as_str)
+                        {
+                            prompt.to_owned()
+                        } else {
+                            args.to_string()
+                        };
+                        ctx.clone()
+                            .agent_run(AgentInput {
+                                name: name.clone(),
+                                prompt,
+                                resources,
+                                ..Default::default()
+                            })
+                            .await
+                            .map_err(|err| format!("agent run failed: {err}").into())
+                            .map(anda_core::AgentOutput::into_tool_output)
                     };
-                    ctx.agent_run(AgentInput {
-                        name: name.clone(),
-                        prompt,
-                        resources,
-                        ..Default::default()
-                    })
-                    .await
-                    .map_err(|err| format!("agent run failed: {err}"))?
-                    .into_tool_output()
+                    let mut result = match exec_res {
+                        Ok(output) => output,
+                        Err(err) if via_proxy && is_invalid_args_error(&err.to_string()) => {
+                            let schema = dispatch
+                                .permits(&ctx.base, &name)
+                                .then(|| visible_target_schema(&ctx, &lower, is_tool))
+                                .flatten();
+                            return Ok(attach_schema_to_error(err.to_string(), schema.as_ref()));
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    if via_proxy
+                        && result.is_error == Some(true)
+                        && result.model_output.is_none()
+                        && result.output.as_str().is_some_and(is_invalid_args_error)
+                    {
+                        let schema = dispatch
+                            .permits(&ctx.base, &name)
+                            .then(|| visible_target_schema(&ctx, &lower, is_tool))
+                            .flatten();
+                        if let Some(err_text) = result.output.as_str() {
+                            let enriched =
+                                attach_schema_to_error(err_text.to_string(), schema.as_ref());
+                            result.output = enriched.output;
+                        }
+                    }
+                    if let Some(revisions) = revisions
+                        && !result.is_error.unwrap_or(false)
+                    {
+                        let mode = if dispatch.native_tool_additions {
+                            DiscoveryMode::NativeAdditions
+                        } else if dispatch.proxy_active(&ctx.base) {
+                            DiscoveryMode::ProxyActive
+                        } else {
+                            DiscoveryMode::LegacyProbe
+                        };
+                        let repeated = dispatch.discovered.lock().observe_scoped(
+                            &name,
+                            &result.output,
+                            &revisions,
+                            mode,
+                        );
+                        append_proxy_nudge_note(&mut result.output, &repeated);
+                    }
+                    Ok(result)
                 };
-                if let Some(revisions) = revisions
-                    && !result.is_error.unwrap_or(false)
-                {
-                    dispatch
-                        .discovered
-                        .lock()
-                        .observe_scoped(&name, &result.output, &revisions);
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => Err("tool call cancelled".into()),
+                    _ = dispatch.cancellation.cancelled() => Err("tool call cancelled".into()),
+                    result = run => result,
                 }
-                Ok(result)
-            };
-            tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => Err("tool call cancelled".into()),
-                _ = dispatch.cancellation.cancelled() => Err("tool call cancelled".into()),
-                result = run => result,
-            }
-        }))
+            }),
+        })
     }
+}
+
+/// Returns the target callable's `parameters` schema when visible under any installed catalog.
+fn visible_target_schema(ctx: &AgentCtx, lowercase_name: &str, is_tool: bool) -> Option<Json> {
+    let names = [lowercase_name.to_string()];
+    let def = if is_tool {
+        ctx.tool_definitions(Some(&names)).into_iter().next()
+    } else {
+        ctx.agent_definitions(Some(&names)).into_iter().next()
+    }?;
+    Some(def.parameters)
 }
 
 fn scoped_revisions(ctx: &AgentCtx) -> BTreeMap<String, Option<String>> {

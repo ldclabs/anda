@@ -107,6 +107,7 @@ static DEFAULT_SKILL_TOOLS: &[&str] = &[
     "edit_file",
     "todo",
     "tools_select",
+    crate::context::TOOLS_CALL_NAME,
     SkillManager::NAME,
     SkillsListTool::NAME,
     SkillsReadTool::NAME,
@@ -178,7 +179,9 @@ impl SkillManager {
         self
     }
     /// Default tools for delegated skills that omit `allowed-tools`. An explicitly empty list
-    /// grants none. Granting `tools_select` also permits subsequent discovery under runner rules.
+    /// grants none. Granting `tools_select` permits subsequent discovery under runner rules, and
+    /// `tools_call` lets delegated skills invoke discovered callables without mutating
+    /// `CompletionRequest::tools` (on models that do not natively activate `tool_additions`).
     pub fn with_default_skill_tools(mut self, tools: Vec<String>) -> Self {
         self.default_skill_tools = tools;
         self

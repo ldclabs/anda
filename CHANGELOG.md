@@ -4,6 +4,26 @@ All notable changes to the Anda project will be documented in this file.
 
 ## [Unreleased]
 
+- Added the built-in opt-in `tools_call` proxy callable (`ToolsCall`,
+  `ToolsCallArgs`, `TOOLS_CALL_NAME`) to invoke discovered tools, agents, and
+  `SA_` subagents without mutating `CompletionRequest::tools` on models that do
+  not natively activate mid-conversation `tool_additions`. `tools_call` is
+  omitted from wildcard listings (`names == None`) and enabled explicitly by
+  name (and added to `DEFAULT_SKILL_TOOLS` for delegated skills).
+- Added `CompletionFeaturesDyn::supports_tool_additions` (forwarded by `Model`
+  and implemented by `anthropic::CompletionModel`) so runners automatically
+  prefer native cache-preserving `tool_additions` when supported and fall back
+  to `tools_call` proxy mode otherwise.
+- In `CallableDispatch`, `tools_call` unwraps in place before resource
+  reservation with dual permission checks, self-recursion and conditional
+  `compact_context` guards, lightweight top-level argument validation, bounded
+  error-time target schemas and visible `did_you_mean` suggestions, lossless
+  `ToolPresentation` / artifact forwarding, and target-level `tools_usage`
+  accounting (while `AgentOutput.tool_calls` retains the wire name `tools_call`).
+- Reserved always-registered built-in callable names (`tools_groups`,
+  `tools_search`, `tools_select`, `tools_call`, `subagents_manager`) against
+  shadowing by static tools, dynamic `ToolProvider`s, and `RequestToolCatalog`.
+
 ## [anda_engine 0.18.2] — 2026-11-27
 
 - Rust callers using struct literals must account for new fields on

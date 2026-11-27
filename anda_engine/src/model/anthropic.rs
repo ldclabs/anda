@@ -477,6 +477,10 @@ impl CompletionFeaturesDyn for CompletionModel {
         self.model.clone()
     }
 
+    fn supports_tool_additions(&self, effort: Option<ModelEffort>) -> bool {
+        self.tool_additions && runs_at_max_effort(&self.default_request, effort)
+    }
+
     fn completion(&self, mut req: CompletionRequest) -> BoxPinFut<Result<AgentOutput, BoxError>> {
         let model = self.model.clone();
         let client = self.client.clone();

@@ -557,6 +557,12 @@ pub trait CompletionFeaturesDyn: Send + Sync + 'static {
     fn prune_inline_media(&self, raw_history: &mut Vec<Json>) {
         raw::prune_inline_media(raw_history);
     }
+
+    /// Whether this model activates mid-conversation [`CompletionRequest::tool_additions`]
+    /// without invalidating the cached prompt prefix for requests at `effort`.
+    fn supports_tool_additions(&self, _effort: Option<ModelEffort>) -> bool {
+        false
+    }
 }
 
 /// Placeholder implementation that returns errors for completion requests.
@@ -698,6 +704,14 @@ impl Model {
     /// See [`CompletionFeaturesDyn::prune_inline_media`].
     pub fn prune_inline_media(&self, raw_history: &mut Vec<Json>) {
         self.completer.prune_inline_media(raw_history);
+    }
+
+    /// Whether this model activates mid-conversation [`CompletionRequest::tool_additions`]
+    /// without invalidating the cached prompt prefix for requests at `effort`.
+    ///
+    /// See [`CompletionFeaturesDyn::supports_tool_additions`].
+    pub fn supports_tool_additions(&self, effort: Option<ModelEffort>) -> bool {
+        self.completer.supports_tool_additions(effort)
     }
 }
 

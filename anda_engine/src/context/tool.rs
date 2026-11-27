@@ -6,7 +6,7 @@
 
 use anda_core::{
     Agent, AgentContext, AgentOutput, BoxError, CompletionFeatures, CompletionRequest,
-    FunctionDefinition, Json, Resource, ToolGroup, Usage,
+    FunctionDefinition, Json, Resource, ToolCall, ToolGroup, ToolOutput, Usage,
 };
 use anda_db_tfs::{TokenizerChain, collect_tokens, jieba_tokenizer};
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,25 @@ pub const TOOLS_SEARCH_NAME: &str = "tools_search";
 pub const TOOLS_SELECT_NAME: &str = "tools_select";
 /// Built-in name for listing capability groups (the group directory).
 pub const TOOLS_GROUPS_NAME: &str = "tools_groups";
+/// Built-in proxy callable for invoking discovered callables without mutating
+/// [`CompletionRequest::tools`].
+pub const TOOLS_CALL_NAME: &str = "tools_call";
+
+/// Always-registered built-in callable names that tools and dynamic providers may not shadow.
+pub(crate) const RESERVED_BUILTIN_NAMES: &[&str] = &[
+    TOOLS_GROUPS_NAME,
+    TOOLS_SEARCH_NAME,
+    TOOLS_SELECT_NAME,
+    TOOLS_CALL_NAME,
+    crate::subagent::SubAgentManager::NAME,
+];
+
+/// Returns whether `name` collides with an always-registered built-in callable.
+pub(crate) fn is_reserved_builtin_name(name: &str) -> bool {
+    RESERVED_BUILTIN_NAMES
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
 
 pub(super) fn observes_discovery(name: &str) -> bool {
     name.eq_ignore_ascii_case(TOOLS_SELECT_NAME) || name.eq_ignore_ascii_case(TOOLS_SEARCH_NAME)
@@ -88,12 +107,33 @@ fn bounded_discovery(mut output: ToolsOutput) -> ToolsOutput {
     output
 }
 
-/// Encodes the public schema and optional language hints under one byte budget.
+/// Encodes the public schema, proxy hints, and optional language hints under one byte budget.
 fn discovery_view(ctx: &AgentCtx, selected: &ToolsOutput) -> Result<Json, BoxError> {
     let mut output = serde_json::to_value(selected)?;
+    let mut remaining = MAX_DISCOVERY_BYTES.saturating_sub(serde_json::to_vec(&output)?.len() + 32);
+    if let Some(dispatch) = ctx.base.get_state::<super::CallableDispatch>()
+        && dispatch.should_hint_proxy(&ctx.base)
+    {
+        let declared = dispatch.declared_tools();
+        let via_proxy: Vec<&str> = selected
+            .tools
+            .iter()
+            .filter(|def| {
+                (def.parameters.as_object().is_some_and(|p| !p.is_empty()) || def.strict.is_some())
+                    && !declared.contains(&def.name.to_ascii_lowercase())
+            })
+            .map(|def| def.name.as_str())
+            .collect();
+        if !via_proxy.is_empty() {
+            let value = json!(via_proxy);
+            let bytes = serde_json::to_vec(&value)?.len() + 24;
+            if bytes <= remaining {
+                output["call_via_tools_call"] = value;
+                remaining = remaining.saturating_sub(bytes);
+            }
+        }
+    }
     if let Some(catalog) = ctx.base.get_state::<super::RequestToolCatalog>() {
-        let mut remaining =
-            MAX_DISCOVERY_BYTES.saturating_sub(serde_json::to_vec(&output)?.len() + 32);
         let mut interfaces = serde_json::Map::new();
         for def in &selected.tools {
             if def.parameters.as_object().is_some_and(|p| p.is_empty()) {
@@ -114,6 +154,17 @@ fn discovery_view(ctx: &AgentCtx, selected: &ToolsOutput) -> Result<Json, BoxErr
     Ok(output)
 }
 
+/// Strategy governing how newly discovered tools are surfaced to subsequent model turns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DiscoveryMode {
+    /// Model activates mid-conversation `tool_additions` natively without breaking prefix cache.
+    NativeAdditions,
+    /// `tools_call` proxy is active and permitted for the current turn.
+    ProxyActive,
+    /// Legacy probe mode (no native additions, no active proxy).
+    LegacyProbe,
+}
+
 /// Runner-side state and policy for tool discovery.
 ///
 /// Owns everything the completion runner must otherwise know about the
@@ -125,8 +176,10 @@ fn discovery_view(ctx: &AgentCtx, selected: &ToolsOutput) -> Result<Json, BoxErr
 ///
 /// The merge policy is `Some(true)` to force request-side merging,
 /// `Some(false)` to keep schemas only in discovery-tool output context, and
-/// `None` to probe: a tool selected twice through `tools_select` signals that
-/// the current model needs request-side merging.
+/// `None` to choose automatically: use native `tool_additions` when supported,
+/// keep `req.tools` static with `tools_call` when the proxy is active (nudging
+/// on a second selection and falling back to merging on a third), or probe via
+/// repeated `tools_select` otherwise.
 #[derive(Debug, Clone, Default)]
 pub struct DiscoveredTools {
     definitions: BTreeMap<String, FunctionDefinition>,
@@ -147,6 +200,11 @@ impl DiscoveredTools {
         self.merge = merge;
     }
 
+    /// Whether request-side merging is active for a model with `native_tool_additions`.
+    pub(super) fn effective_merge(&self, native_tool_additions: bool) -> bool {
+        self.merge.unwrap_or(native_tool_additions)
+    }
+
     /// Whether the lowercased name was legitimately discovered this round.
     pub fn contains(&self, lowercase_name: &str) -> bool {
         self.known_names.contains(lowercase_name)
@@ -160,13 +218,27 @@ impl DiscoveredTools {
         self.selection_counts.clear();
     }
 
+    /// Resets per-tool repeated-selection counts after a context handoff.
+    ///
+    /// Prior discovery outputs were folded into the handoff summary, so a model
+    /// legitimately re-selecting a tool in the fresh window should not be
+    /// penalized as a repeat loop.
+    pub(super) fn reset_selection_counts(&mut self) {
+        self.selection_counts.clear();
+    }
+
     /// Records definitions returned by a discovery tool's output.
     ///
     /// Non-discovery tools and outputs that do not parse as [`ToolsOutput`]
     /// are ignored. In probe mode (`None`), a repeated `tools_select` of the
     /// same name flips the policy to `Some(true)`.
     pub fn observe_output(&mut self, tool_name: &str, output: &Json) {
-        self.observe_scoped(tool_name, output, &BTreeMap::new());
+        self.observe_scoped(
+            tool_name,
+            output,
+            &BTreeMap::new(),
+            DiscoveryMode::LegacyProbe,
+        );
     }
 
     pub(super) fn observe_scoped(
@@ -174,19 +246,20 @@ impl DiscoveredTools {
         tool_name: &str,
         output: &Json,
         scoped_revisions: &BTreeMap<String, Option<String>>,
-    ) {
+        mode: DiscoveryMode,
+    ) -> Vec<String> {
         if !observes_discovery(tool_name) {
-            return;
+            return Vec::new();
         }
 
         let Ok(tools_output) = ToolsOutput::deserialize(output) else {
-            return;
+            return Vec::new();
         };
 
-        let count_selection =
-            tool_name.eq_ignore_ascii_case(TOOLS_SELECT_NAME) && self.merge.is_none();
+        let is_select = tool_name.eq_ignore_ascii_case(TOOLS_SELECT_NAME);
         let mut added = 0;
         let mut seen = BTreeSet::new();
+        let mut repeated_proxy = Vec::new();
         let mut current_size = self.definitions.values().fold(0usize, |size, definition| {
             size.saturating_add(serde_json::to_vec(definition).map_or(usize::MAX, |v| v.len()))
         });
@@ -215,14 +288,31 @@ impl DiscoveredTools {
             } else {
                 self.scoped_revisions.remove(&key);
             }
-            if count_selection {
-                let count = self
-                    .selection_counts
-                    .entry(key.clone())
-                    .and_modify(|count| *count += 1)
-                    .or_insert(1);
-                if *count >= 2 {
-                    self.merge = Some(true);
+            if is_select {
+                match mode {
+                    DiscoveryMode::LegacyProbe if self.merge.is_none() => {
+                        let count = self
+                            .selection_counts
+                            .entry(key.clone())
+                            .and_modify(|count| *count += 1)
+                            .or_insert(1);
+                        if *count >= 2 {
+                            self.merge = Some(true);
+                        }
+                    }
+                    DiscoveryMode::ProxyActive if self.merge != Some(true) => {
+                        let count = self
+                            .selection_counts
+                            .entry(key.clone())
+                            .and_modify(|count| *count += 1)
+                            .or_insert(1);
+                        if *count >= 3 && self.merge.is_none() {
+                            self.merge = Some(true);
+                        } else if *count >= 2 {
+                            repeated_proxy.push(definition.name.clone());
+                        }
+                    }
+                    _ => {}
                 }
             }
             let old_size = self.definitions.get(&key).map_or(0, |definition| {
@@ -247,6 +337,11 @@ impl DiscoveredTools {
                     added += 1;
                 }
             }
+        }
+        if self.merge == Some(true) {
+            Vec::new()
+        } else {
+            repeated_proxy
         }
     }
 
@@ -274,7 +369,15 @@ impl DiscoveredTools {
 
     /// Adds discovered definitions to the request tool list when merging is on.
     pub fn merge_into_request(&self, req: &mut CompletionRequest) {
-        if self.merge != Some(true) || self.definitions.is_empty() {
+        self.merge_into_request_with(req, false);
+    }
+
+    pub(super) fn merge_into_request_with(
+        &self,
+        req: &mut CompletionRequest,
+        native_tool_additions: bool,
+    ) {
+        if !self.effective_merge(native_tool_additions) || self.definitions.is_empty() {
             return;
         }
 
@@ -294,16 +397,27 @@ impl DiscoveredTools {
     /// are merged into the request tools, so full schemas are not duplicated
     /// in the conversation context. Non-discovery outputs are left untouched.
     pub fn compact_output_for_context(&self, tool_name: &str, output: &mut Json) {
-        self.compact_output_for_request(tool_name, output, &[]);
+        self.compact_output_for_request_with(tool_name, output, &[], false);
     }
 
+    #[cfg(test)]
     pub(crate) fn compact_output_for_request(
         &self,
         tool_name: &str,
         output: &mut Json,
         request_tools: &[FunctionDefinition],
     ) {
-        if self.merge != Some(true) {
+        self.compact_output_for_request_with(tool_name, output, request_tools, false);
+    }
+
+    pub(crate) fn compact_output_for_request_with(
+        &self,
+        tool_name: &str,
+        output: &mut Json,
+        request_tools: &[FunctionDefinition],
+        native_tool_additions: bool,
+    ) {
+        if !self.effective_merge(native_tool_additions) {
             return;
         }
 
@@ -356,6 +470,23 @@ impl DiscoveredTools {
         if !tools_output.groups.is_empty() {
             output["groups"] = json!(tools_output.groups);
         }
+    }
+}
+
+/// Appends a tail-only guidance note when a model repeatedly selects the same
+/// tool while `tools_call` proxy mode is active.
+pub(super) fn append_proxy_nudge_note(output: &mut Json, repeated: &[String]) {
+    if repeated.is_empty() {
+        return;
+    }
+    if let Some(obj) = output.as_object_mut() {
+        obj.insert(
+            "note".to_string(),
+            json!(format!(
+                "Schema(s) for [{}] were already returned. Do not call {TOOLS_SELECT_NAME} again; invoke them via {TOOLS_CALL_NAME}(name=\"...\", arguments={{...}}).",
+                repeated.join(", ")
+            )),
+        );
     }
 }
 
@@ -443,7 +574,7 @@ impl Agent<AgentCtx> for ToolsSearch {
     }
 
     fn description(&self) -> String {
-        "Search callable tools and agents by keyword. Returns full callable schemas in this tool output; after a schema is returned, call that tool/agent directly instead of searching again. The output may also include `groups`: related tool bundles (for example one MCP server) with their purpose, usage instructions, and sibling member names to help you combine them."
+        "Search callable tools and agents by keyword. Returns full callable schemas in this tool output; after a schema is returned, invoke that tool/agent instead of searching again. The output may also include `groups`: related tool bundles (for example one MCP server) with their purpose, usage instructions, and sibling member names to help you combine them."
             .to_string()
     }
 
@@ -639,7 +770,7 @@ impl Agent<AgentCtx> for ToolsSelect {
     }
 
     fn description(&self) -> String {
-        "Select callable tools or agents and return full schemas in this tool output for direct tool calls. Use exact names via `tools`; use `query` only when exact names are unknown; use `group` to expand a capability group within the discovery byte budget (discover group ids with `tools_groups`). Do not call tools_select again for the same returned tools. The output may also include `groups`: related tool bundles (for example one MCP server) with their purpose, usage instructions, and sibling member names.".to_string()
+        "Select callable tools or agents and return full schemas in this tool output. Use exact names via `tools`; use `query` only when exact names are unknown; use `group` to expand a capability group within the discovery byte budget (discover group ids with `tools_groups`). Do not call tools_select again for the same returned tools. The output may also include `groups`: related tool bundles (for example one MCP server) with their purpose, usage instructions, and sibling member names.".to_string()
     }
 
     fn definition(&self) -> FunctionDefinition {
@@ -654,7 +785,7 @@ impl Agent<AgentCtx> for ToolsSelect {
                         "items": {
                             "type": "string"
                         },
-                        "description": "Exact callable names to select. After these schemas are returned in this tool output, call the selected tools/agents directly."
+                        "description": "Exact callable names to select. After these schemas are returned in this tool output, invoke the selected tools/agents instead of selecting them again."
                     },
                     "query": {
                         "type": "string",
@@ -866,6 +997,325 @@ impl Agent<AgentCtx> for ToolsGroups {
             ..Default::default()
         })
     }
+}
+
+fn default_empty_object() -> Json {
+    json!({})
+}
+
+/// Parsed arguments for [`ToolsCall`].
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct ToolsCallArgs {
+    /// Exact callable name to invoke (including any routing prefix such as `SA_`).
+    pub name: String,
+    /// Normalized arguments payload forwarded to the target callable.
+    #[serde(default = "default_empty_object")]
+    pub arguments: Json,
+}
+
+impl ToolsCallArgs {
+    /// Parses a `tools_call` argument payload using the same lenient rules as runtime dispatch.
+    pub fn parse(args: &Json) -> Result<Self, String> {
+        parse_tools_call_payload(args).map(|(parsed, _)| parsed)
+    }
+
+    /// Extracts target name and normalized arguments from a [`ToolCall`] when it invokes
+    /// [`TOOLS_CALL_NAME`].
+    ///
+    /// Uses [`Self::parse`] so host UIs, audit logs, and runtime dispatch stay consistent.
+    pub fn from_tool_call(call: &ToolCall) -> Option<Self> {
+        call.name
+            .eq_ignore_ascii_case(TOOLS_CALL_NAME)
+            .then(|| Self::parse(&call.args).ok())
+            .flatten()
+    }
+}
+
+/// Single lenient parser shared by [`ToolsCallArgs`] and runtime dispatch.
+///
+/// Returns the normalized [`ToolsCallArgs`] and whether `arguments` remained a
+/// non-JSON raw string (accepted only when targeting an agent/subagent as its prompt).
+pub(super) fn parse_tools_call_payload(args: &Json) -> Result<(ToolsCallArgs, bool), String> {
+    let Some(map) = args.as_object() else {
+        return Err(format!(
+            "invalid {TOOLS_CALL_NAME} arguments: expected a JSON object with \"name\" and \"arguments\""
+        ));
+    };
+
+    let mut extras: Vec<&str> = map
+        .keys()
+        .map(String::as_str)
+        .filter(|key| *key != "name" && *key != "arguments")
+        .collect();
+    if !extras.is_empty() {
+        extras.sort_unstable();
+        let example_name = map
+            .get("name")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or("target_tool");
+        return Err(format!(
+            "invalid {TOOLS_CALL_NAME} arguments: unexpected top-level field(s) [{}]; nest target parameters inside \"arguments\", e.g. {{\"name\": \"{}\", \"arguments\": {{...}}}}",
+            extras.join(", "),
+            example_name
+        ));
+    }
+
+    let name = map
+        .get("name")
+        .and_then(Json::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            format!("invalid {TOOLS_CALL_NAME} arguments: \"name\" must be a non-empty string")
+        })?
+        .to_string();
+
+    let (arguments, is_raw_string) = match map.get("arguments") {
+        None | Some(Json::Null) => (json!({}), false),
+        Some(obj @ Json::Object(_)) => (obj.clone(), false),
+        Some(Json::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                (json!({}), false)
+            } else if let Ok(parsed @ Json::Object(_)) = serde_json::from_str::<Json>(trimmed) {
+                (parsed, false)
+            } else {
+                (Json::String(raw.clone()), true)
+            }
+        }
+        Some(_) => {
+            return Err(format!(
+                "invalid {TOOLS_CALL_NAME} arguments: \"arguments\" must be a JSON object"
+            ));
+        }
+    };
+
+    Ok((ToolsCallArgs { name, arguments }, is_raw_string))
+}
+
+/// Built-in proxy callable for invoking discovered callables without mutating
+/// [`CompletionRequest::tools`].
+///
+/// Registered in [`AgentSet`](anda_core::AgentSet) alongside `tools_groups`,
+/// `tools_search`, and `tools_select`, but omitted from wildcard listings
+/// (`names == None`) so callers opt into it explicitly by name. Inside a
+/// [`CompletionRunner`](super::CompletionRunner), `tools_call` is intercepted
+/// and unwrapped directly in [`CallableDispatch`](super::CallableDispatch) so
+/// resources, typed hooks, usage accounting, and multimodal `model_output`
+/// pass through without loss. Direct invocation outside a runner fails closed.
+pub struct ToolsCall;
+
+impl Default for ToolsCall {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ToolsCall {
+    /// Function name used when registering the proxy callable.
+    pub const NAME: &'static str = TOOLS_CALL_NAME;
+
+    /// Creates a proxy callable instance.
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Agent<AgentCtx> for ToolsCall {
+    fn name(&self) -> String {
+        Self::NAME.to_string()
+    }
+
+    fn description(&self) -> String {
+        "Invoke a discovered tool or agent by name when it is not declared directly in your tool list (for example, callables listed in `call_via_tools_call` from `tools_search` or `tools_select`). Pass the exact callable name (including any `SA_` prefix) and an `arguments` object matching its `parameters` schema. Do not wrap tools already declared directly in your tool list.".to_string()
+    }
+
+    fn definition(&self) -> FunctionDefinition {
+        FunctionDefinition {
+            name: self.name(),
+            description: self.description(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Exact name of the tool or agent to invoke (including any routing prefix such as `SA_`)."
+                    },
+                    "arguments": {
+                        "type": "object",
+                        "description": "JSON object matching the target callable's `parameters` schema. Pass `{}` if the target takes no parameters.",
+                        "additionalProperties": true
+                    }
+                },
+                "required": ["name", "arguments"],
+                "additionalProperties": false
+            }),
+            // Strict mode requires closed objects with statically enumerated keys,
+            // which cannot express an open target-arguments payload.
+            strict: None,
+        }
+    }
+
+    async fn run(
+        &self,
+        _ctx: AgentCtx,
+        _prompt: String,
+        _resources: Vec<Resource>,
+    ) -> Result<AgentOutput, BoxError> {
+        Err(format!("{TOOLS_CALL_NAME} can only be invoked within a completion runner").into())
+    }
+}
+
+/// Upper bound on target `parameters` schema bytes embedded in a `tools_call` argument error.
+const MAX_ERROR_SCHEMA_BYTES: usize = 4096;
+
+/// Lightweight top-level argument validation against a target tool's JSON Schema.
+///
+/// Checks missing `required` keys, basic primitive types for declared properties,
+/// and unknown keys when `additionalProperties: false` is set alongside explicit
+/// `properties`. Returns `Ok(())` when the schema is not a simple object schema.
+pub(super) fn validate_top_level_tool_args(
+    target_name: &str,
+    schema: &Json,
+    args: &Json,
+) -> Result<(), String> {
+    let Some(schema_obj) = schema.as_object() else {
+        return Ok(());
+    };
+    if schema_obj.get("type").and_then(Json::as_str) != Some("object")
+        || schema_obj.contains_key("oneOf")
+        || schema_obj.contains_key("anyOf")
+        || schema_obj.contains_key("allOf")
+    {
+        return Ok(());
+    }
+    let Some(arg_map) = args.as_object() else {
+        return Err(format!(
+            "invalid arguments for {target_name}: expected a JSON object"
+        ));
+    };
+
+    if let Some(required) = schema_obj.get("required").and_then(Json::as_array) {
+        let missing: Vec<&str> = required
+            .iter()
+            .filter_map(Json::as_str)
+            .filter(|key| !arg_map.contains_key(*key))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "invalid arguments for {target_name}: missing required field(s): [{}]",
+                missing.join(", ")
+            ));
+        }
+    }
+
+    let props = schema_obj.get("properties").and_then(Json::as_object);
+    let reject_unknown = schema_obj.get("additionalProperties") == Some(&Json::Bool(false))
+        && props.is_some_and(|p| !p.is_empty());
+
+    if let Some(props) = props {
+        let mut unknown = Vec::new();
+        for (key, value) in arg_map {
+            if let Some(prop_schema) = props.get(key).and_then(Json::as_object) {
+                if let Some(expected_type) = prop_schema.get("type")
+                    && !json_matches_schema_type(value, expected_type)
+                {
+                    return Err(format!(
+                        "invalid arguments for {target_name}: field \"{key}\" does not match expected type {expected_type}"
+                    ));
+                }
+            } else if reject_unknown {
+                unknown.push(key.as_str());
+            }
+        }
+        if !unknown.is_empty() {
+            unknown.sort_unstable();
+            return Err(format!(
+                "invalid arguments for {target_name}: unknown field(s): [{}]",
+                unknown.join(", ")
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn json_matches_schema_type(value: &Json, schema_type: &Json) -> bool {
+    match schema_type {
+        Json::String(ty) => json_matches_single_type(value, ty),
+        Json::Array(types) => types
+            .iter()
+            .filter_map(Json::as_str)
+            .any(|ty| json_matches_single_type(value, ty)),
+        _ => true,
+    }
+}
+
+fn json_matches_single_type(value: &Json, ty: &str) -> bool {
+    match ty {
+        "null" => value.is_null(),
+        "boolean" => value.is_boolean(),
+        "string" => value.is_string(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        "number" => value.is_number(),
+        "integer" => value.is_i64() || value.is_u64(),
+        _ => true,
+    }
+}
+
+/// Builds a `tools_call` error [`ToolOutput`] carrying a bounded target schema when available.
+pub(super) fn attach_schema_to_error(error: String, schema: Option<&Json>) -> ToolOutput<Json> {
+    let mut payload = serde_json::Map::new();
+    payload.insert("error".to_string(), Json::String(error));
+    if let Some(schema) = schema
+        && schema.as_object().is_some_and(|obj| !obj.is_empty())
+    {
+        if serde_json::to_vec(schema).is_ok_and(|bytes| bytes.len() <= MAX_ERROR_SCHEMA_BYTES) {
+            payload.insert("parameters".to_string(), schema.clone());
+        } else {
+            payload.insert(
+                "hint".to_string(),
+                Json::String(format!(
+                    "Call {TOOLS_SELECT_NAME} with the exact callable name to inspect its full schema."
+                )),
+            );
+        }
+    }
+    ToolOutput {
+        is_error: Some(true),
+        ..ToolOutput::new(Json::Object(payload))
+    }
+}
+
+pub(super) fn is_invalid_args_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("invalid args")
+        || lower.contains("invalid params")
+        || lower.contains("invalid input")
+        || lower.contains("-32602")
+}
+
+/// Returns up to `limit` visible/permitted callable names closest to `query`.
+pub(super) fn suggest_similar_names(
+    candidates: &[FunctionDefinition],
+    query: &str,
+    limit: usize,
+) -> Vec<String> {
+    let normalized = query.trim().to_ascii_lowercase();
+    if normalized.is_empty() || candidates.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let tokens: Vec<(String, usize)> = normalized
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|part| part.len() >= 2)
+        .map(|part| (part.to_string(), 1usize))
+        .collect();
+    let mut matches = rank_search_items(candidates, &normalized, &tokens, false);
+    matches.truncate(limit);
+    matches
 }
 
 #[derive(Debug, Serialize)]
@@ -2342,5 +2792,236 @@ mod budget_tests {
         // runners must keep accepting calls to them.
         assert!(!request.tools.iter().any(|tool| tool.name == "tool_199"));
         assert!(discovered.contains("tool_199"));
+    }
+}
+
+#[cfg(test)]
+mod tools_call_tests {
+    use super::*;
+    use crate::{
+        engine::EngineBuilder,
+        model::{anthropic, gemini, openai},
+    };
+
+    fn assert_union_free(value: &Json) {
+        match value {
+            Json::Object(map) => {
+                for key in ["anyOf", "oneOf", "allOf"] {
+                    assert!(!map.contains_key(key), "schema must not contain {key}");
+                }
+                for child in map.values() {
+                    assert_union_free(child);
+                }
+            }
+            Json::Array(items) => {
+                for child in items {
+                    assert_union_free(child);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn tools_call_definition_is_union_free_and_compatible_with_all_adapters() {
+        let def = ToolsCall::new().definition();
+        assert_eq!(def.name, TOOLS_CALL_NAME);
+        assert_eq!(def.strict, None);
+        assert_eq!(def.parameters["additionalProperties"], json!(false));
+        assert_eq!(def.parameters["required"], json!(["name", "arguments"]));
+        assert_eq!(
+            def.parameters["properties"]["arguments"]["type"],
+            json!("object")
+        );
+        assert_eq!(
+            def.parameters["properties"]["arguments"]["additionalProperties"],
+            json!(true)
+        );
+        assert_union_free(&def.parameters);
+
+        // OpenAI Chat Completions preserves open `arguments` object.
+        let chat_tool = openai::ToolDefinition::from(def.clone());
+        let chat_json = serde_json::to_value(&chat_tool).unwrap();
+        assert_eq!(
+            chat_json["function"]["parameters"]["properties"]["arguments"]["additionalProperties"],
+            json!(true)
+        );
+        assert!(chat_json["function"].get("strict").is_none());
+
+        // OpenAI Responses normalizes strict only when `strict == Some(true)`.
+        let resp_def = def.clone().normalize_strict_parameters();
+        assert_eq!(
+            resp_def.parameters["properties"]["arguments"]["additionalProperties"],
+            json!(true)
+        );
+        assert!(!resp_def.strict.unwrap_or_default());
+
+        // Anthropic Messages keeps open `arguments` and leaves strict unset.
+        let anth_tool = anthropic::types::Tool::from(def.clone());
+        let anth_json = serde_json::to_value(&anth_tool).unwrap();
+        assert_eq!(
+            anth_json["input_schema"]["properties"]["arguments"]["additionalProperties"],
+            json!(true)
+        );
+        assert!(anth_json.get("strict").is_none());
+
+        // Gemini sends standard JSON Schema via `parametersJsonSchema`.
+        let gem_tool = gemini::types::Tool::from(vec![def]);
+        let gem_json = serde_json::to_value(&gem_tool).unwrap();
+        assert_eq!(
+            gem_json["functionDeclarations"][0]["parametersJsonSchema"]["properties"]["arguments"]
+                ["additionalProperties"],
+            json!(true)
+        );
+    }
+
+    #[test]
+    fn parse_tools_call_payload_normalizes_leniently_and_matches_from_tool_call() {
+        // Standard object.
+        let (parsed, raw) =
+            parse_tools_call_payload(&json!({"name": " echo_tool ", "arguments": {"x": 1}}))
+                .unwrap();
+        assert!(!raw);
+        assert_eq!(parsed.name, "echo_tool");
+        assert_eq!(parsed.arguments, json!({"x": 1}));
+
+        // Omitted and null arguments normalize to `{}`.
+        let (omitted, raw) = parse_tools_call_payload(&json!({"name": "ping"})).unwrap();
+        assert!(!raw);
+        assert_eq!(omitted.arguments, json!({}));
+        let (null_args, raw) =
+            parse_tools_call_payload(&json!({"name": "ping", "arguments": null})).unwrap();
+        assert!(!raw);
+        assert_eq!(null_args.arguments, json!({}));
+
+        // Stringified JSON object is unwrapped identically in both parser and `from_tool_call`.
+        let stringified_call = ToolCall {
+            name: "Tools_Call".to_string(),
+            args: json!({"name": "read_file", "arguments": "{\"path\":\"a.rs\"}"}),
+            ..Default::default()
+        };
+        let from_call = ToolsCallArgs::from_tool_call(&stringified_call).unwrap();
+        assert_eq!(from_call.name, "read_file");
+        assert_eq!(from_call.arguments, json!({"path": "a.rs"}));
+
+        // Non-JSON string is flagged as raw string (for agents).
+        let (raw_str, is_raw) =
+            parse_tools_call_payload(&json!({"name": "echo_agent", "arguments": "hello world"}))
+                .unwrap();
+        assert!(is_raw);
+        assert_eq!(raw_str.arguments, json!("hello world"));
+
+        // Empty string normalizes to `{}`.
+        let (empty_str, is_raw) =
+            parse_tools_call_payload(&json!({"name": "ping", "arguments": "   "})).unwrap();
+        assert!(!is_raw);
+        assert_eq!(empty_str.arguments, json!({}));
+
+        // Flattened top-level fields are rejected with an actionable example.
+        let err =
+            parse_tools_call_payload(&json!({"name": "read_file", "path": "a.rs"})).unwrap_err();
+        assert!(err.contains("unexpected top-level field(s) [path]"));
+        assert!(err.contains("{\"name\": \"read_file\", \"arguments\": {...}}"));
+
+        // Empty name and non-object arguments are rejected.
+        assert!(parse_tools_call_payload(&json!({"name": "  ", "arguments": {}})).is_err());
+        assert!(parse_tools_call_payload(&json!({"name": "x", "arguments": [1, 2]})).is_err());
+        assert!(parse_tools_call_payload(&json!("not an object")).is_err());
+        assert!(
+            ToolsCallArgs::from_tool_call(&ToolCall {
+                name: "other_tool".to_string(),
+                args: json!({"name": "x", "arguments": {}}),
+                ..Default::default()
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn validate_top_level_tool_args_and_bounded_error_schema() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "limit": {"type": ["integer", "null"]}
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        });
+        assert!(validate_top_level_tool_args("read", &schema, &json!({"path": "a.rs"})).is_ok());
+        assert!(
+            validate_top_level_tool_args("read", &schema, &json!({"path": "a.rs", "limit": null}))
+                .is_ok()
+        );
+        assert!(
+            validate_top_level_tool_args("read", &schema, &json!({"path": "a.rs", "limit": 10}))
+                .is_ok()
+        );
+        let missing = validate_top_level_tool_args("read", &schema, &json!({})).unwrap_err();
+        assert!(missing.contains("missing required field(s): [path]"));
+        let bad_type =
+            validate_top_level_tool_args("read", &schema, &json!({"path": 123})).unwrap_err();
+        assert!(bad_type.contains("field \"path\""));
+        let bad_int =
+            validate_top_level_tool_args("read", &schema, &json!({"path": "a.rs", "limit": 1.5}))
+                .unwrap_err();
+        assert!(bad_int.contains("field \"limit\""));
+        let extra =
+            validate_top_level_tool_args("read", &schema, &json!({"path": "a.rs", "extra": true}))
+                .unwrap_err();
+        assert!(extra.contains("unknown field(s): [extra]"));
+
+        // Small schema is embedded; oversized schema degrades to a hint.
+        let small = attach_schema_to_error("bad args".into(), Some(&schema));
+        assert_eq!(small.is_error, Some(true));
+        assert_eq!(small.output["parameters"], schema);
+
+        let huge_schema = json!({
+            "type": "object",
+            "description": "x".repeat(MAX_ERROR_SCHEMA_BYTES + 256),
+            "properties": {}
+        });
+        let large = attach_schema_to_error("bad args".into(), Some(&huge_schema));
+        assert!(large.output.get("parameters").is_none());
+        assert!(
+            large.output["hint"]
+                .as_str()
+                .unwrap()
+                .contains(TOOLS_SELECT_NAME)
+        );
+    }
+
+    #[test]
+    fn compact_output_for_request_drops_call_via_tools_call_when_merged() {
+        let mut discovered = DiscoveredTools::default();
+        discovered.set_merge_policy(Some(true));
+        let mut output = json!({
+            "tools": [{
+                "name": "echo_tool",
+                "description": "echo",
+                "parameters": {"type": "object", "properties": {"input": {"type": "string"}}},
+                "strict": true
+            }],
+            "total_tools": 1,
+            "call_via_tools_call": ["echo_tool"]
+        });
+        discovered.observe_output(TOOLS_SELECT_NAME, &output);
+        discovered.compact_output_for_request(TOOLS_SELECT_NAME, &mut output, &[]);
+        assert!(output.get("call_via_tools_call").is_none());
+        assert_eq!(output["tools"][0], json!({"name": "echo_tool"}));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tools_call_direct_run_fails_closed_outside_runner() {
+        let ctx = EngineBuilder::new().mock_ctx();
+        let err = ToolsCall::new()
+            .run(
+                ctx,
+                json!({"name": "echo_tool", "arguments": {}}).to_string(),
+                vec![],
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("completion runner"));
     }
 }

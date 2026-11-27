@@ -72,7 +72,10 @@ use structured_logger::unix_ms;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
 
 use crate::{
-    context::{AgentCtx, BaseCtx, ToolsGroups, ToolsSearch, ToolsSelect, Web3SDK},
+    context::{
+        AgentCtx, BaseCtx, TOOLS_CALL_NAME, ToolsCall, ToolsGroups, ToolsSearch, ToolsSelect,
+        Web3SDK, is_reserved_builtin_name,
+    },
     hook::{Hook, Hooks},
     management::{BaseManagement, Management, Visibility},
     memory::Conversations,
@@ -348,9 +351,15 @@ impl Engine {
 
     /// Returns metadata for registered agents.
     ///
-    /// When `names` is `Some`, only matching names are returned.
+    /// When `names` is `Some`, only matching names are returned. Wildcard
+    /// listings (`None`) omit [`TOOLS_CALL_NAME`], which is opt-in by explicit
+    /// name.
     pub fn agents(&self, names: Option<&[String]>) -> Vec<Function> {
-        self.ctx.agents.functions(names)
+        let mut functions = self.ctx.agents.functions(names);
+        if names.is_none() {
+            functions.retain(|f| !f.definition.name.eq_ignore_ascii_case(TOOLS_CALL_NAME));
+        }
+        functions
     }
 
     /// Returns metadata for registered tools.
@@ -364,6 +373,9 @@ impl Engine {
                 .map(|f| f.definition.name.to_ascii_lowercase()),
         );
         for function in self.ctx.tool_providers.functions(names) {
+            if is_reserved_builtin_name(&function.definition.name) {
+                continue;
+            }
             if seen.insert(function.definition.name.to_ascii_lowercase()) {
                 functions.push(function);
             }
@@ -495,6 +507,7 @@ impl EngineBuilder {
         agents
             .add(Arc::new(ToolsGroups::new()), Some("flash".to_string()))
             .unwrap();
+        agents.add(Arc::new(ToolsCall::new()), None).unwrap();
         EngineBuilder {
             info: AgentInfo {
                 handle: "anda".to_string(),
@@ -567,6 +580,13 @@ impl EngineBuilder {
     where
         T: Tool<BaseCtx> + Send + Sync + 'static,
     {
+        if is_reserved_builtin_name(&tool.name()) {
+            return Err(format!(
+                "tool name {} is reserved for a built-in callable",
+                tool.name()
+            )
+            .into());
+        }
         self.tools.add(tool)?;
         Ok(self)
     }
@@ -575,6 +595,13 @@ impl EngineBuilder {
     /// Returns an error if any tool already exists.
     pub fn register_tools(mut self, tools: ToolSet<BaseCtx>) -> Result<Self, BoxError> {
         for tool in tools {
+            if is_reserved_builtin_name(&tool.name()) {
+                return Err(format!(
+                    "tool name {} is reserved for a built-in callable",
+                    tool.name()
+                )
+                .into());
+            }
             self.tools.add_dyn(tool)?;
         }
 

@@ -34,7 +34,7 @@ Anda は、モデル、ツール、メモリ、ほかのエージェントを 1 
    ノートは上限付き検索と任意のコンテキスト索引に対応し、検証済みのセッションタスクはコンテキスト圧縮後に復元されます。[ノートとタスク](./docs/note-todo.md)を参照してください。
 
 6. **発見フローに対応したツールバンドル**
-   静的 tools、動的 providers、MCP servers は capability groups を公開できるため、agents は `tools_groups` で関連ツールのまとまりを確認し、schema が必要になった時だけ `tools_select` で group を展開できます。
+   静的 tools、動的 providers、MCP servers は capability groups を公開できるため、agents は `tools_groups` で関連ツールのまとまりを確認し、必要時に `tools_select` で schema を展開し、さらに任意の組み込み `tools_call` プロキシ経由でリクエストのツール宣言プレフィックスを変更せずに発見済み機能を呼び出せます。
 
    MCP 統合は、カタログと受信データの上限、安定したルーティング、モデル向け画像結果、呼び出しポリシー、オプトインの elicitation・リソース API を提供します。[MCP 統合ガイド](MCP_INTEGRATION.md)を参照してください。
 
