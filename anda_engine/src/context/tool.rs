@@ -351,11 +351,7 @@ impl DiscoveredTools {
                 }
             }
         }
-        if self.merge == Some(true) {
-            Vec::new()
-        } else {
-            repeated_proxy
-        }
+        repeated_proxy
     }
 
     pub(super) fn refresh_scoped(&mut self, ctx: &super::BaseCtx) {

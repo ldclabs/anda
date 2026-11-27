@@ -403,7 +403,7 @@ include raw comments within each event. rmcp still owns lifecycle negotiation,
 JSON-RPC decoding/routing, subscriptions and authentication; the byte/HTTP
 adapters enforce bounds before SDK decoding. Header/body errors omit raw bodies.
 The HTTP adapter decodes SSE with `sse-stream` 0.3 and moves the event name,
-data, ID and retry delay into the 0.2 event type required by rmcp 3.11.
+data, ID and retry delay into the 0.2 event type required by rmcp 3.12.
 
 Discovery outputs are limited to 256 KiB; complete schemas that do not fit are
 omitted, and callers can select omitted tools by exact name. Accumulated

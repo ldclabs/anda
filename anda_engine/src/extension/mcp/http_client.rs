@@ -431,6 +431,9 @@ impl StreamableHttpClient for McpHttpClient {
         if response.status() == StatusCode::METHOD_NOT_ALLOWED {
             return Err(StreamableHttpError::ServerDoesNotSupportSse);
         }
+        if response.status() == StatusCode::NOT_FOUND && session.is_some() {
+            return Err(StreamableHttpError::SessionExpired);
+        }
         if let Some(error) = http_status_error(response.status(), response.headers()) {
             return Err(error.into());
         }
@@ -795,6 +798,51 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, StreamableHttpError::Client(HttpError::Limit)));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn get_stream_maps_session_404_to_session_expired() {
+        use axum::{Router, routing::get};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri: Arc<str> = Arc::from(format!("http://{}/mcp", listener.local_addr().unwrap()));
+        let app = Router::new().route("/mcp", get(|| async { StatusCode::NOT_FOUND }));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = McpHttpClient::new(256).unwrap();
+        let err = match client
+            .get_stream(
+                uri.clone(),
+                Some(Arc::from("sess-1")),
+                Some("evt-1".into()),
+                None,
+                HashMap::new(),
+            )
+            .await
+        {
+            Ok(_) => panic!("expected SessionExpired"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, StreamableHttpError::SessionExpired),
+            "{err:?}"
+        );
+
+        let err = match client
+            .get_stream(uri, None, Some("evt-1".into()), None, HashMap::new())
+            .await
+        {
+            Ok(_) => panic!("expected HTTP 404 client status error"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, StreamableHttpError::Client(HttpError::Status(404))),
+            "{err:?}"
+        );
 
         server.abort();
     }

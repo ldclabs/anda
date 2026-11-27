@@ -14,7 +14,9 @@ All notable changes to the Anda project will be documented in this file.
 - Gemini sends supported tool images and documents in `functionResponse.parts`
   during tool calls and history replay. The old model-name-based text fallback
   has been removed.
-- Updated the workspace `rmcp` dependency to 3.12.
+- Updated the workspace `rmcp` dependency to 3.12 and aligned the MCP
+  Streamable HTTP `GET` adapter to treat HTTP 404 responses on session-scoped
+  SSE requests as `SessionExpired`.
 - While the `tools_call` proxy is active, repeated `tools_select` calls no
   longer switch the discovered-tool merge policy to `Some(true)`. Selection
   counts accumulate over the session and include `query` results, so the old

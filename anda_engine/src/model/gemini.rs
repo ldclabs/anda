@@ -585,6 +585,10 @@ mod tests {
             types::ThinkingLevel::from(ModelEffort::Max),
             types::ThinkingLevel::XHigh
         );
+        assert_eq!(
+            serde_json::from_value::<types::ThinkingLevel>(json!("XHIGH")).unwrap(),
+            types::ThinkingLevel::XHigh
+        );
 
         let default_client = Client::new("test-key", None);
         assert_eq!(default_client.endpoint, API_BASE_URL);

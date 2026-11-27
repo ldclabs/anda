@@ -82,7 +82,7 @@ reqwest = { version = "0.13", features = [
   # "hickory-dns",
 ], default-features = true }
 sse-stream = "0.3"
-# rmcp 3.11 exposes 0.2 event types in BoxedSseResponse.
+# rmcp 3.12 exposes 0.2 event types in BoxedSseResponse.
 rmcp-sse-stream = { package = "sse-stream", version = "0.2" }
 rmcp = { version = "3.12", default-features = false, features = [
   "client",
