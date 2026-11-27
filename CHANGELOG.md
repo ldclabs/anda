@@ -4,6 +4,11 @@ All notable changes to the Anda project will be documented in this file.
 
 ## [Unreleased]
 
+## [anda_engine 0.18.2] — 2026-11-27
+
+- Rust callers using struct literals must account for new fields on
+  `McpServerConfig`, `OAuthAuthorizationCodeConfig`, and `McpOAuthMetadata`.
+  The server config constructors keep skills disabled by default.
 - Added the built-in opt-in `tools_call` proxy callable (`ToolsCall`,
   `ToolsCallArgs`, `TOOLS_CALL_NAME`) to invoke discovered tools, agents, and
   `SA_` subagents without mutating `CompletionRequest::tools` on models that do
@@ -27,8 +32,7 @@ All notable changes to the Anda project will be documented in this file.
   provider tools with reserved names.
 - `tools_call` argument pre-checks accept omitted nullable or defaulted fields
   for strict definitions. Provider schemas retain their own required fields.
-  Strict-normalized schemas from `tool_definition` list every property in
-  `required`, so calls like `read_file` with only `path` were rejected.
+  For example, a proxied `read_file` call can supply just `path`.
 - Native `tool_additions` activation sets the merge policy to `Some(true)`,
   including for tools discovered earlier in proxy mode. Activated tools stay
   declared when a later turn runs on another model or below max effort.
@@ -36,12 +40,6 @@ All notable changes to the Anda project will be documented in this file.
   output now points at `tools_call` and repeat selections get the nudge. The
   proxy must be declared on the calling turn. Only executable, undeclared
   targets available through the proxy count toward the repeat-selection fallback.
-
-## [anda_engine 0.18.2] — 2026-11-27
-
-- Rust callers using struct literals must account for new fields on
-  `McpServerConfig`, `OAuthAuthorizationCodeConfig`, and `McpOAuthMetadata`.
-  The server config constructors keep skills disabled by default.
 - Hosts can opt into MCP Skills to list skills, fetch manifests, and verify
   static files by size and SHA-256 digest. Resource-enabled hosts can read
   directories. Servers offering only skills or resources can connect with an
