@@ -4,6 +4,27 @@ All notable changes to the Anda project will be documented in this file.
 
 ## [Unreleased]
 
+## [anda_engine 0.18.2] — 2026-11-27
+
+- Rust callers using struct literals must account for new fields on
+  `McpServerConfig`, `OAuthAuthorizationCodeConfig`, and `McpOAuthMetadata`.
+  The server config constructors keep skills disabled by default.
+- Hosts can opt into MCP Skills to list skills, fetch manifests, and verify
+  static files by size and SHA-256 digest. Resource-enabled hosts can read
+  directories. Servers offering only skills or resources can connect with an
+  empty tool catalog.
+- Resource reads and direct server tool calls support multi-round responses.
+  Long-running tasks can collect user input through the host's elicitation
+  handler and finish with an empty result.
+- MCP OAuth supports confidential clients, Client ID Metadata Documents, and
+  cumulative scope upgrades. Reconnects reuse the discovered resource metadata
+  URL, and credential-store read failures abort a scope upgrade.
+- Streamable HTTP applies per-response limits, and stdio bounds each message
+  line. HTTP 429 and 5xx status errors carry `Retry-After` when available.
+- Shell background hooks fire only when the starting call returns a running
+  session. Commands that finish before that call reads their status no longer
+  trigger the hooks.
+
 ## [anda_engine 0.18.1] — 2026-11-20
 
 - Hosts can install a `RequestToolCatalog` to expose a provider for one
