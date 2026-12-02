@@ -4,6 +4,23 @@ All notable changes to the Anda project will be documented in this file.
 
 ## [Unreleased]
 
+## [anda_core 0.17.4, anda_engine 0.19.0, anda_engine_server 0.19.0, anda_web3_client 0.20.0, anda_cli 0.17.3] — 2026-12-02
+
+- The engine's public memory API now uses `anda_kip` and `anda_cognitive_nexus`
+  0.16. Upgrade both crates together. On first open, Nexus updates the bundled
+  schemas and indexes existing string-valued Proposition objects. Use Nexus
+  0.16 or later to reopen an upgraded store.
+- `anda_engine_server` 0.19 takes `Engine` from `anda_engine` 0.19, and
+  `anda_web3_client` 0.20 implements that engine's `Web3ClientFeatures` trait.
+- The Web3 client now accepts `Agent` and `Identity` from `ic-agent` 0.50.
+  The new minimums for `ic_cose` (0.12.1), `ic_auth_verifier` (0.10.7), and
+  `ic_tee_gateway_sdk` (0.8.2) keep the client and gateway on the same
+  signing types. The CLI now uses `anda_web3_client` 0.20.
+- Raised the workspace minimums for `http` to 1.6, `ic-oss-types` to 1.4.3,
+  and `ic_auth_types` to 0.10.7. MCP HTTP configuration now rejects non-ASCII
+  header values, and Base64 fields in JSON RPC envelopes reject excess padding
+  such as `AQI==`.
+
 ## [anda_engine 0.18.3] — 2026-11-27
 
 - The Gemini client now defaults to `gemini-4-hydrogen` when no model is specified.

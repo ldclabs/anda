@@ -37,7 +37,7 @@ The crate has no default optional features.
 
 ```toml
 [dependencies]
-anda_engine = "0.18"
+anda_engine = "0.19"
 ```
 
 ## Quick Start
@@ -359,9 +359,10 @@ subagents are not cancelled by removing their catalog entries; hosts own session
 
 The `memory` module stores conversations, resources, artifacts, usage, steering messages, and follow-up messages. It uses AndaDB collections and exposes KIP-backed tools for persistent agent memory through the Cognitive Nexus.
 
-The public memory API uses `anda_kip` and `anda_cognitive_nexus` 0.15. Update
-both dependencies alongside `anda_engine` 0.18 when passing their Rust types
-to or from the engine.
+The public memory API uses `anda_kip` and `anda_cognitive_nexus` 0.16. Update
+both dependencies alongside `anda_engine` 0.19 when passing their Rust types
+to or from the engine. Nexus upgrades existing stores on first open. Use Nexus
+0.16 or later to reopen them.
 
 Conversation listings return a continuation cursor when the index contains an
 older page. Expiration removes whole hour buckets preceding the cutoff hour

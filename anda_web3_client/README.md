@@ -27,12 +27,12 @@ Endpoints passed to the signed HTTP/RPC calls must be trusted: requests are sign
 Enable `client` in your dependency:
 
 ```toml
-anda_web3_client = { version = "0.19", features = ["client"] }
+anda_web3_client = { version = "0.20", features = ["client"] }
 ```
 
-Applications that import `CoseSDK` or `CanisterCaller` directly need matching
-versions of `ic_cose` and `ic_cose_types`. `anda_web3_client` 0.18 implements
-the traits from version 0.12 of both crates.
+Use `ic-agent` 0.50 when supplying an `Agent` or `Identity` to the client
+builder. The client implements `Web3ClientFeatures` from `anda_engine` 0.19,
+`CoseSDK` from `ic_cose` 0.12.1, and `CanisterCaller` from `ic_cose_types` 0.12.
 
 Provide a persistent, securely generated 48-byte root secret when using key
 operations. Generate it once, keep it in your secret store, and reuse it across
