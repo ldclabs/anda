@@ -375,6 +375,7 @@ fn finalize_content_block(
 }
 
 fn response_from_stream_events(
+    model_name: &str,
     events: Vec<types::StreamEvent>,
 ) -> Result<types::CreateMessageResponse, BoxError> {
     let mut id = String::new();
@@ -437,7 +438,7 @@ fn response_from_stream_events(
                 );
                 return Err(Box::new(
                     ModelError::new(format!(
-                        "Completion stream failed, type: {}, message: {}",
+                        "Completion stream failed, model: {model_name}, type: {}, message: {}",
                         error.r#type, error.message
                     ))
                     .with_retryable(retryable),
@@ -453,8 +454,10 @@ fn response_from_stream_events(
     }
     if !saw_stop || stop_reason.is_none() {
         return Err(Box::new(
-            ModelError::new("Anthropic stream ended before message_stop and stop_reason")
-                .with_retryable(true),
+            ModelError::new(format!(
+                "Anthropic stream ended before message_stop and stop_reason, model: {model_name}"
+            ))
+            .with_retryable(true),
         ));
     }
 
@@ -969,10 +972,11 @@ impl WireFormat for CompletionModel {
     }
 
     fn aggregate_stream(
+        model: &str,
         items: Vec<Self::StreamItem>,
         _done: bool,
     ) -> Result<Self::Response, BoxError> {
-        response_from_stream_events(items)
+        response_from_stream_events(model, items)
     }
 
     fn parse_response(
@@ -1354,11 +1358,11 @@ mod tests {
                 .map(|event| serde_json::from_value(event.clone()).unwrap())
                 .collect::<Vec<_>>()
         };
-        let err = response_from_stream_events(parse()).unwrap_err();
+        let err = response_from_stream_events("claude-test", parse()).unwrap_err();
         assert!(crate::model::is_retryable_box_error(&err));
         let mut complete = parse();
         complete.push(types::StreamEvent::MessageStop);
-        let output = response_from_stream_events(complete)
+        let output = response_from_stream_events("claude-test", complete)
             .unwrap()
             .try_into(vec![], vec![])
             .unwrap();
@@ -1456,20 +1460,24 @@ mod tests {
     #[test]
     fn stream_event_aggregation_covers_usage_merges_and_errors() {
         assert_eq!(
-            response_from_stream_events(Vec::new())
+            response_from_stream_events("claude-test", Vec::new())
                 .unwrap_err()
                 .to_string(),
             "No streamed Anthropic message"
         );
 
-        let stream_error = response_from_stream_events(vec![
-            serde_json::from_value::<types::StreamEvent>(json!({
-                "type": "error",
-                "error": {"type": "overloaded_error", "message": "try later"}
-            }))
-            .unwrap(),
-        ])
+        let stream_error = response_from_stream_events(
+            "claude-test",
+            vec![
+                serde_json::from_value::<types::StreamEvent>(json!({
+                    "type": "error",
+                    "error": {"type": "overloaded_error", "message": "try later"}
+                }))
+                .unwrap(),
+            ],
+        )
         .unwrap_err();
+        assert!(stream_error.to_string().contains("model: claude-test"));
         assert!(stream_error.to_string().contains("overloaded_error"));
         assert!(stream_error.to_string().contains("try later"));
 
@@ -1569,7 +1577,7 @@ mod tests {
             serde_json::from_value::<types::StreamEvent>(json!({"type": "message_stop"})).unwrap(),
         ];
 
-        let response = response_from_stream_events(events).unwrap();
+        let response = response_from_stream_events("claude-test", events).unwrap();
         assert_eq!(response.stop_reason, Some(types::StopReason::StopSequence));
         assert_eq!(response.stop_sequence.as_deref(), Some("END"));
         assert_eq!(response.usage.input_tokens, 11);
@@ -1922,7 +1930,7 @@ mod tests {
             serde_json::from_value::<types::StreamEvent>(json!({"type": "message_stop"})).unwrap(),
         ];
 
-        let response = response_from_stream_events(events).unwrap();
+        let response = response_from_stream_events("claude-test", events).unwrap();
         assert!(!response.maybe_failed());
 
         let output = response.try_into(vec![], vec![]).unwrap();
@@ -1992,7 +2000,7 @@ mod tests {
                     .unwrap(),
             ];
 
-            let response = response_from_stream_events(events).unwrap();
+            let response = response_from_stream_events("claude-test", events).unwrap();
             let output = response.try_into(vec![], vec![]).unwrap();
             assert_eq!(
                 output.content, "kept",

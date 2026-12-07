@@ -4,6 +4,29 @@ All notable changes to the Anda project will be documented in this file.
 
 ## [Unreleased]
 
+## [anda_engine 0.19.1] — 2026-12-07
+
+- Rust callers matching `model::openai::types::StreamEvent::Error` must account
+  for the new `error_type: Option<String>` field
+  (`#[serde(skip_serializing_if = "Option::is_none")]`).
+- OpenAI Responses `StreamEvent::deserialize` now accepts both the nested
+  `error: { type, code, message }` object returned by `/v1/responses` SSE error
+  events and the legacy flat `{ code, message }` shape, preserving raw payload
+  text instead of collapsing unrecognized or non-string error shapes to an empty
+  `code: unknown, message: ` error. `ResponseError.code` and `message` also
+  default when `null` so `response.failed` events stay typed.
+- OpenAI Chat and Responses stream error classification now share retryability
+  checks across both `code` and `type` (`server_error`, `rate_limit_exceeded`,
+  `rate_limit_error`, `too_many_requests`).
+- Stream aggregation errors across OpenAI (Chat and Responses), Anthropic, and
+  Gemini now include `model: <name>` in error messages, matching transport and
+  HTTP status failure formatting. Responses stream errors also include `type`
+  alongside `code` when both are present and distinct.
+- `is_retryable_reqwest_error` now treats request-phase transient I/O errors
+  (`UnexpectedEof`, `ConnectionReset`, `ConnectionAborted`, `BrokenPipe`,
+  `TimedOut` — including `rustls` peer closes without TLS `close_notify`) as
+  retryable without matching permanent errors such as `InvalidData`.
+
 ## [anda_core 0.17.4, anda_engine 0.19.0, anda_engine_server 0.19.0, anda_web3_client 0.20.0, anda_cli 0.17.3] — 2026-12-02
 
 - The engine's public memory API now uses `anda_kip` and `anda_cognitive_nexus`

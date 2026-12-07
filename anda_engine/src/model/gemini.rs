@@ -182,6 +182,7 @@ fn append_gemini_parts(target: &mut Vec<types::Part>, parts: Vec<types::Part>) {
 }
 
 fn response_from_stream_chunks(
+    model_name: &str,
     chunks: Vec<types::GenerateContentResponse>,
 ) -> Result<types::GenerateContentResponse, BoxError> {
     let mut candidates = BTreeMap::<u32, types::Candidate>::new();
@@ -270,7 +271,10 @@ fn response_from_stream_chunks(
         })
     {
         return Err(Box::new(
-            ModelError::new("Gemini stream ended before finishReason").with_retryable(true),
+            ModelError::new(format!(
+                "Gemini stream ended before finishReason, model: {model_name}"
+            ))
+            .with_retryable(true),
         ));
     }
 
@@ -382,10 +386,11 @@ impl WireFormat for CompletionModel {
     }
 
     fn aggregate_stream(
+        model: &str,
         items: Vec<Self::StreamItem>,
         _done: bool,
     ) -> Result<Self::Response, BoxError> {
-        response_from_stream_chunks(items)
+        response_from_stream_chunks(model, items)
     }
 
     fn parse_response(
@@ -471,11 +476,11 @@ mod tests {
                 .unwrap()
             })
             .collect();
-        let error = response_from_stream_chunks(chunks.clone()).unwrap_err();
+        let error = response_from_stream_chunks("gemini-test", chunks.clone()).unwrap_err();
         assert!(crate::model::is_retryable_box_error(&error));
         chunks
             .push(serde_json::from_value(json!({"candidates":[{"finishReason":"STOP"}]})).unwrap());
-        let output = response_from_stream_chunks(chunks)
+        let output = response_from_stream_chunks("gemini-test", chunks)
             .unwrap()
             .try_into(vec![], vec![])
             .unwrap();
@@ -487,7 +492,7 @@ mod tests {
         );
 
         let incomplete_call = serde_json::from_value(json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup","args":{}}}]}}]})).unwrap();
-        assert!(response_from_stream_chunks(vec![incomplete_call]).is_err());
+        assert!(response_from_stream_chunks("gemini-test", vec![incomplete_call]).is_err());
     }
 
     #[test]
@@ -508,7 +513,7 @@ mod tests {
         }
         let blocked =
             serde_json::from_value(json!({"promptFeedback":{"blockReason":"SAFETY"}})).unwrap();
-        let out = response_from_stream_chunks(vec![blocked])
+        let out = response_from_stream_chunks("gemini-test", vec![blocked])
             .unwrap()
             .try_into(vec![], vec![])
             .unwrap();
@@ -632,7 +637,7 @@ mod tests {
     #[test]
     fn stream_chunk_aggregation_covers_metadata_replacements_and_errors() {
         assert_eq!(
-            response_from_stream_chunks(Vec::new())
+            response_from_stream_chunks("gemini-test", Vec::new())
                 .unwrap_err()
                 .to_string(),
             "No streamed Gemini response"
@@ -703,7 +708,7 @@ mod tests {
             .unwrap(),
         ];
 
-        let response = response_from_stream_chunks(chunks).unwrap();
+        let response = response_from_stream_chunks("gemini-test", chunks).unwrap();
         assert_eq!(
             response.prompt_feedback.unwrap().block_reason,
             Some(types::BlockReason::Other)
@@ -1018,7 +1023,7 @@ mod tests {
             .unwrap(),
         ];
 
-        let response = response_from_stream_chunks(chunks).unwrap();
+        let response = response_from_stream_chunks("gemini-test", chunks).unwrap();
         assert!(!response.maybe_failed());
         assert_eq!(response.response_id.as_deref(), Some("resp_1"));
         assert!(matches!(

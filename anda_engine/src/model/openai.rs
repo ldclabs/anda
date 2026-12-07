@@ -1150,7 +1150,15 @@ impl ChatCompletionChoiceStreamBuilder {
     }
 }
 
+fn is_retryable_stream_error_kind(kind: Option<&str>) -> bool {
+    matches!(
+        kind,
+        Some("server_error" | "rate_limit_exceeded" | "rate_limit_error" | "too_many_requests")
+    )
+}
+
 fn chat_completion_response_from_stream_chunks(
+    model_name: &str,
     chunks: Vec<ChatCompletionStreamChunk>,
     done: bool,
 ) -> Result<CompletionResponse, BoxError> {
@@ -1166,15 +1174,14 @@ fn chat_completion_response_from_stream_chunks(
     for chunk in chunks {
         if let Some(error) = chunk.error {
             // OpenAI reports server errors by `type` with a null `code`.
-            let retryable = ["code", "type"].into_iter().any(|key| {
-                matches!(
-                    error.get(key).and_then(Json::as_str),
-                    Some("server_error" | "rate_limit_exceeded")
-                )
-            });
+            let retryable = ["code", "type"]
+                .into_iter()
+                .any(|key| is_retryable_stream_error_kind(error.get(key).and_then(Json::as_str)));
             return Err(Box::new(
-                super::ModelError::new(format!("Completion stream failed: {error}"))
-                    .with_retryable(retryable),
+                super::ModelError::new(format!(
+                    "Completion stream failed, model: {model_name}, error: {error}"
+                ))
+                .with_retryable(retryable),
             ));
         }
         if id.is_empty() {
@@ -1220,8 +1227,10 @@ fn chat_completion_response_from_stream_chunks(
             .any(|choice| choice.finish_reason.is_empty())
     {
         return Err(Box::new(
-            super::ModelError::new("Completion stream ended before finish_reason or [DONE]")
-                .with_retryable(true),
+            super::ModelError::new(format!(
+                "Completion stream ended before finish_reason or [DONE], model: {model_name}"
+            ))
+            .with_retryable(true),
         ));
     }
     if object == "chat.completion.chunk" || object.is_empty() {
@@ -1246,6 +1255,7 @@ fn chat_completion_response_from_stream_chunks(
 }
 
 fn responses_response_from_stream_events(
+    model_name: &str,
     events: Vec<types::StreamEvent>,
 ) -> Result<types::CompletionResponse, BoxError> {
     let mut last_response = None;
@@ -1264,15 +1274,25 @@ fn responses_response_from_stream_events(
                 terminal = true;
                 last_response = Some(response);
             }
-            types::StreamEvent::Error { code, message } => {
-                let retryable = matches!(
-                    code.as_deref(),
-                    Some("server_error" | "rate_limit_exceeded" | "rate_limit_error")
-                );
+            types::StreamEvent::Error {
+                code,
+                error_type,
+                message,
+            } => {
+                let retryable = [code.as_deref(), error_type.as_deref()]
+                    .into_iter()
+                    .any(is_retryable_stream_error_kind);
+                let detail = match (error_type.as_deref(), code.as_deref()) {
+                    (Some(error_type), Some(code)) if error_type != code => {
+                        format!("type: {error_type}, code: {code}")
+                    }
+                    (_, Some(code)) => format!("code: {code}"),
+                    (Some(error_type), None) => format!("type: {error_type}"),
+                    (None, None) => "code: unknown".to_string(),
+                };
                 return Err(Box::new(
                     super::ModelError::new(format!(
-                        "Completion stream failed, code: {}, message: {message}",
-                        code.as_deref().unwrap_or("unknown")
+                        "Completion stream failed, model: {model_name}, {detail}, message: {message}"
                     ))
                     .with_retryable(retryable),
                 ));
@@ -1287,8 +1307,10 @@ fn responses_response_from_stream_events(
     let mut response = last_response.ok_or("No streamed completion response")?;
     if !terminal {
         return Err(Box::new(
-            super::ModelError::new("Completion stream ended before a terminal response")
-                .with_retryable(true),
+            super::ModelError::new(format!(
+                "Completion stream ended before a terminal response, model: {model_name}"
+            ))
+            .with_retryable(true),
         ));
     }
     if response.output.is_empty() && !output_items.is_empty() {
@@ -1762,10 +1784,11 @@ impl WireFormat for CompletionModel {
     }
 
     fn aggregate_stream(
+        model: &str,
         items: Vec<Self::StreamItem>,
         done: bool,
     ) -> Result<Self::Response, BoxError> {
-        chat_completion_response_from_stream_chunks(items, done)
+        chat_completion_response_from_stream_chunks(model, items, done)
     }
 
     fn parse_response(
@@ -2013,10 +2036,11 @@ impl WireFormat for CompletionModelV2 {
     }
 
     fn aggregate_stream(
+        model: &str,
         items: Vec<Self::StreamItem>,
         _done: bool,
     ) -> Result<Self::Response, BoxError> {
-        responses_response_from_stream_events(items)
+        responses_response_from_stream_events(model, items)
     }
 
     fn parse_response(
@@ -2108,15 +2132,15 @@ mod tests {
         ] {
             let chunk =
                 || serde_json::from_value(json!({"choices":[{"index":0,"delta":delta}]})).unwrap();
-            let err =
-                chat_completion_response_from_stream_chunks(vec![chunk()], false).unwrap_err();
+            let err = chat_completion_response_from_stream_chunks("test", vec![chunk()], false)
+                .unwrap_err();
             assert!(crate::model::is_retryable_box_error(&err));
         }
         let chunk = serde_json::from_value(
             json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"complete"}}]}),
         )
         .unwrap();
-        let output = chat_completion_response_from_stream_chunks(vec![chunk], true)
+        let output = chat_completion_response_from_stream_chunks("test", vec![chunk], true)
             .unwrap()
             .try_into(vec![], vec![])
             .unwrap();
@@ -2129,12 +2153,19 @@ mod tests {
                 true,
             ),
             (
+                json!({"type":"too_many_requests","code":null,"message":"retry"}),
+                true,
+            ),
+            (
                 json!({"type":"invalid_request_error","code":null,"message":"bad"}),
                 false,
             ),
         ] {
             let chunk = serde_json::from_value(json!({ "error": error })).unwrap();
-            let err = chat_completion_response_from_stream_chunks(vec![chunk], true).unwrap_err();
+            let err =
+                chat_completion_response_from_stream_chunks("gpt-chat-test", vec![chunk], true)
+                    .unwrap_err();
+            assert!(err.to_string().contains("model: gpt-chat-test"), "{err}");
             assert_eq!(crate::model::is_retryable_box_error(&err), retryable);
         }
     }
@@ -2432,7 +2463,7 @@ mod tests {
             .unwrap(),
         ];
 
-        let response = chat_completion_response_from_stream_chunks(chunks, false).unwrap();
+        let response = chat_completion_response_from_stream_chunks("test", chunks, false).unwrap();
         assert_eq!(response.service_tier, Some(ServiceTier::Priority));
         assert_eq!(response.system_fingerprint.as_deref(), Some("fp_stream"));
         let choice = &response.choices[0];
@@ -2457,7 +2488,7 @@ mod tests {
         );
 
         assert!(
-            chat_completion_response_from_stream_chunks(Vec::new(), false)
+            chat_completion_response_from_stream_chunks("test", Vec::new(), false)
                 .unwrap_err()
                 .to_string()
                 .contains("No streamed completion choice")
@@ -3445,7 +3476,7 @@ mod tests {
             .unwrap(),
         ];
 
-        let response = chat_completion_response_from_stream_chunks(chunks, false).unwrap();
+        let response = chat_completion_response_from_stream_chunks("test", chunks, false).unwrap();
         assert!(!response.maybe_failed());
 
         let output = response.try_into(vec![], vec![]).unwrap();
@@ -3491,7 +3522,7 @@ mod tests {
             .unwrap(),
         ];
 
-        let response = chat_completion_response_from_stream_chunks(chunks, false).unwrap();
+        let response = chat_completion_response_from_stream_chunks("test", chunks, false).unwrap();
         assert!(matches!(
             response.service_tier,
             Some(ServiceTier::Other(ref tier)) if tier == "economy"
@@ -3546,7 +3577,7 @@ mod tests {
             .unwrap(),
         ];
 
-        let response = responses_response_from_stream_events(events).unwrap();
+        let response = responses_response_from_stream_events("test", events).unwrap();
         assert!(!response.maybe_failed());
 
         let output = response.try_into(vec![], vec![]).unwrap();
@@ -3590,7 +3621,7 @@ mod tests {
             .unwrap(),
         ];
 
-        let response = responses_response_from_stream_events(events).unwrap();
+        let response = responses_response_from_stream_events("test", events).unwrap();
         assert!(matches!(response.status, types::ResponseStatus::Completed));
         assert_eq!(response.output.len(), 1);
 
@@ -3718,7 +3749,8 @@ mod tests {
             }))
             .unwrap(),
         ];
-        let chat_response = chat_completion_response_from_stream_chunks(chunks, false).unwrap();
+        let chat_response =
+            chat_completion_response_from_stream_chunks("test", chunks, false).unwrap();
         assert_eq!(chat_response.object, "custom.chunk");
         assert_eq!(
             chat_response.choices[0].logprobs.as_ref().unwrap().content[0].top_logprobs[0].token,
@@ -3751,12 +3783,12 @@ mod tests {
             )
             .unwrap(),
         ];
-        let response = responses_response_from_stream_events(events).unwrap();
+        let response = responses_response_from_stream_events("test", events).unwrap();
         assert!(matches!(response.status, types::ResponseStatus::Incomplete));
         assert!(response.maybe_failed());
 
         assert!(
-            responses_response_from_stream_events(Vec::new())
+            responses_response_from_stream_events("test", Vec::new())
                 .unwrap_err()
                 .to_string()
                 .contains("No streamed completion response")
@@ -3893,22 +3925,112 @@ mod tests {
             "response": {"id":"r", "created_at":1,"model":"test","output":[],"status":"in_progress"}
         })).unwrap()
         };
-        let error = responses_response_from_stream_events(vec![created()]).unwrap_err();
+        let error = responses_response_from_stream_events("gpt-test", vec![created()]).unwrap_err();
         assert!(crate::model::is_retryable_box_error(&error));
         assert!(error.to_string().contains("terminal response"));
-        for (code, retryable) in [
-            ("rate_limit_exceeded", true),
-            ("invalid_request_error", false),
+        assert!(error.to_string().contains("model: gpt-test"), "{error}");
+
+        for (payload, expected_substrings, retryable) in [
+            (
+                json!({"type": "error", "code": "rate_limit_exceeded", "message": "failed"}),
+                vec![
+                    "model: gpt-test",
+                    "code: rate_limit_exceeded",
+                    "message: failed",
+                ],
+                true,
+            ),
+            (
+                json!({"type": "error", "code": "invalid_request_error", "message": "failed"}),
+                vec![
+                    "model: gpt-test",
+                    "code: invalid_request_error",
+                    "message: failed",
+                ],
+                false,
+            ),
+            (
+                json!({
+                    "type": "error",
+                    "sequence_number": 2,
+                    "error": {
+                        "type": "insufficient_quota",
+                        "code": "credit_balance_exhausted",
+                        "param": null,
+                        "message": "You have no credits remaining."
+                    }
+                }),
+                vec![
+                    "model: gpt-test",
+                    "type: insufficient_quota",
+                    "code: credit_balance_exhausted",
+                    "message: You have no credits remaining.",
+                ],
+                false,
+            ),
+            (
+                json!({
+                    "type": "error",
+                    "sequence_number": 2,
+                    "error": {
+                        "type": "server_error",
+                        "code": null,
+                        "message": "upstream reset"
+                    }
+                }),
+                vec![
+                    "model: gpt-test",
+                    "type: server_error",
+                    "message: upstream reset",
+                ],
+                true,
+            ),
+            (
+                json!({
+                    "type": "error",
+                    "error": {
+                        "type": "server_error",
+                        "code": "internal_subcode",
+                        "message": "retryable via type"
+                    }
+                }),
+                vec![
+                    "model: gpt-test",
+                    "type: server_error",
+                    "code: internal_subcode",
+                    "message: retryable via type",
+                ],
+                true,
+            ),
+            (
+                json!({
+                    "type": "error",
+                    "error": {
+                        "type": "too_many_requests",
+                        "code": "too_many_requests",
+                        "message": "slow down"
+                    }
+                }),
+                vec![
+                    "model: gpt-test",
+                    "code: too_many_requests",
+                    "message: slow down",
+                ],
+                true,
+            ),
         ] {
-            let error = responses_response_from_stream_events(vec![
-                created(),
-                types::StreamEvent::Error {
-                    code: Some(code.into()),
-                    message: "failed".into(),
-                },
-            ])
-            .unwrap_err();
-            assert_eq!(crate::model::is_retryable_box_error(&error), retryable);
+            let event: types::StreamEvent = serde_json::from_value(payload).unwrap();
+            let error = responses_response_from_stream_events("gpt-test", vec![created(), event])
+                .unwrap_err();
+            let rendered = error.to_string();
+            for expected in expected_substrings {
+                assert!(rendered.contains(expected), "{rendered} missing {expected}");
+            }
+            assert_eq!(
+                crate::model::is_retryable_box_error(&error),
+                retryable,
+                "{rendered}"
+            );
         }
     }
 

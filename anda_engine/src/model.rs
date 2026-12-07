@@ -859,12 +859,37 @@ pub fn is_retryable_status(status: http::StatusCode) -> bool {
     ) || status.as_u16() == 529
 }
 
+fn is_retryable_io_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::TimedOut
+    )
+}
+
+fn has_retryable_io_source(err: &(dyn Error + 'static)) -> bool {
+    find_in_error_chain(err, |source| {
+        source
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(is_retryable_io_error)
+            .then_some(())
+    })
+    .is_some()
+}
+
 pub(crate) fn is_retryable_reqwest_error(err: &reqwest::Error) -> bool {
     err.is_timeout()
         || err.is_connect()
         || err.is_body()
         || err.is_decode()
         || err.status().is_some_and(is_retryable_status)
+        // rustls surfaces peer closes without TLS `close_notify` (e.g. stale
+        // keep-alive sockets or mid-request proxy drops) as `UnexpectedEof`
+        // inside a `SendRequest` error, which reqwest tags as `is_request()`.
+        || (err.is_request() && has_retryable_io_source(err))
 }
 
 /// Formats an error together with its source chain, e.g.
@@ -2209,6 +2234,40 @@ mod tests {
             format_error_chain(&outer),
             "request failed: operation timed out"
         );
+    }
+
+    #[test]
+    fn retryable_io_source_matches_transient_disconnects_only() {
+        for kind in [
+            std::io::ErrorKind::UnexpectedEof,
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::ConnectionAborted,
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::TimedOut,
+        ] {
+            let root = std::io::Error::new(
+                kind,
+                "peer closed connection without sending TLS close_notify",
+            );
+            let outer = ModelError::new("send failed".to_string()).with_source(Box::new(root));
+            assert!(
+                has_retryable_io_source(&outer),
+                "expected {kind:?} retryable"
+            );
+        }
+
+        for kind in [
+            std::io::ErrorKind::InvalidData,
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::NotFound,
+        ] {
+            let root = std::io::Error::new(kind, "permanent failure");
+            let outer = ModelError::new("send failed".to_string()).with_source(Box::new(root));
+            assert!(
+                !has_retryable_io_source(&outer),
+                "expected {kind:?} non-retryable"
+            );
+        }
     }
 
     #[tokio::test]

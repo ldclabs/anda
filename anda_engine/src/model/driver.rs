@@ -111,6 +111,7 @@ pub(crate) trait WireFormat {
 
     /// Aggregates deserialized stream items into a full response.
     fn aggregate_stream(
+        model: &str,
         items: Vec<Self::StreamItem>,
         done: bool,
     ) -> Result<Self::Response, BoxError>;
@@ -228,7 +229,7 @@ pub(crate) async fn drive_completion<W: WireFormat>(
             if stream {
                 let (items, done) =
                     read_completion_stream::<W::StreamItem>(response, &model).await?;
-                Ok((W::aggregate_stream(items, done)?, None))
+                Ok((W::aggregate_stream(&model, items, done)?, None))
             } else {
                 let data = read_completion_response_bytes(response, &model).await?;
                 W::parse_response(&model, &data)

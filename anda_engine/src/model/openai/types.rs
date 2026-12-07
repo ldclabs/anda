@@ -425,6 +425,8 @@ pub enum StreamEvent {
     #[serde(rename = "error")]
     Error {
         code: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error_type: Option<String>,
         message: String,
     },
     #[serde(rename = "response.created")]
@@ -485,15 +487,34 @@ impl<'de> Deserialize<'de> for StreamEvent {
         D: serde::Deserializer<'de>,
     {
         let value = Json::deserialize(deserializer)?;
+        fn non_empty(value: Option<String>) -> Option<String> {
+            value.filter(|s| !s.trim().is_empty())
+        }
+
+        #[derive(Deserialize)]
+        struct StreamErrorDetail {
+            #[serde(rename = "type", default)]
+            error_type: Option<String>,
+            #[serde(default)]
+            code: Option<String>,
+            #[serde(default, deserialize_with = "null_default")]
+            message: String,
+        }
+
         #[allow(clippy::enum_variant_names)]
         #[derive(Deserialize)]
         #[serde(tag = "type")]
         enum Helper {
             #[serde(rename = "error")]
             Error {
+                #[serde(default)]
                 code: Option<String>,
                 #[serde(default)]
+                error_type: Option<String>,
+                #[serde(default, deserialize_with = "null_default")]
                 message: String,
+                #[serde(default)]
+                error: Option<Json>,
             },
             #[serde(rename = "response.created")]
             ResponseCreated { response: CompletionResponse },
@@ -546,7 +567,42 @@ impl<'de> Deserialize<'de> for StreamEvent {
         }
 
         match Helper::deserialize(&value) {
-            Ok(Helper::Error { code, message }) => Ok(StreamEvent::Error { code, message }),
+            Ok(Helper::Error {
+                code,
+                error_type,
+                message,
+                error,
+            }) => {
+                // OpenAI's Responses SSE `error` event wraps `{type, code, message}` under a
+                // nested `error` object in practice, while flat fields remain valid legacy form.
+                let (nested_type, nested_code, nested_message) = match error {
+                    Some(Json::Object(map)) => {
+                        match serde_json::from_value::<StreamErrorDetail>(Json::Object(map.clone()))
+                        {
+                            Ok(detail) => (detail.error_type, detail.code, detail.message),
+                            Err(_) => (None, None, Json::Object(map).to_string()),
+                        }
+                    }
+                    Some(Json::String(text)) => (None, None, text),
+                    Some(Json::Null) | None => (None, None, String::new()),
+                    Some(other) => (None, None, other.to_string()),
+                };
+                let code = non_empty(nested_code).or_else(|| non_empty(code));
+                let error_type = non_empty(nested_type).or_else(|| non_empty(error_type));
+                let mut message = if !nested_message.is_empty() {
+                    nested_message
+                } else {
+                    message
+                };
+                if code.is_none() && error_type.is_none() && message.is_empty() {
+                    message = value.to_string();
+                }
+                Ok(StreamEvent::Error {
+                    code,
+                    error_type,
+                    message,
+                })
+            }
             Ok(Helper::ResponseCreated { response }) => {
                 Ok(StreamEvent::ResponseCreated { response })
             }
@@ -2592,8 +2648,10 @@ pub struct IncompleteDetailsReason {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ResponseError {
     /// Error code
+    #[serde(default, deserialize_with = "null_default")]
     pub code: String,
     /// Error message
+    #[serde(default, deserialize_with = "null_default")]
     pub message: String,
 }
 
@@ -3895,6 +3953,91 @@ mod tests {
             event,
             StreamEvent::ResponseOutputTextDelta { delta, .. } if delta == "Hi"
         ));
+    }
+
+    #[test]
+    fn deserializes_nested_flat_and_fallback_stream_error_events() {
+        let nested: StreamEvent = serde_json::from_value(json!({
+            "type": "error",
+            "sequence_number": 2,
+            "error": {
+                "type": "insufficient_quota",
+                "code": "credit_balance_exhausted",
+                "param": null,
+                "message": "You have no credits remaining."
+            }
+        }))
+        .unwrap();
+        match &nested {
+            StreamEvent::Error {
+                code,
+                error_type,
+                message,
+            } => {
+                assert_eq!(code.as_deref(), Some("credit_balance_exhausted"));
+                assert_eq!(error_type.as_deref(), Some("insufficient_quota"));
+                assert_eq!(message, "You have no credits remaining.");
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+
+        // Round-trips cleanly through Serialize without colliding with the `type` tag.
+        let serialized = serde_json::to_value(&nested).unwrap();
+        assert_eq!(serialized["type"], "error");
+        let round_trip: StreamEvent = serde_json::from_value(serialized).unwrap();
+        assert!(matches!(
+            round_trip,
+            StreamEvent::Error {
+                code: Some(ref code),
+                error_type: Some(ref error_type),
+                ref message,
+            } if code == "credit_balance_exhausted"
+                && error_type == "insufficient_quota"
+                && message == "You have no credits remaining."
+        ));
+
+        let string_error: StreamEvent = serde_json::from_value(json!({
+            "type": "error",
+            "error": "upstream aborted"
+        }))
+        .unwrap();
+        assert!(matches!(
+            string_error,
+            StreamEvent::Error {
+                code: None,
+                error_type: None,
+                ref message,
+            } if message == "upstream aborted"
+        ));
+
+        let non_string_code: StreamEvent = serde_json::from_value(json!({
+            "type": "error",
+            "error": {"code": 429, "message": "too many"}
+        }))
+        .unwrap();
+        assert!(matches!(
+            non_string_code,
+            StreamEvent::Error {
+                code: None,
+                error_type: None,
+                ref message,
+            } if message.contains("429") && message.contains("too many")
+        ));
+
+        let bare: StreamEvent = serde_json::from_value(json!({"type": "error"})).unwrap();
+        assert!(matches!(
+            bare,
+            StreamEvent::Error {
+                code: None,
+                error_type: None,
+                ref message,
+            } if message == "{\"type\":\"error\"}"
+        ));
+
+        let null_code_response: ResponseError =
+            serde_json::from_value(json!({"code": null, "message": null})).unwrap();
+        assert_eq!(null_code_response.code, "");
+        assert_eq!(null_code_response.message, "");
     }
 
     #[test]
