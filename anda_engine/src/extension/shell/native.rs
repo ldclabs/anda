@@ -513,7 +513,12 @@ impl NativeRuntime {
                             // descendants it spawned — behind.
                             kill_process_group(pid);
                             let _ = child.start_kill();
-                            break child.wait().await;
+                            let status = child.wait().await;
+                            // Re-sweep after reaping the leader in case a descendant joined the
+                            // process group mid-fork while the first SIGKILL ran.
+                            #[cfg(unix)]
+                            kill_process_group(pid);
+                            break status;
                         }
                         _ = interval.tick() => {
                             if let Some((stdout_chunk, stderr_chunk)) = collect_progress_output(

@@ -338,12 +338,7 @@ impl NativeRuntime {
                         state = CommandState::TimedOut;
                         kill_process_group(task.pid); let _ = child.start_kill(); break child.wait().await;
                     }
-                    status = child.wait() => {
-                        // The shell may exit while background descendants still own its pipes.
-                        #[cfg(unix)]
-                        kill_process_group(task.pid);
-                        break status;
-                    },
+                    status = child.wait() => break status,
                     _ = interval.tick(), if backgrounded => {
                         if let Some((stdout, stderr)) = collect_progress_output(&task.stdout, &task.stderr, &mut stdout_progress, &mut stderr_progress).await {
                             let output = output_chunks_to_exec_output(task.pid, &task.workspace, stdout, stderr);
@@ -353,6 +348,12 @@ impl NativeRuntime {
                     }
                 }
             };
+            // Sweep once more after reaping the leader: on normal exit background
+            // descendants may still hold pipes, and on cancel/timeout a descendant
+            // spawned concurrently with the first SIGKILL may just have entered the
+            // process group.
+            #[cfg(unix)]
+            kill_process_group(task.pid);
             let (stdout_error, stderr_error) = tokio::join!(
                 output_reader_error(stdout_reader, "stdout"),
                 output_reader_error(stderr_reader, "stderr")

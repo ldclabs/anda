@@ -4,6 +4,15 @@ All notable changes to the Anda project will be documented in this file.
 
 ## [Unreleased]
 
+## [anda_engine 0.19.2] — 2026-12-08
+
+- On Unix, native shell supervision (`extension::shell::native::sessions` on
+  normal exit, cancellation, and timeout, plus legacy background cancellation
+  in `extension::shell::native`) now re-sends `kill_process_group` after
+  `child.wait()` reaps the leader process so descendants that entered the
+  process group mid-`fork`/`posix_spawn` during the initial `SIGKILL` are not
+  left alive holding `stdout`/`stderr` pipes open until `OUTPUT_READER_GRACE`.
+
 ## [anda_engine 0.19.1] — 2026-12-07
 
 - Rust callers matching `model::openai::types::StreamEvent::Error` must account
