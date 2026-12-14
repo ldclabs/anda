@@ -62,7 +62,7 @@ use anda_core::{
     RequestMeta, Resource, Tool, ToolInput, ToolOutput, ToolProvider, ToolProviderSet, ToolSet,
 };
 use candid::Principal;
-use ic_auth_types::deterministic_cbor_into_vec;
+use cbor2::to_canonical_vec_into;
 use object_store::memory::InMemory;
 use std::{
     collections::BTreeSet,
@@ -411,11 +411,14 @@ impl Engine {
 
         // Endorse only agent info identical to this engine's own info.
         // `AgentInfo` does not implement `PartialEq`, so compare deterministic
-        // CBOR encodings.
-        let expected = deterministic_cbor_into_vec(&self.info)
+        // CBOR encodings, appended to one buffer to avoid a second allocation.
+        let mut encoded = Vec::new();
+        to_canonical_vec_into(&self.info, &mut encoded)
             .map_err(|err| format!("failed to serialize engine info: {err}"))?;
-        let got = deterministic_cbor_into_vec(&request.agent)
+        let expected_len = encoded.len();
+        to_canonical_vec_into(&request.agent, &mut encoded)
             .map_err(|err| format!("failed to serialize challenge agent info: {err}"))?;
+        let (expected, got) = encoded.split_at(expected_len);
         if expected != got {
             return Err("challenge agent info does not match this engine".into());
         }

@@ -16,7 +16,7 @@ Full API documentation is available on [docs.rs][docs].
 
 ```toml
 [dependencies]
-anda_core = "0.17"
+anda_core = "0.18"
 ```
 
 ## What It Provides

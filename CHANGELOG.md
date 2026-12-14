@@ -4,6 +4,21 @@ All notable changes to the Anda project will be documented in this file.
 
 ## [Unreleased]
 
+## [anda_core 0.18.0, anda_engine 0.20.0, anda_engine_server 0.20.0, anda_web3_client 0.21.0, anda_cli 0.17.4] — 2026-12-14
+
+- `anda_core` re-exports `ByteBufB64`, `ByteArrayB64`, and `Xid` from
+  `ic_auth_types` 0.11, so callers that construct or match these types must
+  move to `ic_auth_types` 0.11 together with `anda_core` 0.18. `anda_engine`
+  0.20 and `anda_engine_server` 0.20 build on `anda_core` 0.18.
+- The Web3 client now accepts `Agent` and `Identity` from `ic-agent` 0.51 and
+  uses `ic-ed25519` 0.7 and `ic_auth_verifier` 0.11. The new minimums for
+  `ic_cose` (0.12.2), `ic_tee_cdk` (0.8.3), and `ic_tee_gateway_sdk` (0.8.3)
+  keep the client and gateway on the same agent and auth types. The CLI now
+  uses `anda_web3_client` 0.21.
+- Raised the workspace minimums for `cbor2` to 1.3 and `rmcp` to 3.13.
+  `Engine::challenge` now encodes both agent infos into one buffer with
+  `cbor2::to_canonical_vec_into` instead of allocating two vectors.
+
 ## [anda_engine 0.19.2] — 2026-12-08
 
 - On Unix, native shell supervision (`extension::shell::native::sessions` on

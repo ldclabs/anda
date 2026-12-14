@@ -44,7 +44,7 @@ arc-swap = "1.9"
 bytes = "1"
 base64 = "0.23"
 candid = "0.10"
-cbor2 = "1"
+cbor2 = "1.3"
 encoding_rs = "0.8"
 futures = "0.3"
 futures-util = "0.3"
@@ -54,16 +54,16 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1" }
 serde_bytes = "0.11"
 ic_cose_types = "0.12"
-ic_cose = "0.12.1"
+ic_cose = "0.12.2"
 ic-oss-types = "1.4.3"
 # Keep the Web3 signing and gateway dependencies on the same ic-agent Identity trait.
-ic-agent = "0.50"
-ic-ed25519 = "0.6"
+ic-agent = "0.51"
+ic-ed25519 = "0.7"
 ic-secp256k1 = "0.3"
-ic_auth_types = "0.10.7"
-ic_auth_verifier = "0.10.7"
-ic_tee_cdk = "0.8"
-ic_tee_gateway_sdk = "0.8.2"
+ic_auth_types = "0.11"
+ic_auth_verifier = "0.11"
+ic_tee_cdk = "0.8.3"
+ic_tee_gateway_sdk = "0.8.3"
 infer2 = "0.21"
 jiff = { version = "1", default-features = false, features = ["std"] }
 anda_cloud_cdk = "0.7"
@@ -85,7 +85,7 @@ reqwest = { version = "0.13", features = [
 sse-stream = "0.3"
 # rmcp 3.12 exposes 0.2 event types in BoxedSseResponse.
 rmcp-sse-stream = { package = "sse-stream", version = "0.2" }
-rmcp = { version = "3.12", default-features = false, features = [
+rmcp = { version = "3.13", default-features = false, features = [
   "client",
   "reqwest",
   "auth",

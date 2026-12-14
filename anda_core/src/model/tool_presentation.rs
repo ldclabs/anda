@@ -73,7 +73,7 @@ mod tests {
         assert!(!view.text_fallback().contains("AQID"));
         assert!(ToolPresentation::from_output(&serde_json::json!({"text":"ordinary"})).is_none());
         let mut bytes = Vec::new();
-        cbor2::to_writer(&view, &mut bytes).unwrap();
+        cbor2::to_vec_into(&view, &mut bytes).unwrap();
         let decoded: ToolPresentation = cbor2::from_slice(&bytes).unwrap();
         assert_eq!(decoded, view);
     }
