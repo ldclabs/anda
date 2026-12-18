@@ -479,16 +479,11 @@ impl DiscoveredTools {
             })
             .collect::<Vec<_>>();
 
-        let interfaces = output.get_mut("python_interfaces").map(Json::take);
-        *output = json!({
-            "tools": tools,
-            "total_tools": tools_output.total_tools,
-        });
-        if let Some(interfaces) = interfaces {
-            output["python_interfaces"] = interfaces;
-        }
-        if !tools_output.groups.is_empty() {
-            output["groups"] = json!(tools_output.groups);
+        // Compact only the definitions. Selection misses and recovery hints are
+        // still needed on the turn that receives the merged schemas.
+        if let Some(obj) = output.as_object_mut() {
+            obj.insert("tools".into(), Json::Array(tools));
+            obj.remove("call_via_tools_call");
         }
     }
 }
@@ -618,7 +613,7 @@ impl Agent<AgentCtx> for ToolsSearch {
     }
 
     fn description(&self) -> String {
-        "Search callable tools and agents by keyword. Returns full callable schemas in this tool output; after a schema is returned, invoke that tool/agent instead of searching again. The output may also include `groups`: related tool bundles (for example one MCP server) with their purpose, usage instructions, and sibling member names to help you combine them."
+        "Search tools and agents by keyword for callable schemas. Invoke a returned callable directly or as indicated by call_via_tools_call. Use * for a paged directory without schemas, then tools_select for exact names."
             .to_string()
     }
 
@@ -631,7 +626,7 @@ impl Agent<AgentCtx> for ToolsSearch {
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Search terms for callable tools/agents, or `*` to list every available callable name. Do not repeat the same search after the needed schema is returned.",
+                        "description": "Keywords or * to browse names and short descriptions.",
                     },
                     "limit": {
                         "type": "integer",
@@ -938,28 +933,26 @@ impl Agent<AgentCtx> for ToolsSelect {
         }
 
         let (tool_definitions, mut not_found, mut did_you_mean, usage) = if !requested.is_empty() {
-            let found = select_requested_definitions(definitions.clone(), &requested);
             let mut missing = Vec::new();
             let mut suggestions = Vec::new();
             if !args.tools.is_empty() {
-                let matched_lower: BTreeSet<String> = found
+                let available: BTreeSet<_> = definitions
                     .iter()
-                    .flat_map(|def| {
-                        let lower = def.name.to_ascii_lowercase();
-                        let stripped = strip_routing_prefix(&lower).map(str::to_string);
-                        std::iter::once(lower).chain(stripped)
-                    })
+                    .map(|def| def.name.to_ascii_lowercase())
                     .collect();
                 let mut seen_missing = BTreeSet::new();
                 let mut seen_suggestions = BTreeSet::new();
                 for name in &args.tools {
                     let trimmed = name.trim();
                     let lower = trimmed.to_ascii_lowercase();
-                    if trimmed.is_empty() || matched_lower.contains(&lower) {
+                    if trimmed.is_empty() || available.contains(&lower) {
                         continue;
                     }
                     if seen_missing.insert(lower) {
                         missing.push(trimmed.to_string());
+                        if suggestions.len() >= 5 {
+                            continue;
+                        }
                         for candidate in suggest_similar_names(&definitions, trimmed, 3) {
                             if suggestions.len() < 5
                                 && seen_suggestions.insert(candidate.to_ascii_lowercase())
@@ -970,6 +963,7 @@ impl Agent<AgentCtx> for ToolsSelect {
                     }
                 }
             }
+            let found = select_requested_definitions(definitions, &requested);
             (found, missing, suggestions, Usage::default())
         } else if missing_group.is_some() && args.query.trim().is_empty() {
             (Vec::new(), Vec::new(), Vec::new(), Usage::default())
@@ -1513,14 +1507,42 @@ pub(super) fn suggest_similar_names(
     if normalized.is_empty() || candidates.is_empty() || limit == 0 {
         return Vec::new();
     }
+    // Prefer small spelling mistakes (including adjacent transpositions) over
+    // unrelated tools that happen to share a token such as "get" or "file".
+    if (3..=66).contains(&normalized.len()) {
+        let tolerance = if normalized.len() < 6 { 1 } else { 2 };
+        let mut close = candidates
+            .iter()
+            .filter(|def| def.name.len().abs_diff(normalized.len()) <= tolerance)
+            .filter_map(|def| {
+                let edits = strsim::osa_distance(&normalized, &def.name.to_ascii_lowercase());
+                (edits <= tolerance).then_some((edits, &def.name))
+            })
+            .collect::<Vec<_>>();
+        if !close.is_empty() {
+            close.sort_unstable();
+            return close
+                .into_iter()
+                .take(limit)
+                .map(|(_, name)| name.clone())
+                .collect();
+        }
+    }
     let tokens: Vec<(String, usize)> = normalized
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|part| part.len() >= 2)
         .map(|part| (part.to_string(), 1usize))
         .collect();
-    let mut matches = rank_search_items(candidates, &normalized, &tokens, false);
-    matches.truncate(limit);
-    matches
+    rank_search_items(candidates, &normalized, &tokens, false)
+        .into_iter()
+        .take(limit)
+        .filter_map(|name| {
+            candidates
+                .iter()
+                .find(|def| def.name.eq_ignore_ascii_case(&name))
+        })
+        .map(|def| def.name.clone())
+        .collect()
 }
 
 #[derive(Debug, Serialize)]
@@ -2277,6 +2299,22 @@ mod tests {
             .build("echo_agent".to_string())
             .await
             .unwrap()
+    }
+
+    #[test]
+    fn name_suggestions_prefer_typos_and_preserve_routing_prefixes() {
+        let defs: Vec<_> = ["shell", "list_files", "read_file", "SA_writer"]
+            .into_iter()
+            .map(|name| FunctionDefinition {
+                name: name.into(),
+                description: "shell file writer".into(),
+                parameters: json!({}),
+                strict: None,
+            })
+            .collect();
+        assert_eq!(suggest_similar_names(&defs, "hsell", 3), ["shell"]);
+        assert_eq!(suggest_similar_names(&defs, "raed_file", 3), ["read_file"]);
+        assert_eq!(suggest_similar_names(&defs, "sa_writre", 3), ["SA_writer"]);
     }
 
     #[test]

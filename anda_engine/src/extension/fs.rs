@@ -964,8 +964,9 @@ pub(crate) fn compact_unified_diff(
                 }
             }
         }
-        let old_start = old_start.unwrap_or(common_prefix + 1);
-        let new_start = new_start.unwrap_or(common_prefix + 1);
+        // A zero-length side of a unified hunk starts at the preceding line.
+        let old_start = old_start.unwrap_or(common_prefix);
+        let new_start = new_start.unwrap_or(common_prefix);
         out.push_str(&format!(
             "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
         ));
@@ -1291,6 +1292,12 @@ mod tests {
             encode_file_text("hello", "not-an-encoding").unwrap_err(),
             FileTextEncodeError::UnsupportedEncoding
         );
+    }
+
+    #[test]
+    fn compact_diff_uses_zero_length_ranges_for_empty_files() {
+        assert!(compact_unified_diff("f", None, "", "a\n", 3).contains("@@ -0,0 +1,1 @@"));
+        assert!(compact_unified_diff("f", None, "a\n", "", 3).contains("@@ -1,1 +0,0 @@"));
     }
 
     #[test]

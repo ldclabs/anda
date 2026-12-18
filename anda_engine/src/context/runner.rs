@@ -348,7 +348,7 @@ impl CompletionRunner {
 
     /// Keeps inline attachment bytes out of the accumulated history.
     ///
-    /// When enabled, `InlineData` parts (and `FileData` parts with a `data:` URI) in request
+    /// When enabled, `InlineData` parts, `FileData` parts with a `data:` URI, and tool media in request
     /// content still reach the model, but the provider-neutral [`Self::chat_history`] never
     /// records them, and the provider raw history drops them once the runner goes idle, its
     /// task is stopped, or its in-flight request is discarded. The model therefore sees the
@@ -511,24 +511,20 @@ impl CompletionRunner {
 
     /// Explicitly folds oversized tool outputs older than the `keep_recent` most recent ones in
     /// the request's provider raw history and neutral request history into compact placeholders.
-    /// `raw_history` holds the newer in-process turns, so its tool-output count consumes from
-    /// `keep_recent` before older `chat_history` outputs are retained. Returns the number of
-    /// tool outputs folded.
-    pub fn prune_stale_tool_outputs(&mut self, keep_recent: usize, min_bytes: usize) -> usize {
-        let mut folded = 0;
-        let raw_tool_outputs = crate::model::raw::count_tool_outputs(&self.req.raw_history);
+    /// Adapters send `raw_history` first, followed by `chat_history`. Returns the number folded.
+    pub fn prune_stale_tool_outputs(&mut self, mut keep_recent: usize, min_bytes: usize) -> usize {
+        if min_bytes == 0 {
+            return 0;
+        }
+        let mut folded = prune_stale_chat_history_tool_outputs(
+            &mut self.req.chat_history,
+            &mut keep_recent,
+            min_bytes,
+        );
         if !self.req.raw_history.is_empty() {
             folded += self.model.prune_stale_tool_outputs(
                 &mut self.req.raw_history,
                 keep_recent,
-                min_bytes,
-            );
-        }
-        if !self.req.chat_history.is_empty() {
-            let chat_keep = keep_recent.saturating_sub(raw_tool_outputs);
-            folded += prune_stale_chat_history_tool_outputs(
-                &mut self.req.chat_history,
-                chat_keep,
                 min_bytes,
             );
         }
@@ -1367,24 +1363,16 @@ impl CompletionRunner {
                 .accumulate(&usage);
             self.accumulate_tools_usage(&res.tools_usage);
             self.accumulate(&res.usage);
-            self.compact_discovery_tool_output_for_context(&target_name, &mut res.output);
-
             // Every call needs an output, even a failed one.
             // GPT-5: An assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id'.
-            let raw_model_output = res
-                .model_output
-                .clone()
-                .map(anda_core::ToolPresentation::into_output)
-                .unwrap_or_else(|| res.output.clone());
-            let guarded_output = match self.max_tool_output_bytes {
-                Some(limit) if !observes_discovery(&target_name) => {
-                    guard_tool_output_for_model(raw_model_output, limit)
-                }
-                _ => raw_model_output,
-            };
+            let limit = self
+                .max_tool_output_bytes
+                .filter(|_| !observes_discovery(&target_name));
+            let mut output = tool_output_for_model(&res, limit);
+            self.compact_discovery_tool_output_for_context(&target_name, &mut output);
             self.req.content.push(ContentPart::ToolOutput {
                 name: tool.name.clone(),
-                output: guarded_output,
+                output,
                 is_error: res.is_error,
                 call_id: tool.call_id.clone(),
                 remote_id: tool.remote_id,
@@ -1471,13 +1459,16 @@ impl CompletionRunner {
             return;
         }
 
-        let msg = Message {
+        let mut msg = Message {
             role: "tool".to_string(),
             content: std::mem::take(&mut self.req.content),
             ..Default::default()
         };
 
         self.req.chat_history.push(msg.clone());
+        if self.transient_inline_data {
+            strip_inline_data(std::slice::from_mut(&mut msg));
+        }
         self.chat_history.push(msg);
         self.req.role = None;
     }
@@ -1752,25 +1743,8 @@ fn tool_error(message: String) -> ToolOutput<Json> {
 const RUNNER_OUTPUT_GUARD_NOTICE: &str =
     "\n[tool output truncated by runner guard; full result retained by host]";
 
-fn guard_tool_output_for_model(output: Json, max_bytes: usize) -> Json {
-    if max_bytes == 0 {
-        return output;
-    }
-    if let Some(mut pres) = anda_core::ToolPresentation::from_output(&output) {
-        if pres.text.len() <= max_bytes {
-            return output;
-        }
-        if max_bytes > RUNNER_OUTPUT_GUARD_NOTICE.len() {
-            let budget = max_bytes - RUNNER_OUTPUT_GUARD_NOTICE.len();
-            let preview = crate::extension::shell::preview_output(&pres.text, budget).text;
-            pres.text = format!("{preview}{RUNNER_OUTPUT_GUARD_NOTICE}");
-        } else {
-            pres.text = crate::extension::shell::preview_output(&pres.text, max_bytes).text;
-        }
-        return pres.into_output();
-    }
-
-    let truncate_text = |text: &str| {
+fn tool_output_for_model(result: &ToolOutput<Json>, limit: Option<usize>) -> Json {
+    let truncate_text = |text: &str, max_bytes: usize| {
         if max_bytes > RUNNER_OUTPUT_GUARD_NOTICE.len() {
             let budget = max_bytes - RUNNER_OUTPUT_GUARD_NOTICE.len();
             let preview = crate::extension::shell::preview_output(text, budget).text;
@@ -1780,55 +1754,49 @@ fn guard_tool_output_for_model(output: Json, max_bytes: usize) -> Json {
         }
     };
 
-    match &output {
-        Json::String(s) if s.len() <= max_bytes => output,
-        Json::String(s) => Json::String(truncate_text(s)),
-        _ => {
-            let serialized = serde_json::to_string(&output).unwrap_or_default();
-            if serialized.len() <= max_bytes {
-                output
-            } else {
-                Json::String(truncate_text(&serialized))
-            }
+    // Apply the cap before serialization so ordinary media does not take a base64 round trip.
+    if let Some(mut view) = result
+        .model_output
+        .clone()
+        .or_else(|| anda_core::ToolPresentation::from_output(&result.output))
+    {
+        if let Some(max_bytes) = limit
+            && view.text.len() > max_bytes
+        {
+            view.text = truncate_text(&view.text, max_bytes);
         }
+        return view.into_output();
+    }
+    let Some(max_bytes) = limit else {
+        return result.output.clone();
+    };
+    let serialized;
+    let text = match &result.output {
+        Json::String(s) => s,
+        value => {
+            serialized = value.to_string();
+            &serialized
+        }
+    };
+    if text.len() > max_bytes {
+        Json::String(truncate_text(text, max_bytes))
+    } else {
+        result.output.clone()
     }
 }
 
 fn prune_stale_chat_history_tool_outputs(
     messages: &mut [Message],
-    keep_recent: usize,
+    keep_recent: &mut usize,
     min_bytes: usize,
 ) -> usize {
-    if messages.is_empty() || min_bytes == 0 {
-        return 0;
-    }
-    let total = messages
-        .iter()
-        .flat_map(|m| m.content.iter())
-        .filter(|part| matches!(part, ContentPart::ToolOutput { .. }))
-        .count();
-    let fold_count = total.saturating_sub(keep_recent);
-    if fold_count == 0 {
-        return 0;
-    }
-    let mut seen = 0usize;
     let mut folded = 0usize;
-    for msg in messages {
-        for part in &mut msg.content {
-            if seen >= fold_count {
-                return folded;
-            }
+    for msg in messages.iter_mut().rev() {
+        for part in msg.content.iter_mut().rev() {
             if let ContentPart::ToolOutput { output, .. } = part {
-                seen += 1;
-                let size = match &*output {
-                    Json::String(s) => s.len(),
-                    other => serde_json::to_vec(other).map_or(0, |v| v.len()),
-                };
-                let already_folded = output
-                    .as_str()
-                    .is_some_and(|s| s.starts_with("[earlier tool output omitted to save context"));
-                if size >= min_bytes && !already_folded {
-                    *output = Json::String(crate::model::raw::stale_tool_output_placeholder(size));
+                if *keep_recent > 0 {
+                    *keep_recent -= 1;
+                } else if crate::model::raw::fold_tool_payload(output, min_bytes) {
                     folded += 1;
                 }
             }
@@ -1847,7 +1815,24 @@ fn strip_inline_data(messages: &mut [Message]) {
         .filter(|message| message.role != "assistant")
     {
         let mut omitted: Option<Option<String>> = None;
-        message.content.retain(|part| match part {
+        message.content.retain_mut(|part| match part {
+            ContentPart::ToolOutput { output, .. } => {
+                if let Some(mut view) = anda_core::ToolPresentation::from_output(output)
+                    && !view.media.is_empty()
+                {
+                    for media in view.media.drain(..) {
+                        if !view.text.is_empty() {
+                            view.text.push('\n');
+                        }
+                        view.text
+                            .push_str(&crate::model::raw::inline_media_text(Some(
+                                &media.mime_type,
+                            )));
+                    }
+                    *output = view.into_output();
+                }
+                true
+            }
             ContentPart::InlineData { mime_type, .. } => {
                 omitted.get_or_insert(Some(mime_type.clone()));
                 false
@@ -2432,6 +2417,64 @@ mod tests {
             part,
             ContentPart::Text { text } if text == "continue after handoff"
         )));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn merged_selection_keeps_recovery_hints_for_the_next_turn() {
+        let completer = ScriptedCompleter::new("merge")
+            .push_output(AgentOutput {
+                tool_calls: vec![ToolCall {
+                    name: "tools_select".into(),
+                    args: json!({"tools": ["echo_tool", "echo_tol"]}),
+                    call_id: Some("select".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .push_with(|req| {
+                let [ContentPart::ToolOutput { output, .. }] = req.content.as_slice() else {
+                    panic!("missing selection result");
+                };
+                assert_eq!(output["not_found"], json!(["echo_tol"]));
+                assert_eq!(output["tools"], json!([{"name":"echo_tool"}]));
+                let name = output["did_you_mean"][0].as_str().unwrap();
+                assert!(req.tools.iter().any(|tool| tool.name == name));
+                Ok(AgentOutput {
+                    tool_calls: vec![ToolCall {
+                        name: name.into(),
+                        args: json!({"input":"hi"}),
+                        call_id: Some("retry".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })
+            })
+            .into_arc();
+        let ctx = EngineBuilder::new()
+            .with_model(Model::with_completer(completer.clone()))
+            .register_tool(Arc::new(EchoTool))
+            .unwrap()
+            .mock_ctx();
+        let req = CompletionRequest {
+            prompt: "select and echo".into(),
+            tools: ctx.definitions(Some(&["tools_select".into()])).await,
+            ..Default::default()
+        };
+        let mut runner = ctx.completion_iter(req, vec![]);
+        runner.set_merge_discovered_tools(Some(true));
+        let result = runner.run_to_end().await.unwrap();
+        assert_eq!(completer.requests().len(), 3);
+        let selection = &result.tool_calls[0].result.as_ref().unwrap().output;
+        assert!(selection["tools"][0]["parameters"].is_object());
+        assert!(
+            result.tool_calls[1]
+                .result
+                .as_ref()
+                .unwrap()
+                .output
+                .to_string()
+                .contains("echoed:hi")
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -4678,6 +4721,48 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn tool_media_survives_the_text_guard_but_not_transient_history() {
+        let ctx = EngineBuilder::new().mock_ctx();
+        let mut runner = ctx.completion_iter(CompletionRequest::default(), vec![]);
+        runner.set_transient_inline_data(true);
+        let view = anda_core::ToolPresentation {
+            text: "caption".repeat(100),
+            media: vec![anda_core::ToolMedia {
+                mime_type: "image/png".into(),
+                data: anda_core::ByteBufB64(vec![1, 2, 3]),
+            }],
+        };
+        let result = ToolOutput {
+            model_output: Some(view.clone()),
+            ..ToolOutput::new(json!("host"))
+        };
+        let output = super::tool_output_for_model(&result, Some(256));
+        let clipped = anda_core::ToolPresentation::from_output(&output).unwrap();
+        assert!(clipped.text.len() <= 256);
+        assert_eq!(clipped.media, view.media);
+        assert_eq!(
+            super::tool_output_for_model(&ToolOutput::new(json!("hi")), Some(0)),
+            ""
+        );
+        runner.req.role = Some("tool".into());
+        runner.req.content = vec![ContentPart::ToolOutput {
+            name: "read_file".into(),
+            call_id: Some("image".into()),
+            remote_id: None,
+            is_error: None,
+            output,
+        }];
+        runner.commit_tool_outputs_to_history();
+        let current = serde_json::to_string(&runner.req.chat_history).unwrap();
+        let persisted = serde_json::to_string(runner.chat_history()).unwrap();
+        assert!(current.contains("AQID"));
+        assert!(!persisted.contains("AQID"));
+        assert!(persisted.contains("[inline image/png data omitted]"));
+        assert!(persisted.contains("caption"));
+        assert!(persisted.contains("read_file"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn transient_inline_data_lasts_for_its_task_only() {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let model = Model::with_completer(Arc::new(InlineMediaCompleter {
@@ -5495,8 +5580,7 @@ mod tests {
         );
         assert_eq!(raw[1]["content"], json!(big));
 
-        // Unified recency across chat_history + raw_history: when raw_history already holds
-        // `keep_recent` outputs, older large tool outputs in chat_history are also folded.
+        // The driver appends neutral messages (including pending tool replies) after raw history.
         let mut runner_mixed = ctx
             .completion_iter(
                 CompletionRequest {
@@ -5507,13 +5591,13 @@ mod tests {
                             name: "read_file".to_string(),
                             output: Json::String(big.clone()),
                             is_error: None,
-                            call_id: Some("hist_1".to_string()),
+                            call_id: Some("recent".to_string()),
                             remote_id: None,
                         }],
                         ..Default::default()
                     }],
                     raw_history: vec![
-                        json!({"role": "tool", "tool_call_id": "raw_recent", "content": big}),
+                        json!({"role": "tool", "tool_call_id": "raw_old", "content": big}),
                     ],
                     ..Default::default()
                 },
@@ -5527,8 +5611,13 @@ mod tests {
             ContentPart::ToolOutput {
                 output: Json::String(s),
                 ..
-            } if s.contains("earlier tool output omitted")
+            } if s == &big
         ));
-        assert_eq!(runner_mixed.req.raw_history[0]["content"], json!(big));
+        assert!(
+            runner_mixed.req.raw_history[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("earlier tool output omitted")
+        );
     }
 }

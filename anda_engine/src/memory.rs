@@ -50,9 +50,8 @@ use std::{
 use crate::{
     context::BaseCtx,
     extension::{
-        deserialize_null_default, fetch::FetchWebResourcesTool, hooked_call,
-        inline_media_presentation, is_supported_inline_media_mime, shell::preview_output,
-        tool_definition,
+        deserialize_null_default, fetch::FetchWebResourcesTool, inline_media_presentation,
+        is_supported_inline_media_mime, presented_call, shell::preview_output, tool_definition,
     },
     rfc3339_datetime, unix_ms,
 };
@@ -1593,7 +1592,7 @@ impl Tool<BaseCtx> for MemoryManagement {
         _resources: Vec<Resource>,
     ) -> Result<ToolOutput<Self::Output>, BoxError> {
         let caller = *ctx.caller();
-        hooked_call(&ctx, request, |request| async move {
+        presented_call(&ctx, request, |request| async move {
             let res = match request.into_request() {
                 Ok(mut request) => match self.session_for(&caller, &mut request).await {
                     Ok(session) => execute_request(&session, &request).await,
@@ -1664,6 +1663,9 @@ fn message_text_excerpt(msg: &Json) -> Option<Json> {
         Some(Json::String(s)) => text.push_str(s.trim()),
         Some(Json::Array(parts)) => {
             for part in parts {
+                if part["type"] == "Reasoning" {
+                    continue;
+                }
                 if let Some(s) = part.get("text").and_then(Json::as_str) {
                     let trimmed = s.trim();
                     if !trimmed.is_empty() {
@@ -1738,12 +1740,24 @@ fn present_conversation_summaries(
     if let Some(cursor) = next_cursor {
         payload.insert("next_cursor".to_string(), json!(cursor));
     }
-    let serialized = serde_json::to_string(&Json::Object(payload)).unwrap_or_default();
-    bounded_text_presentation(
-        serialized,
-        MAX_MEMORY_MODEL_OUTPUT_BYTES,
-        "Use memory_api GetConversation or GetConversationDelta to inspect a specific conversation.",
-    )
+    // The next cursor advances past the entire page. Drop excerpts before
+    // dropping IDs, otherwise the model can never reach the omitted rows.
+    let mut text = serde_json::to_string(&payload).unwrap_or_default();
+    if text.len() > MAX_MEMORY_MODEL_OUTPUT_BYTES {
+        if let Some(Json::Array(rows)) = payload.get_mut("conversations") {
+            for row in rows.iter_mut().filter_map(Json::as_object_mut) {
+                row.remove("first_message");
+                row.remove("last_message");
+                row.remove("label");
+            }
+        }
+        payload.insert("excerpts_omitted".into(), Json::Bool(true));
+        text = serde_json::to_string(&payload).unwrap_or_default();
+    }
+    ToolPresentation {
+        text,
+        media: vec![],
+    }
 }
 
 fn present_conversation_payload(payload: &Json) -> ToolPresentation {
@@ -1885,7 +1899,7 @@ impl Tool<BaseCtx> for MemoryReadonly {
         // last segment is `t_execute_kip_readonly` here and `t_execute_kip`
         // there.
         let caller = *ctx.caller();
-        hooked_call(&ctx, request, |request| async move {
+        presented_call(&ctx, request, |request| async move {
             let res = match request.into_readonly_request() {
                 Ok(mut request) => match self.memory.session_for(&caller, &mut request).await {
                     Ok(session) => execute_request_readonly(&session, &request).await,
@@ -1933,7 +1947,7 @@ impl Tool<BaseCtx> for GetResourceContentTool {
     }
 
     fn description(&self) -> String {
-        "Retrieves the full content of a stored resource by its ID, within a conversation you own that references it. Returns the content as plain text if UTF-8 encoded, or as a base64url-encoded string for binary data. If the resource has no local blob but has a URI, it will be fetched from the remote source.".to_string()
+        "Read a stored resource by ID from a conversation you own. Returns bounded text, supported inline media, or binary metadata. Fetches a public URI when no local data is stored.".to_string()
     }
 
     fn group(&self) -> Option<ToolGroupInfo> {
@@ -1951,7 +1965,7 @@ impl Tool<BaseCtx> for GetResourceContentTool {
         _resources: Vec<Resource>,
     ) -> Result<ToolOutput<Self::Output>, BoxError> {
         let ctx = &ctx;
-        hooked_call(ctx, args, |args| async move {
+        presented_call(ctx, args, |args| async move {
             let mut res = self
                 .memory
                 .get_resource_for(ctx.caller(), args.conversation, args._id)
@@ -2016,7 +2030,7 @@ impl ListConversationsTool {
 
     /// Creates a new ListConversationsTool instance
     pub fn new(conversations: Conversations) -> Self {
-        Self { conversations, description: "Lists the current user's previous conversations in reverse chronological order with cursor-based pagination. Returns conversation metadata including status, timestamps, messages, and usage statistics. Use the cursor parameter to paginate through older conversations.".to_string() }
+        Self { conversations, description: "List previous conversations newest first, with IDs, status, timestamps and short excerpts when space permits. Pass next_cursor as cursor for older conversations.".to_string() }
     }
 
     /// Overrides the function description exposed to the model.
@@ -2053,7 +2067,7 @@ impl Tool<BaseCtx> for ListConversationsTool {
         _resources: Vec<Resource>,
     ) -> Result<ToolOutput<Self::Output>, BoxError> {
         let ctx = &ctx;
-        hooked_call(ctx, args, |args| async move {
+        presented_call(ctx, args, |args| async move {
             let (conversations, next_cursor) = self
                 .conversations
                 .list_conversations_by_user(
@@ -2144,7 +2158,7 @@ impl Tool<BaseCtx> for SearchConversationsTool {
         _resources: Vec<Resource>,
     ) -> Result<ToolOutput<Self::Output>, BoxError> {
         let ctx = &ctx;
-        hooked_call(ctx, args, |args| async move {
+        presented_call(ctx, args, |args| async move {
             let conversations = self
                 .conversations
                 .search_conversations(
@@ -2356,7 +2370,7 @@ impl Tool<BaseCtx> for MemoryTool {
         _resources: Vec<Resource>,
     ) -> Result<ToolOutput<Self::Output>, BoxError> {
         let ctx = &ctx;
-        hooked_call(ctx, args, |args| async move {
+        presented_call(ctx, args, |args| async move {
             match args {
                 MemoryToolArgs::GetResource { _id, conversation } => {
                     let mut res = self
@@ -4183,6 +4197,7 @@ mod tests {
         let list_view = listed.model_output.expect("list summary presentation");
         assert!(list_view.text.len() < 1024);
         assert!(list_view.text.contains("\"messages_count\":2"));
+        assert!(!list_view.text.contains("thinking"));
 
         let steered = memory_tool
             .call(
@@ -4206,5 +4221,22 @@ mod tests {
         let kip_view = huge_kip.model_output.expect("truncated KIP presentation");
         assert!(kip_view.text.len() <= MAX_KIP_MODEL_OUTPUT_BYTES + 128);
         assert!(kip_view.text.contains("KIP response truncated"));
+    }
+
+    #[test]
+    fn large_summary_pages_retain_every_id_and_the_cursor() {
+        let rows = (1..=100)
+            .map(|id| Conversation {
+                _id: id,
+                label: Some("large label ".repeat(40)),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        let view = present_conversation_summaries(&rows, Some("next"));
+        assert!(view.text.len() <= MAX_MEMORY_MODEL_OUTPUT_BYTES);
+        let page: Json = serde_json::from_str(&view.text).unwrap();
+        assert_eq!(page["next_cursor"], "next");
+        assert_eq!(page["conversations"].as_array().unwrap().len(), 100);
+        assert_eq!(page["conversations"][49]["_id"], 50);
     }
 }

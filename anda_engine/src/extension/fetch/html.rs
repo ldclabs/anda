@@ -18,6 +18,22 @@ pub(crate) fn extract_html(html: &str, markdown: bool) -> String {
     let mut link_text = String::new();
 
     while i < len {
+        if bytes[i] == b'<'
+            && !bytes
+                .get(i + 1)
+                .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'/' | b'!' | b'?'))
+        {
+            // A comparison such as "x < 10" is text, including in code samples.
+            if in_title {
+                title.push('<');
+            } else if link_href.is_some() {
+                link_text.push('<');
+            } else {
+                out.push('<');
+            }
+            i += 1;
+            continue;
+        }
         if bytes[i] == b'<' {
             // HTML comment: <!-- ... -->
             if html[i..].starts_with("<!--") {
@@ -389,8 +405,10 @@ fn decode_entities(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp..];
-        if let Some(semi) = rest[1..].find(';')
-            && semi <= 12
+        if let Some(semi) = rest.as_bytes()[1..]
+            .iter()
+            .take(13)
+            .position(|b| *b == b';')
         {
             let entity = &rest[1..1 + semi];
             if let Some(decoded) = decode_one_entity(entity) {
@@ -435,6 +453,14 @@ fn decode_one_entity(entity: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserves_comparisons_and_plain_ampersands() {
+        let html = "<p>1 < 2 && 4 > 3 &amp; 5</p><pre>x < 10</pre>";
+        let text = extract_html(html, true);
+        assert!(text.contains("1 < 2 && 4 > 3 & 5"), "{text}");
+        assert!(text.contains("x < 10"), "{text}");
+    }
 
     #[test]
     fn extracts_markdown_and_strips_script_style_svg_boilerplate() {

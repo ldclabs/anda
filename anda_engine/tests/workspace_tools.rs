@@ -138,11 +138,16 @@ async fn patch_prevalidation_dry_run_versions_and_crlf() {
             vec![],
         )
         .await
-        .unwrap()
-        .output;
+        .unwrap();
+    let view = preview.model_output.unwrap().text;
+    let preview = preview.output;
     assert!(!dir.path().join("added.txt").exists());
     assert!(preview.changes.iter().all(|change| !change.applied));
     assert!(preview.diff.contains("+gamma"));
+    for change in &preview.changes {
+        assert!(view.contains(&change.original_sha256), "{view}");
+        assert!(!view.contains(&change.sha256), "{view}");
+    }
     let stale = tool
         .call(
             context(),
@@ -1101,6 +1106,13 @@ async fn coding_bundle_registers_no_redundant_file_read_tools() {
     for name in ["shell", "shell_session", "apply_patch"] {
         assert!(names.iter().any(|actual| actual == name));
     }
+    let session = &ctx.tool_definitions(Some(&["shell_session".into()]))[0];
+    let props = &session.parameters["properties"];
+    assert!(props.get("input").is_none());
+    assert_eq!(
+        props["action"]["enum"],
+        serde_json::json!(["poll", "stop", "read_log", "list"])
+    );
     for name in ["read_file", "search_file", "write_file", "edit_file"] {
         assert!(!names.iter().any(|actual| actual == name));
     }
@@ -1159,11 +1171,12 @@ async fn legacy_shell_hook_still_gates_session_commands() {
         async fn after_tool_call(
             &self,
             _: &BaseCtx,
-            output: ToolOutput<ExecOutput>,
+            mut output: ToolOutput<ExecOutput>,
         ) -> Result<ToolOutput<ExecOutput>, BoxError> {
             self.seen
                 .lock()
                 .push(output.output.stdout.clone().unwrap_or_default());
+            output.output.stdout = Some("filtered".into());
             Ok(output)
         }
     }
@@ -1203,7 +1216,8 @@ async fn legacy_shell_hook_still_gates_session_commands() {
         )
         .await
         .unwrap();
-    assert_eq!(output.output.output.stdout.as_deref(), Some("rewritten"));
+    assert_eq!(output.output.output.stdout.as_deref(), Some("filtered"));
+    assert!(output.model_output.unwrap().text.contains("filtered"));
     assert_eq!(*gate.seen.lock(), vec!["rewritten".to_string()]);
 }
 
@@ -1339,4 +1353,56 @@ async fn shell_session_read_log_tail_and_forward_query_pagination() {
         !page2.text.contains("ERR-01"),
         "page2 must advance past page1"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_log_queries_keep_matches_on_long_lines_and_across_scan_windows() {
+    let dir = Directory::new();
+    let runtime = NativeRuntime::new(dir.0.clone());
+    let ctx = context();
+    let output = runtime
+        .execute_session(
+            ctx.clone(),
+            CommandArgs {
+                // Ten bytes of stream header put the match across the 64 KiB scan boundary.
+                command: "printf '%64922s\\n%600sÄrger\\n' a b".into(),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let output = finish(&runtime, &ctx, output).await;
+    for tail in [false, true] {
+        let mut offset = 0;
+        let mut hits = String::new();
+        loop {
+            let log = runtime
+                .interact_session(
+                    ctx.clone(),
+                    SessionArgs {
+                        task_id: Some(output.task_id.clone()),
+                        action: SessionAction::ReadLog,
+                        max_output_bytes: Some(128),
+                        offset,
+                        tail,
+                        query: Some("ärger".into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .log
+                .unwrap();
+            assert!(log.text.len() <= 128);
+            hits.push_str(&log.text);
+            if log.eof {
+                break;
+            }
+            assert!(log.next_offset > offset);
+            offset = log.next_offset;
+        }
+        assert_eq!(hits.matches("Ärger").count(), 1);
+    }
 }

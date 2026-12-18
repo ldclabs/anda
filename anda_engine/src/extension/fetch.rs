@@ -41,7 +41,7 @@ mod html;
 use crate::{
     context::BaseCtx,
     extension::{
-        deserialize_null_default, hooked_call, inline_media_presentation, tool_definition,
+        deserialize_null_default, inline_media_presentation, presented_call, tool_definition,
     },
     hook::DynToolHook,
 };
@@ -414,7 +414,7 @@ impl Tool<BaseCtx> for FetchWebResourcesTool {
     ) -> Result<ToolOutput<Self::Output>, BoxError> {
         let ctx = &ctx;
         let default_budget = self.max_inline_bytes;
-        hooked_call(ctx, args, |args| async move {
+        presented_call(ctx, args, |args| async move {
             // The URL here is model-controlled, so reject internal/metadata targets
             // before fetching.
             validate_public_url(&args.url).await?;

@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     context::BaseCtx,
-    extension::{deserialize_null_default, hooked_call, tool_definition},
+    extension::{deserialize_null_default, presented_call, tool_definition},
     hook::{DynToolHook, ToolHook},
 };
 use anda_core::{
@@ -342,7 +342,7 @@ impl Tool<BaseCtx> for ShellCommandTool {
         args: CommandArgs,
         _: Vec<Resource>,
     ) -> Result<ToolOutput<CommandOutput>, BoxError> {
-        hooked_call(&ctx, args, |mut args| async {
+        presented_call(&ctx, args, |mut args| async {
             // A migrated host's approval gate stays in force instead of failing open.
             let legacy = ctx.get_state::<ShellToolHook>();
             if let Some(hook) = &legacy {
@@ -358,16 +358,18 @@ impl Tool<BaseCtx> for ShellCommandTool {
                 .execute_session(ctx.clone(), args, env)
                 .await?;
             let is_error = matches!(output.state, CommandState::Failed | CommandState::TimedOut);
-            let model_output = Some(format_command_presentation(&output));
             let output = ToolOutput {
                 is_error: is_error.then_some(true),
-                model_output,
                 ..ToolOutput::new(output)
             };
-            match &legacy {
-                Some(hook) => legacy_after_tool_call(&ctx, hook, output).await,
-                None => Ok(output),
+            let mut output = match &legacy {
+                Some(hook) => legacy_after_tool_call(&ctx, hook, output).await?,
+                None => output,
+            };
+            if output.model_output.is_none() {
+                output.model_output = Some(format_command_presentation(&output.output));
             }
+            Ok(output)
         })
         .await
     }
@@ -421,7 +423,14 @@ impl Tool<BaseCtx> for ShellSessionTool {
         "shell_session".into()
     }
     fn description(&self) -> String {
-        "Poll, list, stop, read logs (with offset, tail, or substring query), or send input to shell sessions owned by this conversation. Input and PTYs require host permission; polling does not extend a process deadline.".into()
+        let input = if self.runtime.capabilities().stdin {
+            ", write or close stdin"
+        } else {
+            ""
+        };
+        format!(
+            "Poll, list, stop{input}, or read logs (offset, tail, substring query) for this conversation's shell sessions. Polling does not extend the deadline."
+        )
     }
     fn group(&self) -> Option<ToolGroupInfo> {
         Some(shell_group())
@@ -429,6 +438,8 @@ impl Tool<BaseCtx> for ShellSessionTool {
     fn definition(&self) -> FunctionDefinition {
         let mut definition = tool_definition::<SessionArgs>(self.name(), self.description());
         if !self.runtime.capabilities().stdin {
+            definition.parameters["properties"]["action"]["enum"] =
+                serde_json::json!(["poll", "stop", "read_log", "list"]);
             if let Some(props) = definition.parameters["properties"].as_object_mut() {
                 props.remove("input");
             }
@@ -444,7 +455,7 @@ impl Tool<BaseCtx> for ShellSessionTool {
         args: SessionArgs,
         _: Vec<Resource>,
     ) -> Result<ToolOutput<SessionOutput>, BoxError> {
-        hooked_call(&ctx, args, |args| async {
+        presented_call(&ctx, args, |args| async {
             let output = self.runtime.interact_session(ctx.clone(), args).await?;
             let is_error = output.command.as_ref().is_some_and(|output| {
                 matches!(output.state, CommandState::Failed | CommandState::TimedOut)
@@ -471,6 +482,9 @@ fn format_command_presentation(output: &CommandOutput) -> ToolPresentation {
     if output.omitted_bytes > 0 {
         header.push(format!("omitted_bytes={}", output.omitted_bytes));
     }
+    if !output.log_complete {
+        header.push("log_complete=false".into());
+    }
 
     let mut sections = vec![format!("[{}]", header.join(" | "))];
     if let Some(stdout) = &output.output.stdout {
@@ -492,7 +506,7 @@ fn format_command_presentation(output: &CommandOutput) -> ToolPresentation {
         ));
     } else if output.omitted_bytes > 0 {
         sections.push(format!(
-            "[output truncated; inspect full log with shell_session(action=\"read_log\", task_id=\"{}\", tail=true)]",
+            "[output truncated; inspect retained log with shell_session(action=\"read_log\", task_id=\"{}\", tail=true)]",
             output.task_id
         ));
     }

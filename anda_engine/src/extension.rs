@@ -29,10 +29,11 @@
 //!   `#[schemars(extend(...))]`. Instance-dependent details (for example
 //!   descriptions computed from runtime configuration) are patched onto the
 //!   returned definition (see the shell tool).
-//! - **Hooks**: [`hooked_call`] wraps every execution with the
+//! - **Hooks**: [`hooked_call`] and its internal presentation-aware variant wrap execution with the
 //!   [`DynToolHook`] found on [`BaseCtx`] state:
 //!   `before_tool_call` may rewrite the arguments, `after_tool_call` may
-//!   rewrite the output.
+//!   rewrite the output. When a hook replaces the typed result without updating
+//!   its derived presentation, the runner sees the rewritten result.
 //! - **Cancellation**: a call whose context token is already cancelled fails
 //!   inside [`hooked_call`] before the hook or the tool body execute.
 //!   Long-running loops should still poll
@@ -75,6 +76,20 @@ pub mod workspace;
 
 /// Maximum decoded binary bytes embedded as inline model media in a built-in tool response.
 pub(crate) const MAX_INLINE_MEDIA_BYTES: usize = 5 * 1024 * 1024;
+
+/// Clip a matched line around the hit, including when it is far beyond the first screen.
+pub(crate) fn match_preview(line: &str, hit: std::ops::Range<usize>, limit: usize) -> String {
+    if line.len() <= limit {
+        return line.to_owned();
+    }
+    let width = limit - 2 * "…".len();
+    let left = width.saturating_sub(hit.len()) / 2;
+    let start = line.ceil_char_boundary(hit.start.saturating_sub(left).min(line.len() - width));
+    let end = line.floor_char_boundary((start + width).min(line.len()));
+    let prefix = if start > 0 { "…" } else { "" };
+    let suffix = if end < line.len() { "…" } else { "" };
+    format!("{prefix}{}{suffix}", &line[start..end])
+}
 
 /// Builds a strict [`FunctionDefinition`] from a typed argument schema.
 ///
@@ -225,6 +240,22 @@ where
     F: FnOnce(I) -> Fut,
     Fut: Future<Output = Result<ToolOutput<O>, BoxError>> + Send,
 {
+    let (args, hook) = prepare_call(ctx, args).await?;
+    let output = run(args).await?;
+    match hook {
+        Some(hook) => hook.after_tool_call(ctx, output).await,
+        None => Ok(output),
+    }
+}
+
+async fn prepare_call<I, O>(
+    ctx: &BaseCtx,
+    args: I,
+) -> Result<(I, Option<DynToolHook<I, O>>), BoxError>
+where
+    I: Send + Sync + 'static,
+    O: Send + Sync + 'static,
+{
     if ctx.cancellation_token().is_cancelled() {
         return Err("call was cancelled".into());
     }
@@ -235,12 +266,38 @@ where
         None => args,
     };
 
-    let output = run(args).await?;
+    Ok((args, hook))
+}
 
-    match &hook {
-        Some(hook) => hook.after_tool_call(ctx, output).await,
-        None => Ok(output),
+/// A precomputed view must not bypass a hook that filters the typed result.
+/// Compare only when a hook and a derived presentation are both present.
+pub(crate) async fn presented_call<I, O, F, Fut>(
+    ctx: &BaseCtx,
+    args: I,
+    run: F,
+) -> Result<ToolOutput<O>, BoxError>
+where
+    I: Send + Sync + 'static,
+    O: serde::Serialize + Send + Sync + 'static,
+    F: FnOnce(I) -> Fut,
+    Fut: Future<Output = Result<ToolOutput<O>, BoxError>> + Send,
+{
+    let (args, hook) = prepare_call(ctx, args).await?;
+    let output = run(args).await?;
+    let Some(hook) = hook else {
+        return Ok(output);
+    };
+    let Some(view) = output.model_output.clone() else {
+        return hook.after_tool_call(ctx, output).await;
+    };
+    let original = serde_json::to_vec(&output.output)?;
+    let mut result = hook.after_tool_call(ctx, output).await?;
+    if result.model_output.as_ref() == Some(&view)
+        && serde_json::to_vec(&result.output)? != original
+    {
+        result.model_output = None;
     }
+    Ok(result)
 }
 
 #[cfg(test)]

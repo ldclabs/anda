@@ -14,12 +14,14 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 use super::{
-    MAX_FILE_SIZE_BYTES, WorkspaceScope, decode_file_text, format_workspaces, normalize_workspaces,
-    walker::{collect_workspace_files, compile_relative_globs, matches_any_glob},
+    WorkspaceScope, decode_file_text, format_workspaces, normalize_workspaces,
+    walker::{
+        collect_workspace_files, compile_relative_globs, load_gitignore_for_dir, matches_any_glob,
+    },
 };
 use crate::{
     context::BaseCtx,
-    extension::{deserialize_null_default, hooked_call, tool_definition},
+    extension::{deserialize_null_default, presented_call, tool_definition},
     hook::DynToolHook,
 };
 
@@ -119,7 +121,7 @@ impl SearchContentTool {
     {
         let workspaces = normalize_workspaces(workspaces);
         let description = format!(
-            "Search text file contents across the workspace directories ({}) using regex or literal matching. Respects `.gitignore` and skips `.git` and binary files by default (set include_ignored=true to search ignored paths). Supports optional path scoping, glob filters (including `{{a,b}}` brace alternatives), case-insensitive search, and up to 5 context lines. Output is capped at 32 KiB and 200 matches; narrow with `path` or `glob` when truncated.",
+            "Search workspace text files up to 2 MiB ({}) using regex or literal matching. Respects `.gitignore` and skips `.git` by default (include_ignored=true to include them). Supports path and glob filters (including `{{a,b}}`), case-insensitive search, and up to 5 context lines. Output is capped at 32 KiB and 200 matches. Narrow with `path` or `glob` when truncated.",
             format_workspaces(&workspaces)
         );
         Self {
@@ -162,7 +164,7 @@ impl Tool<BaseCtx> for SearchContentTool {
         _resources: Vec<Resource>,
     ) -> Result<ToolOutput<Self::Output>, BoxError> {
         let ctx = &ctx;
-        hooked_call(ctx, args, |args| async move {
+        presented_call(ctx, args, |args| async move {
             if args.pattern.is_empty() {
                 return Err("Search pattern must not be empty".into());
             }
@@ -209,12 +211,24 @@ impl Tool<BaseCtx> for SearchContentTool {
                 move || -> Result<ToolOutput<SearchContentOutput>, BoxError> {
                     let mut matches = Vec::new();
                     let mut files_matched = std::collections::BTreeSet::new();
-                    let mut approx_bytes = 0usize;
+                    // Reserve space for the match counts and continuation advice.
+                    let mut approx_bytes = 128usize;
                     let mut truncated = false;
                     let mut scan_truncated = false;
                     let mut seen_canonical = std::collections::HashSet::new();
 
                     'targets: for (resolved_workspace, target_path, explicit_file) in targets {
+                        if !include_ignored && target_path != resolved_workspace {
+                            let rel = super::normalize_relative_path(
+                                target_path.strip_prefix(&resolved_workspace)?,
+                            );
+                            let parent = target_path.parent().unwrap_or(&resolved_workspace);
+                            if load_gitignore_for_dir(&resolved_workspace, parent)
+                                .is_path_or_ancestor_ignored(&rel, !explicit_file)
+                            {
+                                continue;
+                            }
+                        }
                         if explicit_file {
                             let rel = target_path
                                 .strip_prefix(&resolved_workspace)
@@ -327,6 +341,10 @@ async fn resolve_search_targets(
                         let resolved_ws = super::resolve_workspace_path(workspace).await?;
                         let meta = tokio::fs::metadata(&resolved).await?;
                         if meta.is_file() {
+                            if meta.len() > MAX_GREP_FILE_BYTES {
+                                errors.push(format!("{} exceeds the 2 MiB search limit; use read_file with offset and limit", resolved.display()));
+                                continue;
+                            }
                             if super::has_multiple_hard_links(&meta) {
                                 errors.push(format!(
                                     "{}: reading multiply-linked files is not allowed",
@@ -385,36 +403,23 @@ fn search_one_file(
     approx_bytes: &mut usize,
     truncated: &mut bool,
 ) -> bool {
-    let cap = MAX_GREP_FILE_BYTES.min(MAX_FILE_SIZE_BYTES);
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(bytes) = super::access::read_bounded(path, MAX_GREP_FILE_BYTES) else {
         return false;
     };
-    let Ok(meta) = file.metadata() else {
-        return false;
-    };
-    if !meta.is_file() || super::has_multiple_hard_links(&meta) || meta.len() > cap {
-        return false;
-    }
-    let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
-    if std::io::Read::read_to_end(&mut std::io::Read::take(file, cap + 1), &mut bytes).is_err() {
-        return false;
-    }
-    if bytes.len() as u64 > cap {
-        return false;
-    }
     let Ok(decoded) = decode_file_text(bytes) else {
         return false;
     };
     let lines: Vec<&str> = decoded.text.lines().collect();
     for (idx, line) in lines.iter().enumerate() {
-        if !regex.is_match(line) {
+        let Some(hit) = regex.find(line) else {
             continue;
-        }
+        };
         if matches.len() >= limit {
             *truncated = true;
             return true;
         }
-        let clipped = clip_line(line);
+        let clipped =
+            crate::extension::match_preview(line, hit.range(), MAX_GREP_LINE_PREVIEW_BYTES);
         let before = if context_lines > 0 {
             let start = idx.saturating_sub(context_lines);
             lines[start..idx].iter().map(|l| clip_line(l)).collect()
@@ -427,13 +432,12 @@ fn search_one_file(
         } else {
             Vec::new()
         };
-        let entry_bytes = rel_path.len()
+        // Each rendered context row repeats the path and a 1-based line number.
+        let entry_bytes = (rel_path.len() + 12) * (1 + before.len() + after.len())
             + clipped.len()
             + before.iter().map(String::len).sum::<usize>()
-            + after.iter().map(String::len).sum::<usize>()
-            + 32;
-        if !matches.is_empty() && approx_bytes.saturating_add(entry_bytes) > MAX_GREP_RESPONSE_BYTES
-        {
+            + after.iter().map(String::len).sum::<usize>();
+        if approx_bytes.saturating_add(entry_bytes) > MAX_GREP_RESPONSE_BYTES {
             *truncated = true;
             return true;
         }
@@ -471,15 +475,29 @@ fn format_grep_presentation(output: &SearchContentOutput) -> ToolPresentation {
     }
 
     let mut lines = Vec::with_capacity(output.matches.len() + 2);
-    for m in &output.matches {
+    let mut shown_through = 0;
+    let mut last_path = "";
+    for (i, m) in output.matches.iter().enumerate() {
+        if m.path != last_path || m.line <= shown_through {
+            shown_through = 0;
+            last_path = &m.path;
+        }
         for (offset, ctx_line) in m.before.iter().enumerate() {
             let line_no = m.line - m.before.len() + offset;
-            lines.push(format!("{}:{}- {}", m.path, line_no, ctx_line));
+            if line_no > shown_through {
+                lines.push(format!("{}:{}- {}", m.path, line_no, ctx_line));
+            }
         }
         lines.push(format!("{}:{}: {}", m.path, m.line, m.text));
+        shown_through = m.line;
+        let next = output.matches.get(i + 1).filter(|next| next.path == m.path);
         for (offset, ctx_line) in m.after.iter().enumerate() {
             let line_no = m.line + 1 + offset;
+            if next.is_some_and(|next| line_no >= next.line) {
+                break;
+            }
             lines.push(format!("{}:{}- {}", m.path, line_no, ctx_line));
+            shown_through = line_no;
         }
     }
     let mut footer = format!(
@@ -676,5 +694,87 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.output.total_matches, 0);
+    }
+
+    #[tokio::test]
+    async fn matches_keep_the_hit_and_bound_repeated_context_paths() {
+        let dir = TestTempDir::new().await;
+        let path = format!("{}.txt", "a".repeat(160));
+        let text = format!("{}needle\n{}", "中文".repeat(200), "needle\n".repeat(200));
+        tokio::fs::write(dir.path().join(&path), text)
+            .await
+            .unwrap();
+        let out = SearchContentTool::new(dir.path().to_owned())
+            .call(
+                mock_ctx(),
+                SearchContentArgs {
+                    pattern: "needle".into(),
+                    context_lines: 5,
+                    limit: 200,
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .unwrap();
+        let text = out.model_output.unwrap().text;
+        assert!(out.output.matches[0].text.contains("needle"));
+        assert!(text.len() <= MAX_GREP_RESPONSE_BYTES, "{}", text.len());
+        assert_eq!(text.matches(&format!("{path}:2: ")).count(), 1);
+        assert!(!text.contains(&format!("{path}:2- ")));
+        assert!(out.output.truncated);
+    }
+
+    #[tokio::test]
+    async fn scoped_search_respects_ignored_directories_and_file_limits() {
+        let dir = TestTempDir::new().await;
+        tokio::fs::create_dir(dir.path().join("target"))
+            .await
+            .unwrap();
+        tokio::fs::write(dir.path().join(".gitignore"), "target/\n")
+            .await
+            .unwrap();
+        tokio::fs::write(dir.path().join("target/out.txt"), "needle")
+            .await
+            .unwrap();
+        let tool = SearchContentTool::new(dir.path().to_owned());
+        for path in ["target", "target/out.txt"] {
+            for include_ignored in [false, true] {
+                let out = tool
+                    .call(
+                        mock_ctx(),
+                        SearchContentArgs {
+                            pattern: "needle".into(),
+                            path: Some(path.into()),
+                            include_ignored,
+                            ..Default::default()
+                        },
+                        vec![],
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(out.output.matches.len(), usize::from(include_ignored));
+            }
+        }
+        let path = dir.path().join("large.log");
+        tokio::fs::File::create(path)
+            .await
+            .unwrap()
+            .set_len(MAX_GREP_FILE_BYTES + 1)
+            .await
+            .unwrap();
+        let err = tool
+            .call(
+                mock_ctx(),
+                SearchContentArgs {
+                    pattern: "needle".into(),
+                    path: Some("large.log".into()),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("read_file"));
     }
 }

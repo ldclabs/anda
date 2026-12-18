@@ -107,7 +107,10 @@ impl GitIgnoreMatcher {
         if !meta.file_type().is_file() || meta.len() > 256 * 1024 {
             return;
         }
-        let Ok(content) = std::fs::read_to_string(&gitignore_path) else {
+        let Ok(bytes) = super::access::read_bounded(&gitignore_path, 256 * 1024) else {
+            return;
+        };
+        let Ok(content) = std::str::from_utf8(&bytes) else {
             return;
         };
         for raw_line in content.lines() {
@@ -124,7 +127,7 @@ impl GitIgnoreMatcher {
             return false;
         }
         // `.git` is always ignored by default.
-        if rel == ".git" || rel.starts_with(".git/") || rel.contains("/.git/") {
+        if rel.split('/').any(|part| part == ".git") {
             return true;
         }
 

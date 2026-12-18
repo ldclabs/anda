@@ -28,7 +28,7 @@ use super::{
 };
 use crate::{
     context::BaseCtx,
-    extension::{deserialize_null_default, hooked_call, tool_definition},
+    extension::{deserialize_null_default, presented_call, tool_definition},
     hook::DynToolHook,
 };
 
@@ -154,7 +154,7 @@ impl Tool<BaseCtx> for SearchFileTool {
         _resources: Vec<Resource>,
     ) -> Result<ToolOutput<Self::Output>, BoxError> {
         let ctx = &ctx;
-        hooked_call(ctx, args, |args| async move {
+        presented_call(ctx, args, |args| async move {
             let sort_by = args
                 .sort_by
                 .as_deref()

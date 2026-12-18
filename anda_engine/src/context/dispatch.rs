@@ -383,12 +383,17 @@ impl CallableDispatch {
                         }
                         Err(err) => return Err(err),
                     };
+                    // Failed agents wrap their diagnostic in PartialAgentOutput.
                     if result.is_error == Some(true)
                         && result.model_output.is_none()
-                        && let Some(text) = result
-                            .output
-                            .as_str()
-                            .filter(|text| is_invalid_args_error(text))
+                        && let Some(text) = result.output.as_str().or_else(|| {
+                            if is_tool {
+                                None
+                            } else {
+                                result.output["failed_reason"].as_str()
+                            }
+                        })
+                        && is_invalid_args_error(text)
                     {
                         result.output = argument_error(text.to_owned()).output;
                     }
@@ -979,5 +984,21 @@ mod tests {
                 .contains("invalid args")
         );
         assert!(out.output["parameters"]["properties"]["input"].is_object());
+
+        let bad = dispatch
+            .call(&ctx.base, "tools_search".into(), json!({"query": 123}))
+            .await
+            .unwrap();
+        assert_eq!(bad.is_error, Some(true));
+        assert!(
+            bad.output["error"]
+                .as_str()
+                .unwrap()
+                .contains("Invalid input")
+        );
+        assert_eq!(
+            bad.output["parameters"]["properties"]["query"]["type"],
+            "string"
+        );
     }
 }

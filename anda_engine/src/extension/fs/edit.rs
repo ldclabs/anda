@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
     context::BaseCtx,
-    extension::{deserialize_null_default, hooked_call, shell::preview_output, tool_definition},
+    extension::{deserialize_null_default, presented_call, shell::preview_output, tool_definition},
     hook::DynToolHook,
 };
 
@@ -138,7 +138,7 @@ impl Tool<BaseCtx> for EditFileTool {
         _resources: Vec<Resource>,
     ) -> Result<ToolOutput<Self::Output>, BoxError> {
         let ctx = &ctx;
-        hooked_call(ctx, args, |args| async move {
+        presented_call(ctx, args, |args| async move {
             let scope = WorkspaceScope::for_call(ctx.meta(), &self.workspaces).await;
 
             if args.old_string.is_empty() {
@@ -197,11 +197,7 @@ impl Tool<BaseCtx> for EditFileTool {
             })?;
             let encoding = decoded.encoding;
             let text = decoded.text;
-            let match_offsets: Vec<usize> = text
-                .match_indices(&args.old_string)
-                .map(|(offset, _)| offset)
-                .collect();
-            let total_matches = match_offsets.len();
+            let total_matches = text.matches(&args.old_string).count();
 
             if total_matches == 0 {
                 let error = build_no_match_diagnostic(&args.path, &text, &args.old_string);
@@ -245,10 +241,10 @@ impl Tool<BaseCtx> for EditFileTool {
             }
 
             if args.limit == 0 && !args.replace_all && total_matches > 1 {
-                let lines = match_offsets
-                    .iter()
+                let lines = text
+                    .match_indices(&args.old_string)
                     .take(20)
-                    .map(|&offset| (text[..offset].bytes().filter(|&b| b == b'\n').count() + 1).to_string())
+                    .map(|(offset, _)| (text[..offset].bytes().filter(|&b| b == b'\n').count() + 1).to_string())
                     .collect::<Vec<_>>()
                     .join(", ");
                 let suffix = if total_matches > 20 { ", ..." } else { "" };

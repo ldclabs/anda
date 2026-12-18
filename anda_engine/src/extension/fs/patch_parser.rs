@@ -16,9 +16,12 @@ pub(super) enum Action {
         chunks: Vec<Chunk>,
     },
 }
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct Chunk {
     pub context: Option<String>,
+    // For a zero-length unified-diff range, the old line number counts lines
+    // *before* the insertion. Plain @@ insertions retain their append semantics.
+    insert_after: Option<usize>,
     pub old: Vec<String>,
     pub new: Vec<String>,
     pub eof: bool,
@@ -64,13 +67,7 @@ pub(super) fn parse(text: &str) -> Result<Vec<Patch>, BoxError> {
             while index + 1 < lines.len() && lines[index].starts_with("@@") {
                 let header = lines[index];
                 index += 1;
-                let context = parse_hunk_context_header(header)?;
-                let mut chunk = Chunk {
-                    context,
-                    old: Vec::new(),
-                    new: Vec::new(),
-                    eof: false,
-                };
+                let mut chunk = Chunk::default();
                 while index + 1 < lines.len()
                     && !lines[index].starts_with("@@")
                     && !lines[index].starts_with("*** ")
@@ -99,6 +96,7 @@ pub(super) fn parse(text: &str) -> Result<Vec<Patch>, BoxError> {
                 if chunk.old.is_empty() && chunk.new.is_empty() {
                     return Err("Empty update chunk".into());
                 }
+                parse_hunk_header(header, &mut chunk)?;
                 chunks.push(chunk);
                 if chunks.len() > 256 {
                     return Err("Too many update chunks".into());
@@ -188,7 +186,13 @@ pub(super) fn update(file_path: &str, text: &str, chunks: &[Chunk]) -> Result<St
             cursor = found[0] + 1;
         }
         let index = if chunk.old.is_empty() {
-            lines.len()
+            let index = chunk.insert_after.unwrap_or(lines.len());
+            if index < cursor || index > lines.len() || (chunk.eof && index != lines.len()) {
+                return Err(format!(
+                    "{file_path}, hunk #{hunk_no}: invalid insertion after line {index}; include exact surrounding lines"
+                ).into());
+            }
+            index
         } else {
             if chunk.old.len() > lines.len() {
                 return Err(format!(
@@ -242,7 +246,8 @@ pub(super) fn update(file_path: &str, text: &str, chunks: &[Chunk]) -> Result<St
         {
             replacement.push_str(ending);
         }
-        if chunk.old.is_empty() && !text.is_empty() && !text.ends_with('\n') {
+        if chunk.old.is_empty() && index == lines.len() && !text.is_empty() && !text.ends_with('\n')
+        {
             replacement.insert_str(0, ending);
         }
         let removed: usize = raw[index..index + chunk.old.len()]
@@ -275,23 +280,34 @@ pub(super) fn update(file_path: &str, text: &str, chunks: &[Chunk]) -> Result<St
 
 /// Parses an `@@` hunk header, tolerating standard unified-diff `@@ -a,b +c,d @@ [anchor]`
 /// headers that models frequently emit alongside the `apply_patch` `@@ [anchor]` syntax.
-fn parse_hunk_context_header(header: &str) -> Result<Option<String>, BoxError> {
+fn parse_hunk_header(header: &str, chunk: &mut Chunk) -> Result<(), BoxError> {
     if header == "@@" {
-        return Ok(None);
+        return Ok(());
     }
     let rest = header
         .strip_prefix("@@ ")
         .ok_or("Invalid patch context header")?;
     if rest.trim().is_empty() {
-        return Ok(None);
+        return Ok(());
     }
     if let Some((range, trailing)) = rest.split_once(" @@")
         && is_unified_diff_range(range)
     {
+        if chunk.old.is_empty() {
+            let position = range
+                .split_whitespace()
+                .next()
+                .and_then(|span| span.strip_prefix('-'))
+                .and_then(|span| span.strip_suffix(",0"))
+                .ok_or("Insertion requires a zero-length old range or exact context lines")?;
+            chunk.insert_after = Some(position.parse()?);
+        }
         let anchor = trailing.trim();
-        return Ok((!anchor.is_empty()).then(|| anchor.to_owned()));
+        chunk.context = (!anchor.is_empty()).then(|| anchor.to_owned());
+    } else {
+        chunk.context = Some(rest.to_owned());
     }
-    Ok(Some(rest.to_owned()))
+    Ok(())
 }
 
 fn is_unified_diff_range(range: &str) -> bool {
@@ -374,6 +390,19 @@ mod tests {
             update("file", "a\r\nb\r\n", &chunks("@@\n a\n-b\n+c")).unwrap(),
             "a\r\nc\r\n"
         );
+    }
+
+    #[test]
+    fn pure_unified_insertions_respect_the_declared_position() {
+        assert_eq!(
+            update("file", "one\ntwo\n", &chunks("@@ -1,0 +2 @@\n+middle")).unwrap(),
+            "one\nmiddle\ntwo\n"
+        );
+        assert_eq!(
+            update("file", "one\ntwo", &chunks("@@ -0,0 +1 @@\n+first")).unwrap(),
+            "first\none\ntwo"
+        );
+        assert!(update("file", "one\n", &chunks("@@ -2,0 +3 @@\n+bad")).is_err());
     }
 
     #[test]

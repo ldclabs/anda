@@ -4,7 +4,7 @@ use super::{MAX_FILE_SIZE_BYTES, ensure_file_size_within_limit, ensure_regular_f
 use anda_core::BoxError;
 use std::{
     fs::{File, Metadata, Permissions},
-    io::Write,
+    io::{Read, Write},
     path::Path,
 };
 
@@ -29,6 +29,23 @@ pub(super) async fn open_read_with_limit(
         Ok((tokio::fs::File::from_std(file), metadata))
     })
     .await?
+}
+
+/// Synchronous counterpart for search workers already running on the blocking pool.
+pub(super) fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, BoxError> {
+    let file = platform::open_read(path)?;
+    let metadata = file.metadata()?;
+    ensure_file_size_within_limit(&metadata, path, limit)?;
+    let mut bytes = Vec::with_capacity((metadata.len() as usize).min(64 * 1024));
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(format!(
+            "File exceeds maximum size of {limit} bytes: {}",
+            path.display()
+        )
+        .into());
+    }
+    Ok(bytes)
 }
 
 #[derive(Clone, Copy)]

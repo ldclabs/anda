@@ -13,7 +13,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use super::{
     BASE64_ENCODING, DEFAULT_INLINE_CONTENT_BYTES, MAX_FILE_SIZE_BYTES, MAX_INLINE_CONTENT_BYTES,
@@ -23,7 +23,7 @@ use super::{
 use crate::{
     context::BaseCtx,
     extension::{
-        deserialize_null_default, hooked_call, inline_media_presentation, tool_definition,
+        deserialize_null_default, inline_media_presentation, presented_call, tool_definition,
     },
     hook::DynToolHook,
 };
@@ -165,7 +165,7 @@ impl Tool<BaseCtx> for ReadFileTool {
         _resources: Vec<Resource>,
     ) -> Result<ToolOutput<Self::Output>, BoxError> {
         let ctx = &ctx;
-        hooked_call(ctx, args, |args| async move {
+        presented_call(ctx, args, |args| async move {
             let scope = WorkspaceScope::for_call(ctx.meta(), &self.workspaces).await;
             let max_inline_bytes = self.max_inline_bytes;
             let mut target = if args.limit > 0 {
@@ -206,72 +206,50 @@ impl Tool<BaseCtx> for ReadFileTool {
                 Ok(decoded) => {
                     output.encoding = decoded.encoding;
                     let text = decoded.text;
-                    let all_lines: Vec<&str> = text.lines().collect();
-                    let total_lines = all_lines.len();
+                    let total_lines = text.lines().count();
                     output.total_lines = Some(total_lines);
 
-                    let selected_count = if args.offset >= total_lines {
-                        0
-                    } else if args.limit == 0 {
-                        total_lines - args.offset
-                    } else {
-                        (total_lines - args.offset).min(args.limit)
-                    };
-
                     let preserve_trailing_newline = args.offset == 0 && args.limit == 0;
+                    let mut returned_lines = 0;
                     if preserve_trailing_newline {
                         output.content = text;
-                    } else if args.limit == 0 {
-                        output.content = all_lines
-                            .iter()
-                            .skip(args.offset)
-                            .copied()
-                            .collect::<Vec<_>>()
-                            .join("\n");
+                        output.truncated = truncate_inline_text(&mut output.content, max_inline_bytes);
+                        returned_lines = output.content.lines().count();
                     } else {
-                        output.content = all_lines
-                            .iter()
-                            .skip(args.offset)
-                            .take(args.limit)
-                            .copied()
-                            .collect::<Vec<_>>()
-                            .join("\n");
+                        // Count actual lines, including blank ones. Splitting a byte-truncated
+                        // join on '\n' would mistake the final separator for another line.
+                        let limit = if args.limit == 0 { total_lines } else { args.limit };
+                        for line in text.lines().skip(args.offset).take(limit) {
+                            if returned_lines > 0 {
+                                if output.content.len() + 1 + line.len() > max_inline_bytes {
+                                    output.truncated = true;
+                                    break;
+                                }
+                                output.content.push('\n');
+                            }
+                            returned_lines += 1;
+                            if line.len() > max_inline_bytes {
+                                let end = crate::grapheme_safe_cutoff(line, max_inline_bytes);
+                                output.content.push_str(&line[..end]);
+                                output.truncated = true;
+                                break;
+                            }
+                            output.content.push_str(line);
+                        }
                     }
-                    output.truncated =
-                        truncate_inline_text(&mut output.content, max_inline_bytes);
 
-                    let returned_lines = if selected_count == 0 {
-                        0
-                    } else if !output.truncated {
-                        selected_count
-                    } else {
-                        split_content_lines(
-                            &output.content,
-                            selected_count,
-                            preserve_trailing_newline,
-                        )
-                        .len()
-                    };
                     if returned_lines > 0 {
                         output.start_line = Some(args.offset + 1);
                         output.end_line = Some(args.offset + returned_lines);
                     }
                     let next = args.offset + returned_lines;
-                    if next < total_lines {
-                        output.next_offset = Some(next);
-                    } else if output.truncated && selected_count > 0 {
-                        // Single giant line truncated mid-line; keep offset pointing at next line if any.
-                        let next_line = args.offset + returned_lines.max(1);
-                        if next_line < total_lines {
-                            output.next_offset = Some(next_line);
-                        }
-                    }
+                    output.next_offset = (next < total_lines).then_some(next);
 
                     Some(format_text_presentation(
                         &args.path,
                         &mut output,
                         args.offset,
-                        selected_count,
+                        returned_lines,
                         preserve_trailing_newline,
                         max_inline_bytes,
                     ))
@@ -327,7 +305,7 @@ async fn read_streamed_text_window(
     max_inline_bytes: usize,
 ) -> Result<ToolOutput<ReadFileOutput>, BoxError> {
     let size = target.metadata.len();
-    let mut reader = BufReader::new(target.into_file());
+    let mut reader = BufReader::new(target.into_file().take(MAX_STREAMED_WINDOW_FILE_BYTES));
     let mut raw_line = Vec::new();
     let mut current_line = 0usize;
     let mut collected = Vec::new();
@@ -382,18 +360,9 @@ async fn read_streamed_text_window(
         has_more = !reader.fill_buf().await?.is_empty();
     }
 
-    let selected_count = collected.len();
+    let returned_lines = collected.len();
     let mut content = collected.join("\n");
-    if truncate_inline_text(&mut content, max_inline_bytes) {
-        truncated = true;
-    }
-    let returned_lines = if selected_count == 0 {
-        0
-    } else if !truncated {
-        selected_count
-    } else {
-        split_content_lines(&content, selected_count, false).len()
-    };
+    truncated |= truncate_inline_text(&mut content, max_inline_bytes);
     let mut output = ReadFileOutput {
         content,
         encoding: UTF8_ENCODING.to_string(),
@@ -410,7 +379,7 @@ async fn read_streamed_text_window(
         requested_path,
         &mut output,
         offset,
-        selected_count,
+        returned_lines,
         false,
         max_inline_bytes,
     ));
@@ -502,6 +471,12 @@ fn format_text_presentation(
 
     if view_truncated {
         output.truncated = true;
+        // Keep the typed page and the numbered page on the same cursor.
+        if let Some((end, _)) = output.content.match_indices('\n').nth(shown_lines - 1) {
+            output
+                .content
+                .truncate(end + usize::from(preserve_trailing_newline));
+        }
         output.start_line = (shown_lines > 0).then_some(offset + 1);
         output.end_line = (shown_lines > 0).then_some(offset + shown_lines);
         let next = offset + shown_lines;
@@ -537,8 +512,13 @@ fn format_text_presentation(
         body.push_str(&rendered_lines);
     }
     if let Some(next_offset) = output.next_offset {
+        let window = if output.total_lines.is_none() {
+            format!(", limit={shown_lines}")
+        } else {
+            String::new()
+        };
         body.push_str(&format!(
-            "\n[more lines available; call read_file with offset={next_offset} to continue]"
+            "\n[more lines available; call read_file with offset={next_offset}{window} to continue]"
         ));
     } else if output.truncated {
         body.push_str("\n[content truncated to inline limit]");
@@ -684,6 +664,11 @@ mod tests {
             .unwrap();
         assert_eq!(hooked.output.content, "one\nhooked");
         assert_eq!(hooked.output.total_lines, Some(3));
+        assert!(
+            hooked
+                .model_output
+                .is_none_or(|view| view.text.contains("hooked"))
+        );
     }
 
     #[tokio::test]
@@ -1033,6 +1018,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn streamed_continuation_supplies_the_required_limit() {
+        let dir = TestTempDir::new().await;
+        let path = dir.path().join("large.log");
+        let mut data = "one\ntwo\nthree\nfour\n".to_string();
+        data.push_str(&"a line of log text\n".repeat(560_000));
+        tokio::fs::write(&path, data).await.unwrap();
+        let tool = read_tool(dir.path());
+        for (offset, content) in [(0, "one\ntwo"), (2, "three\nfour")] {
+            let out = tool
+                .call(
+                    mock_ctx(),
+                    ReadFileArgs {
+                        path: "large.log".into(),
+                        offset,
+                        limit: 2,
+                    },
+                    vec![],
+                )
+                .await
+                .unwrap();
+            assert_eq!(out.output.content, content);
+            let next = offset + 2;
+            assert_eq!(out.output.next_offset, Some(next));
+            assert!(
+                out.model_output
+                    .unwrap()
+                    .text
+                    .contains(&format!("offset={next}, limit=2"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn byte_limited_windows_do_not_skip_or_duplicate_lines() {
+        let dir = TestTempDir::new().await;
+        let text = (1..=9)
+            .map(|i| format!("{i} {}\n", "a".repeat(400)))
+            .collect::<String>();
+        tokio::fs::write(dir.path().join("window.txt"), &text)
+            .await
+            .unwrap();
+        let tool = read_tool(dir.path()).with_max_inline_bytes(1024);
+        let mut offset = 0;
+        let mut lines = Vec::new();
+        loop {
+            let result = tool
+                .call(
+                    mock_ctx(),
+                    ReadFileArgs {
+                        path: "window.txt".into(),
+                        offset,
+                        limit: 5,
+                    },
+                    vec![],
+                )
+                .await
+                .unwrap();
+            lines.extend(result.output.content.lines().map(str::to_owned));
+            let Some(next) = result.output.next_offset else {
+                break;
+            };
+            assert_eq!(next, lines.len());
+            assert!(next > offset);
+            offset = next;
+        }
+        assert_eq!(lines, text.lines().collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
     async fn blank_lines_paginate_forward_and_view_truncation_syncs_metadata() {
         let temp_dir = TestTempDir::new().await;
         let workspace = temp_dir.path().join("workspace");
@@ -1099,6 +1153,7 @@ mod tests {
         assert!(res.output.truncated);
         let end_line = res.output.end_line.unwrap();
         assert!(end_line < 300);
+        assert_eq!(res.output.content.lines().count(), end_line);
         assert_eq!(res.output.next_offset, Some(end_line));
         let view = &res.model_output.as_ref().unwrap().text;
         assert!(

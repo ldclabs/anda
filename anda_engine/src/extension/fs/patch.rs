@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     context::BaseCtx,
-    extension::{deserialize_null_default, hooked_call, shell::preview_output, tool_definition},
+    extension::{deserialize_null_default, presented_call, shell::preview_output, tool_definition},
     hook::DynToolHook,
 };
 use anda_core::{FunctionDefinition, Resource, StateFeatures, Tool, ToolOutput, ToolPresentation};
@@ -145,7 +145,7 @@ impl Tool<BaseCtx> for ApplyPatchTool {
         _: Vec<Resource>,
     ) -> Result<ToolOutput<ApplyPatchOutput>, BoxError> {
         let ctx = &ctx;
-        hooked_call(ctx, args, |args| async move {
+        presented_call(ctx, args, |args| async move {
             let patches = patch_parser::parse(&args.patch)?;
             let scope = WorkspaceScope::for_call(ctx.meta(), &self.workspaces).await;
             let mut paths = Vec::new();
@@ -419,7 +419,14 @@ fn format_patch_presentation(result: &ApplyPatchOutput, dry_run: bool) -> ToolPr
             Some(dest) => format!("{} -> {dest}", change.path),
             None => change.path.clone(),
         };
-        lines.push(format!("- {target} ({status}, sha256: {})", change.sha256));
+        if change.applied {
+            lines.push(format!("- {target} ({status}, sha256: {})", change.sha256));
+        } else {
+            lines.push(format!(
+                "- {target} ({status}, original_sha256: {})",
+                change.original_sha256
+            ));
+        }
     }
     if (dry_run || result.error.is_some()) && !result.diff.is_empty() {
         lines.push(String::new());

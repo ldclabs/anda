@@ -541,7 +541,9 @@ impl NativeRuntime {
                 .filter(|q| !q.is_empty());
 
             if let Some(needle) = query {
-                let needle_lower = needle.to_ascii_lowercase();
+                let query = regex::RegexBuilder::new(&regex::escape(needle))
+                    .case_insensitive(true)
+                    .build()?;
                 let max_scan = (limit.saturating_mul(16)).clamp(64 * 1024, 2 * 1024 * 1024);
                 let start = if args.tail {
                     total_bytes.saturating_sub(max_scan as u64)
@@ -566,14 +568,17 @@ impl NativeRuntime {
                     let mut picked: Vec<String> = Vec::new();
                     let mut used_bytes = 0usize;
                     for line in decoded.lines().rev() {
-                        if line.to_ascii_lowercase().contains(&needle_lower) {
+                        if let Some(hit) = query.find(line) {
                             let extra = line.len() + usize::from(!picked.is_empty());
                             if !picked.is_empty() && used_bytes.saturating_add(extra) > limit {
                                 break;
                             }
                             if extra > limit {
-                                let cut = crate::grapheme_safe_cutoff(line, limit);
-                                picked.push(line[..cut].to_string());
+                                picked.push(crate::extension::match_preview(
+                                    line,
+                                    hit.range(),
+                                    limit,
+                                ));
                                 break;
                             }
                             used_bytes = used_bytes.saturating_add(extra);
@@ -586,9 +591,17 @@ impl NativeRuntime {
                     let mut matched = String::new();
                     let mut consumed = 0usize;
                     for raw_line in raw.split_inclusive(|&b| b == b'\n') {
+                        // Leave a partial final line for the next scan so a hit
+                        // crossing the scan boundary is still matched as a unit.
+                        if consumed > 0
+                            && !raw_line.ends_with(b"\n")
+                            && start + (count as u64) < total_bytes
+                        {
+                            break;
+                        }
                         let decoded_line = decode_shell_output(raw_line);
                         let line = decoded_line.trim_end_matches(['\r', '\n']);
-                        if line.to_ascii_lowercase().contains(&needle_lower) {
+                        if let Some(hit) = query.find(line) {
                             let extra = line.len() + usize::from(!matched.is_empty());
                             if !matched.is_empty() && matched.len().saturating_add(extra) > limit {
                                 break;
@@ -597,8 +610,11 @@ impl NativeRuntime {
                                 matched.push('\n');
                             }
                             if extra > limit {
-                                let cut = crate::grapheme_safe_cutoff(line, limit);
-                                matched.push_str(&line[..cut]);
+                                matched.push_str(&crate::extension::match_preview(
+                                    line,
+                                    hit.range(),
+                                    limit,
+                                ));
                                 consumed = consumed.saturating_add(raw_line.len());
                                 break;
                             }
