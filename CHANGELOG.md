@@ -4,6 +4,64 @@ All notable changes to the Anda project will be documented in this file.
 
 ## [Unreleased]
 
+## [anda_engine 0.21.0, anda_engine_server 0.21.0, anda_web3_client 0.22.0, anda_cli 0.17.5] — 2026-12-18
+
+### Upgrade notes
+
+- `edit_file` now requires a unique match by default. Set `replace_all: true`
+  with `limit: 0` to retain the previous replace-all behavior, or pass a
+  positive `limit` to cap replacements. A missing match, an ambiguous default
+  edit, or identical old and new text returns an error without writing.
+- Rust callers using struct literals should account for new fields on
+  `ToolsSearchArgs`, `SearchFileArgs`, `EditFileArgs`, `FetchWebResourcesArgs`,
+  `SessionArgs`, `SessionLimits`, and `SubAgentArgs`. Use `..Default::default()`
+  for omitted options and construct the fetch tool with
+  `FetchWebResourcesTool::new()`. Output types with new fields include
+  `ReadFileOutput`, `SearchFileOutput`, `EditFileOutput`, `SessionInfo`,
+  `LogChunk`, and `SkillsReadOutput`.
+- `anda_engine_server` 0.21 accepts `Engine` from `anda_engine` 0.21.
+  `anda_web3_client` 0.22 implements that engine's `Web3ClientFeatures`
+  trait. The CLI now uses `anda_web3_client` 0.22. All four crates continue
+  to use `anda_core` 0.18.
+
+### Tools and agent runtime
+
+- `tool_definition` omits numeric and length bounds unsupported by strict
+  decoding. Custom tools using this helper should validate bounds at runtime.
+- `tools_search` uses parameter names and group metadata when ranking
+  results and supports pagination. `tools_select` retains `not_found` and
+  `did_you_mean` after schema merging. Direct and proxied calls suggest
+  visible names on typos and return bounded schemas to help correct invalid
+  arguments.
+- `CompletionRunner` caps model-facing tool text at 128 KiB by default.
+  Hosts can adjust the cap with `set_max_tool_output_bytes` and opt into
+  `set_stale_tool_output_pruning`. Pruning preserves recent results in
+  request order and keeps provider call IDs and shell outcomes intact.
+  The cap leaves `ToolCall.result` intact. Tool previews respect hook rewrites.
+- `readonly_file_tools` and `file_tools` now include `search_content` for
+  regex and literal searches in text files up to 2 MiB. Both search tools
+  support brace globs and honor `.gitignore` by default. `search_file`
+  adds modification-time sorting and defaults to 200 results per page.
+- `read_file` returns numbered text, a continuation offset, and a SHA-256
+  digest for ordinary reads. The default inline budget is 64 KiB. For files
+  over 10 MiB and up to 100 MiB, pass a positive line limit to stream a
+  window without a digest.
+  `edit_file` accepts `expected_sha256`. Patch dry runs expose original
+  hashes for `expected_versions`, and unified insertion hunks honor their
+  declared positions.
+- Shell sessions default to a 20-second foreground wait and a 5-second
+  poll. Session listings now include a command preview and working directory.
+  Log reads support `tail` and `query`. Previews retain matching text on long
+  lines, and the tool schemas omit disabled input operations.
+- `fetch_web_resources` converts HTML to Markdown by default. Use
+  `format: "raw"` for the decoded source and `offset` for byte pagination.
+  File, fetch, and memory tools can return inline media. Conversation
+  summaries preserve IDs and cursors when the page exceeds the text budget.
+- Notes and skills support multi-term search. Notes accept `ids` for
+  deletion, and `todo` supports `delete`. Skill reads list package resources,
+  MCP tool descriptions label remote hints as untrusted, and subagents accept
+  structured session actions alongside legacy slash commands.
+
 ## [anda_core 0.18.0, anda_engine 0.20.0, anda_engine_server 0.20.0, anda_web3_client 0.21.0, anda_cli 0.17.4] — 2026-12-14
 
 - `anda_core` re-exports `ByteBufB64`, `ByteArrayB64`, and `Xid` from
