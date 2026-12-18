@@ -608,10 +608,11 @@ impl McpToolProvider {
             // something other than a JSON-RPC "method not found" — an HTTP error, or,
             // over stdio, by rejecting the message and exiting — which rmcp's in-band
             // fallback cannot recover from because the transport itself is gone. Retry
-            // once on a fresh transport with the legacy handshake. A failed
-            // authorization is not a lifecycle problem, so it is reported as-is.
+            // once on a fresh transport with the legacy handshake. Preserve
+            // OAuth setup errors (including issuer checks) and auth challenges.
             Err(err)
                 if config.lifecycle == McpLifecycle::Auto
+                    && !err.is::<rmcp::transport::AuthError>()
                     && !is_authorization_error(err.as_ref()) =>
             {
                 log::info!(
@@ -1969,6 +1970,7 @@ mod tests {
     use rmcp::transport::AuthError;
     use serde_json::json;
     use std::borrow::Cow;
+    #[cfg(unix)]
     use std::path::PathBuf;
 
     use super::auth::client_credentials_deadline;
@@ -2412,6 +2414,7 @@ done
         if let McpTransportConfig::StreamableHttp(http) = &mut server.transport {
             http.auth = Some(McpOAuthConfig::ClientCredentials(
                 OAuthClientCredentialsConfig {
+                    expected_issuer: Some("https://auth.example.com".into()),
                     client_id: "cid".to_string(),
                     client_secret: "secret".to_string(),
                     scopes: vec!["a".to_string()],
@@ -2421,6 +2424,10 @@ done
         }
         let json = serde_json::to_value(&server).unwrap();
         assert_eq!(json["transport"]["auth"]["flow"], "client_credentials");
+        assert_eq!(
+            json["transport"]["auth"]["expected_issuer"],
+            "https://auth.example.com"
+        );
         let parsed: McpServerConfig = serde_json::from_value(json).unwrap();
         assert!(parsed.validate().is_ok());
     }
@@ -2439,6 +2446,7 @@ done
     fn debug_output_redacts_secrets() {
         // A client secret must never appear in `Debug` output.
         let cfg = OAuthClientCredentialsConfig {
+            expected_issuer: None,
             client_id: "cid".to_string(),
             client_secret: "super-secret-value".to_string(),
             scopes: vec![],
@@ -2519,6 +2527,7 @@ done
         if let McpTransportConfig::StreamableHttp(http) = &mut creds.transport {
             http.auth = Some(McpOAuthConfig::ClientCredentials(
                 OAuthClientCredentialsConfig {
+                    expected_issuer: None,
                     client_id: "cid".to_string(),
                     client_secret: String::new(),
                     scopes: vec![],

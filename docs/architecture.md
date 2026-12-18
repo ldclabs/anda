@@ -330,6 +330,12 @@ existing neutral tool-output history envelope while retaining full raw results
 for callers. Adapters preserve tool IDs and project supported media within the
 tool response, with text fallback for unsupported API/model combinations.
 
+The bounded stdio reader wraps a child managed through rmcp's process wrappers.
+Dropping the session guard terminates its Unix process group or Windows Job
+Object. HTTP OAuth applies an optional issuer pin before metadata discovery.
+Credential restoration and step-up scope selection both require the stored
+issuer to match the authorization server's issuer or token endpoint.
+
 Application callbacks supply optional elicitation; resource methods use explicit
 server/URI selection. Approval UX, secret expansion, persistent credential stores
 and launch policy remain outside the MCP protocol layer. No full conversation

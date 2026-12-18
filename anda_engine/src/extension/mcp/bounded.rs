@@ -1,5 +1,8 @@
 //! Bound the SDK's byte input without implementing JSON-RPC framing or decoding.
 
+use rmcp::transport::child_process::process_wrap::tokio::{
+    self as process, ChildWrapper, CommandWrap,
+};
 use std::{
     io,
     pin::Pin,
@@ -8,7 +11,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, ReadBuf},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    process::{ChildStdin, ChildStdout, Command},
 };
 
 pub(super) struct LineLimitedReader<R> {
@@ -64,18 +67,11 @@ impl<R: AsyncRead + Unpin> AsyncRead for LineLimitedReader<R> {
 }
 
 pub(super) struct StdioProcess {
-    child: Child,
+    child: Box<dyn ChildWrapper>,
 }
 impl Drop for StdioProcess {
     fn drop(&mut self) {
         // The child remains owned until this guard drops, including failed/cancelled handshakes.
-        #[cfg(unix)]
-        if let Some(pid) = self.child.id() {
-            // SAFETY: only the process group created for this owned child is targeted.
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-            }
-        }
         let _ = self.child.start_kill();
     }
 }
@@ -85,22 +81,79 @@ pub(super) fn spawn(mut command: Command, limit: usize) -> io::Result<(StdioProc
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true);
+        .stderr(Stdio::inherit());
+    // Use rmcp's process wrappers directly so the bounded reader remains
+    // between the child's stdout and the SDK's JSON-RPC decoder.
+    let mut command = CommandWrap::from(command);
+    command.wrap(process::KillOnDrop);
     #[cfg(unix)]
-    command.process_group(0);
+    command.wrap(process::ProcessGroup::leader());
+    #[cfg(windows)]
+    command.wrap(process::JobObject);
     let mut process = StdioProcess {
         child: command.spawn()?,
     };
     let stdout = process
         .child
-        .stdout
+        .stdout()
         .take()
         .ok_or_else(|| io::Error::other("MCP stdout missing"))?;
     let stdin = process
         .child
-        .stdin
+        .stdin()
         .take()
         .ok_or_else(|| io::Error::other("MCP stdin missing"))?;
     Ok((process, (LineLimitedReader::new(stdout, limit), stdin)))
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod tests {
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    #[tokio::test]
+    async fn dropping_stdio_session_closes_descendant_pipes() {
+        // Run this test binary as both launcher and server. Only the grandchild
+        // reports readiness, so dropping the guard must close its pipe too.
+        const ROLE: &str = "ANDA_TEST_MCP_STDIO_ROLE";
+        let executable = std::env::current_exe().unwrap();
+        let args = [
+            "dropping_stdio_session_closes_descendant_pipes",
+            "--nocapture",
+        ];
+        match std::env::var(ROLE).as_deref() {
+            Ok("server") => {
+                println!("mcp-grandchild-ready");
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                return;
+            }
+            Ok("launcher") => {
+                std::process::Command::new(executable)
+                    .args(args)
+                    .env(ROLE, "server")
+                    .status()
+                    .unwrap();
+                return;
+            }
+            _ => {}
+        }
+        let mut command = tokio::process::Command::new(executable);
+        command.args(args).env(ROLE, "launcher");
+        let (process, (read, _write)) = super::spawn(command, 4096).unwrap();
+        let mut reader = BufReader::new(read);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut line = String::new();
+            while !line.contains("mcp-grandchild-ready") {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            }
+        })
+        .await
+        .unwrap();
+        drop(process);
+        tokio::time::timeout(Duration::from_secs(5), reader.read_to_end(&mut Vec::new()))
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }

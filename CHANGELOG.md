@@ -4,6 +4,18 @@ All notable changes to the Anda project will be documented in this file.
 
 ## [Unreleased]
 
+- `anda_engine` now requires `rmcp` 3.16 and explicitly enables `skill-digest`
+  so MCP skill resource verification builds with default features disabled.
+- Both MCP OAuth flows accept an optional `expected_issuer`. Existing serialized
+  configurations still work. Add `expected_issuer: None` to Rust struct literals
+  for `OAuthAuthorizationCodeConfig` and `OAuthClientCredentialsConfig` to keep
+  discovery unpinned.
+- MCP credential stores must preserve `StoredCredentials.issuer`. Grants without
+  a matching authorization server require a new login, and their scopes are
+  excluded from step-up requests.
+- Releasing an MCP stdio session now terminates descendants in the Windows Job
+  Object as well as those in the dedicated process group on Unix.
+
 ## [anda_engine 0.21.0, anda_engine_server 0.21.0, anda_web3_client 0.22.0, anda_cli 0.17.5] — 2026-12-18
 
 ### Upgrade notes

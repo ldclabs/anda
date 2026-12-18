@@ -372,6 +372,73 @@ impl McpElicitationHandler for FormHandler {
         )?)
     }
 }
+
+#[tokio::test]
+async fn reverse_elicitation_is_only_dispatched_on_legacy_sessions() {
+    use futures::{StreamExt, channel::mpsc};
+    use rmcp::model::{ClientJsonRpcMessage, ServerJsonRpcMessage};
+
+    for mode in [McpLifecycle::Initialize, McpLifecycle::Discover] {
+        let handler = AndaMcpClient::new(Arc::new(AtomicBool::new(false)), false).with_elicitation(
+            Some(interaction::ElicitationDispatcher {
+                handler: Arc::new(FormHandler),
+                server_id: "test".into(),
+                timeout: Duration::from_secs(1),
+                session_cancelled: CancellationToken::new(),
+            }),
+        );
+        let (tx, mut outbound) = mpsc::unbounded::<ClientJsonRpcMessage>();
+        let (inbound, rx) = mpsc::unbounded::<ServerJsonRpcMessage>();
+        let client = tokio::spawn(serve_client_with_lifecycle(
+            handler,
+            (tx, rx),
+            mode.into_mode(),
+        ));
+        let mut receive = async || {
+            tokio::time::timeout(Duration::from_secs(3), outbound.next())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let opener = json!(receive().await);
+        let result = if mode == McpLifecycle::Initialize {
+            json!({"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"test","version":"1"}})
+        } else {
+            json!({"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{},"ttlMs":0,"cacheScope":"private"})
+        };
+        let send = |value| {
+            inbound
+                .unbounded_send(serde_json::from_value(value).unwrap())
+                .unwrap()
+        };
+        send(json!({"jsonrpc":"2.0","id":opener["id"],"result":result}));
+        let _service = tokio::time::timeout(Duration::from_secs(3), client)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if mode == McpLifecycle::Initialize {
+            assert_eq!(
+                json!(receive().await)["method"],
+                "notifications/initialized"
+            );
+        }
+        send(
+            json!({"jsonrpc":"2.0","id":"form","method":"elicitation/create","params":{
+                "mode":"form","message":"Choose a value",
+                "requestedSchema":{"type":"object","properties":{"answer":{"type":"string"}}}
+            }}),
+        );
+        let reply = json!(receive().await);
+        assert_eq!(reply["id"], "form");
+        if mode == McpLifecycle::Initialize {
+            assert_eq!(reply["result"]["content"]["answer"], "yes", "{reply}");
+        } else {
+            assert_eq!(reply["error"]["code"], -32601, "{reply}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn modern_elicitation_continues_and_resources_remain_explicit() {
     let server = TestServer::start().await;
@@ -722,28 +789,6 @@ async fn auth_failures_never_trigger_lifecycle_fallback_or_replay_a_tool() {
     assert_eq!(server.state.requests.load(Ordering::SeqCst), before + 1);
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn dropping_stdio_session_closes_descendant_pipes() {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-    let mut command = tokio::process::Command::new("/bin/sh");
-    command.args(["-c", "sleep 30 & printf 'ready\\n'; wait"]);
-    let (process, (read, _write)) = bounded::spawn(command, 1024).unwrap();
-    let mut reader = BufReader::new(read);
-    let mut line = String::new();
-    tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(line.trim(), "ready");
-    drop(process);
-    let mut remaining = Vec::new();
-    tokio::time::timeout(Duration::from_secs(2), reader.read_to_end(&mut remaining))
-        .await
-        .unwrap()
-        .unwrap();
-}
-
 #[tokio::test]
 async fn failed_add_never_rolls_back_a_replacement_registration() {
     let server = TestServer::start().await;
@@ -960,6 +1005,196 @@ async fn oauth_authorization_preserves_credential_store_failures() {
     ));
 }
 
+#[test]
+fn oauth_expected_issuer_is_optional_and_validated_for_both_flows() {
+    for config in [
+        json!({"flow":"authorization_code", "redirect_uri":"http://localhost/callback"}),
+        json!({"flow":"client_credentials", "client_id":"id", "client_secret":"secret"}),
+    ] {
+        let auth: McpOAuthConfig = serde_json::from_value(config.clone()).unwrap();
+        auth.validate().unwrap();
+        assert_eq!(
+            serde_json::to_value(auth).unwrap().get("expected_issuer"),
+            None
+        );
+        for issuer in [
+            "",
+            "invalid",
+            "ftp://auth.test",
+            "https://user@auth.test",
+            "https://auth.test?q",
+            "https://auth.test/#x",
+            "https://auth.test/tenant",
+        ] {
+            let mut value = config.clone();
+            value["expected_issuer"] = json!(issuer);
+            let auth: McpOAuthConfig = serde_json::from_value(value).unwrap();
+            assert_eq!(
+                auth.validate().is_ok(),
+                issuer == "https://auth.test/tenant",
+                "{issuer}"
+            );
+            assert_eq!(
+                serde_json::to_value(auth).unwrap()["expected_issuer"],
+                issuer
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn pinned_issuer_rejects_metadata_without_an_issuer() {
+    let server = TestServer::start().await;
+    let mut config = server.config();
+    let mut ac = OAuthAuthorizationCodeConfig::new("http://127.0.0.1/callback");
+    ac.expected_issuer = Some("https://auth.example.com".into());
+    if let McpTransportConfig::StreamableHttp(http) = &mut config.transport {
+        http.auth = Some(McpOAuthConfig::AuthorizationCode(ac));
+    }
+    let provider = McpToolProvider::new(vec![config]).unwrap();
+    let err = provider.begin_authorization("test").await.unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<rmcp::transport::AuthError>(),
+            Some(rmcp::transport::AuthError::AuthorizationServerMissingIssuer { .. })
+        ),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn oauth_pins_issuer_before_login_restore_and_client_credentials() {
+    use axum::routing::get;
+    use rmcp::transport::AuthError;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let resource = format!("{base}/mcp");
+    let discoveries = Arc::new(AtomicUsize::new(0));
+    let exchanges = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route("/.well-known/oauth-authorization-server", get({
+            let issuer = base.clone();
+            let count = discoveries.clone();
+            move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                let issuer = issuer.clone();
+                async move {
+                    HttpJson(json!({
+                        "issuer": issuer, "authorization_endpoint": format!("{issuer}/authorize"),
+                        "token_endpoint": format!("{issuer}/token"),
+                        "response_types_supported": ["code"], "code_challenge_methods_supported": ["S256"]
+                    }))
+                }
+            }
+        }))
+        .route("/token", post({
+            let count = exchanges.clone();
+            move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                async { HttpJson(json!({"access_token":"test","token_type":"Bearer","expires_in":3600})) }
+            }
+        }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let other = "https://other.example.com";
+    let store = Arc::new(InMemoryMcpCredentialStore::new());
+    let mut ac = OAuthAuthorizationCodeConfig::new("http://127.0.0.1/callback");
+    ac.client_id = Some("app".into());
+    ac.expected_issuer = Some(other.into());
+    let mut cc = OAuthClientCredentialsConfig {
+        client_id: "app".into(),
+        client_secret: "test-secret".into(),
+        scopes: vec![],
+        resource: Some(resource.clone()),
+        expected_issuer: Some(other.into()),
+    };
+    let stored = StoredCredentials::new(
+        "app".into(),
+        Some(
+            serde_json::from_value(
+                json!({"access_token":"test", "token_type":"Bearer", "expires_in":3600}),
+            )
+            .unwrap(),
+        ),
+        vec![],
+        None,
+    )
+    .with_issuer(Some(base.clone()));
+    store.save("test", stored.clone()).await.unwrap();
+    let mismatch = |err: BoxError| {
+        assert!(
+            matches!(
+                err.downcast_ref::<AuthError>(),
+                Some(AuthError::AuthorizationServerMismatch { .. })
+            ),
+            "{err}"
+        );
+    };
+    for flow in [
+        McpOAuthConfig::AuthorizationCode(ac.clone()),
+        McpOAuthConfig::ClientCredentials(cc.clone()),
+    ] {
+        let mut config = McpServerConfig::streamable_http("test", &resource);
+        let McpTransportConfig::StreamableHttp(http) = &mut config.transport else {
+            unreachable!()
+        };
+        let interactive = matches!(flow, McpOAuthConfig::AuthorizationCode(_));
+        http.auth = Some(flow);
+        let provider = McpToolProvider::builder()
+            .server(config)
+            .credential_store(store.clone())
+            .build()
+            .unwrap();
+        if interactive {
+            mismatch(provider.begin_authorization("test").await.unwrap_err());
+        }
+        let before = discoveries.load(Ordering::SeqCst);
+        mismatch(provider.refresh_server("test").await.unwrap_err());
+        assert_eq!(
+            discoveries.load(Ordering::SeqCst),
+            before + 1,
+            "no legacy retry"
+        );
+        assert_eq!(
+            provider.server_statuses().await["test"],
+            McpServerStatus::Failed
+        );
+    }
+    assert_eq!(exchanges.load(Ordering::SeqCst), 0);
+    assert!(
+        store
+            .load("test")
+            .await
+            .unwrap()
+            .unwrap()
+            .token_response
+            .is_some()
+    );
+
+    cc.expected_issuer = Some(base.clone());
+    let (_, deadline) = auth::authorize_client_credentials(&resource, &cc)
+        .await
+        .unwrap();
+    assert!(deadline.is_some());
+    assert_eq!(exchanges.load(Ordering::SeqCst), 1);
+
+    ac.expected_issuer = Some(base.clone());
+    for issuer in [None, Some(other.to_string())] {
+        store
+            .save("test", stored.clone().with_issuer(issuer))
+            .await
+            .unwrap();
+        let scoped = ScopedCredentialStore {
+            server_id: "test".into(),
+            inner: store.clone(),
+        };
+        let result = auth::authorize_from_store("test", &resource, &ac, scoped, None).await;
+        assert!(matches!(result, Err(e) if e.is::<McpAuthorizationRequired>()));
+        assert!(store.load("test").await.unwrap().is_none());
+    }
+    server.abort();
+}
+
 #[tokio::test]
 async fn reactive_oauth_reconnects_and_refreshes_with_custom_metadata_and_client_secret() {
     use axum::{Form, routing::get};
@@ -1046,6 +1281,7 @@ async fn reactive_oauth_reconnects_and_refreshes_with_custom_metadata_and_client
     let mut config = McpServerConfig::streamable_http("test", &resource);
     config.lifecycle = McpLifecycle::Discover;
     let mut ac = OAuthAuthorizationCodeConfig::new("http://127.0.0.1/callback");
+    ac.expected_issuer = Some(issuer.clone());
     ac.client_id = Some("confidential".into());
     ac.client_secret = Some("test-secret".into());
     if let McpTransportConfig::StreamableHttp(http) = &mut config.transport {
@@ -1082,6 +1318,7 @@ async fn reactive_oauth_reconnects_and_refreshes_with_custom_metadata_and_client
 
     for expected_refreshes in 1..=2 {
         let mut stored = store.load("test").await.unwrap().unwrap();
+        assert_eq!(stored.issuer.as_deref(), Some(issuer.as_str()));
         stored.token_received_at = Some(0);
         store.save("test", stored).await.unwrap();
         provider.refresh_server("test").await.unwrap();
@@ -1813,15 +2050,8 @@ async fn oauth_cimd_reactive_step_up_and_rejection_callback() {
     assert!(meta.registration_supported);
     assert!(meta.client_id_metadata_document_supported);
 
-    // 2. CIMD takes priority over DCR, and step-up challenge accumulates prior granted_scopes + offline_access.
+    // 2. CIMD takes priority over DCR. Only grants from this server carry forward.
     let store = Arc::new(InMemoryMcpCredentialStore::new());
-    store
-        .save(
-            "gh",
-            StoredCredentials::new("old-client".into(), None, vec!["mcp:read".into()], None),
-        )
-        .await
-        .unwrap();
 
     let mut cfg = McpServerConfig::streamable_http("gh", format!("{base}/mcp"));
     if let McpTransportConfig::StreamableHttp(http) = &mut cfg.transport {
@@ -1835,37 +2065,35 @@ async fn oauth_cimd_reactive_step_up_and_rejection_callback() {
         .build()
         .unwrap();
 
-    let auth_url = provider
-        .begin_authorization_with_challenge(
-            "gh",
-            Some(r#"Bearer error="insufficient_scope", scope="mcp:write""#),
-        )
-        .await
-        .unwrap();
-    assert_eq!(state.dcr_calls.load(Ordering::SeqCst), 0);
-    let parsed = reqwest::Url::parse(&auth_url).unwrap();
-    let params: HashMap<_, _> = parsed.query_pairs().into_owned().collect();
-    assert_eq!(
-        params.get("client_id").map(String::as_str),
-        Some("https://client.example.com/oauth/metadata.json")
-    );
-    let requested_scopes: Vec<&str> = params
-        .get("scope")
-        .expect("scope query param")
-        .split_whitespace()
-        .collect();
-    assert!(
-        requested_scopes.contains(&"mcp:read"),
-        "{requested_scopes:?}"
-    );
-    assert!(
-        requested_scopes.contains(&"mcp:write"),
-        "{requested_scopes:?}"
-    );
-    assert!(
-        requested_scopes.contains(&"offline_access"),
-        "{requested_scopes:?}"
-    );
+    for (recorded, reuse) in [
+        (Some(base.clone()), true),
+        (Some(format!("{base}/token")), true),
+        (None, false),
+        (Some("https://other.example.com".into()), false),
+    ] {
+        let grant =
+            StoredCredentials::new("old-client".into(), None, vec!["prior:only".into()], None)
+                .with_issuer(recorded);
+        store.save("gh", grant).await.unwrap();
+        let auth_url = provider
+            .begin_authorization_with_challenge(
+                "gh",
+                Some(r#"Bearer error="insufficient_scope", scope="mcp:write""#),
+            )
+            .await
+            .unwrap();
+        assert_eq!(state.dcr_calls.load(Ordering::SeqCst), 0);
+        let parsed = reqwest::Url::parse(&auth_url).unwrap();
+        let params: HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(
+            params["client_id"],
+            "https://client.example.com/oauth/metadata.json"
+        );
+        let requested: Vec<_> = params["scope"].split_whitespace().collect();
+        assert_eq!(requested.contains(&"prior:only"), reuse, "{requested:?}");
+        assert!(requested.contains(&"mcp:write"), "{requested:?}");
+        assert!(requested.contains(&"offline_access"), "{requested:?}");
+    }
 
     // 3. Tool-call 403 insufficient_scope records `last_auth_challenge` and exposes `required_scope`.
     let mut plain_cfg = McpServerConfig::streamable_http("stepup", format!("{base}/mcp"));

@@ -75,9 +75,30 @@ impl McpOAuthConfig {
     }
 }
 
+fn validate_expected_issuer(issuer: Option<&str>) -> Result<(), BoxError> {
+    let Some(issuer) = issuer else { return Ok(()) };
+    if issuer.trim() != issuer
+        || !reqwest::Url::parse(issuer).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+        })
+    {
+        return Err("MCP OAuth expected_issuer must be an HTTP(S) issuer URL without user info, query or fragment".into());
+    }
+    Ok(())
+}
+
 /// Configuration for the interactive OAuth Authorization Code flow.
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub struct OAuthAuthorizationCodeConfig {
+    /// Optional authorization server issuer to require before using credentials.
+    /// Supply the issuer identifier exactly as published by the authorization server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_issuer: Option<String>,
     /// Redirect URI registered/used for the authorization request. The consuming
     /// application decides how the redirect is received (loopback, a server
     /// route, or manual paste) and passes the resulting URL back through
@@ -113,6 +134,7 @@ pub struct OAuthAuthorizationCodeConfig {
 impl std::fmt::Debug for OAuthAuthorizationCodeConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OAuthAuthorizationCodeConfig")
+            .field("expected_issuer", &self.expected_issuer)
             .field("redirect_uri", &self.redirect_uri)
             .field("scopes", &self.scopes)
             .field("client_name", &self.client_name)
@@ -137,6 +159,7 @@ impl OAuthAuthorizationCodeConfig {
     }
 
     pub(crate) fn validate(&self) -> Result<(), BoxError> {
+        validate_expected_issuer(self.expected_issuer.as_deref())?;
         if self.redirect_uri.trim().is_empty() {
             return Err("MCP OAuth authorization_code redirect_uri must not be empty".into());
         }
@@ -182,6 +205,10 @@ impl OAuthAuthorizationCodeConfig {
 /// Configuration for the headless OAuth Client Credentials flow.
 #[derive(Clone, Deserialize, Serialize)]
 pub struct OAuthClientCredentialsConfig {
+    /// Optional authorization server issuer to require before using credentials.
+    /// Supply the issuer identifier exactly as published by the authorization server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_issuer: Option<String>,
     /// Confidential client id.
     pub client_id: String,
     /// Confidential client secret.
@@ -199,6 +226,7 @@ pub struct OAuthClientCredentialsConfig {
 impl std::fmt::Debug for OAuthClientCredentialsConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OAuthClientCredentialsConfig")
+            .field("expected_issuer", &self.expected_issuer)
             .field("client_id", &self.client_id)
             .field("client_secret", &"[REDACTED]")
             .field("scopes", &self.scopes)
@@ -209,6 +237,7 @@ impl std::fmt::Debug for OAuthClientCredentialsConfig {
 
 impl OAuthClientCredentialsConfig {
     pub(crate) fn validate(&self) -> Result<(), BoxError> {
+        validate_expected_issuer(self.expected_issuer.as_deref())?;
         if self.client_id.trim().is_empty() {
             return Err("MCP OAuth client_credentials client_id must not be empty".into());
         }
@@ -233,6 +262,8 @@ pub struct McpOAuthMetadata {
 }
 
 /// Pluggable persistence for MCP OAuth credentials, keyed by server id.
+/// Preserve the complete [`StoredCredentials`], including `issuer`. The SDK
+/// discards tokens whose authorization server cannot be confirmed.
 ///
 /// The library never decides where tokens live; the consuming application
 /// supplies an implementation (e.g. backed by an encrypted store) through
@@ -590,6 +621,20 @@ fn merge_unique_scopes(groups: impl IntoIterator<Item = Vec<String>>) -> Vec<Str
     merged
 }
 
+// Configure the issuer before either discovery or restoration can set metadata.
+async fn authorization_code_manager(
+    url: &str,
+    ac: &OAuthAuthorizationCodeConfig,
+    store: ScopedCredentialStore,
+) -> Result<AuthorizationManager, AuthError> {
+    let mut manager = AuthorizationManager::new(url).await?;
+    if let Some(issuer) = &ac.expected_issuer {
+        manager.set_expected_issuer(issuer)?;
+    }
+    manager.set_credential_store(store);
+    Ok(manager)
+}
+
 /// Builds the manager for one interactive Authorization Code flow and returns
 /// it with the authorization URL to open in a browser.
 ///
@@ -597,7 +642,7 @@ fn merge_unique_scopes(groups: impl IntoIterator<Item = Vec<String>>) -> Vec<Str
 /// then follows MCP's registration priority via [`AuthorizationSession::new`]:
 /// pre-registered client credentials, Client ID Metadata Documents (SEP-991),
 /// and finally dynamic client registration (RFC 7591). On `insufficient_scope`
-/// challenges (SEP-2350), previously granted scopes are preserved cumulatively.
+/// challenges (SEP-2350), retain scopes granted by this authorization server.
 /// The returned manager holds the PKCE/CSRF state consumed by
 /// [`complete_authorization_exchange`].
 pub(crate) async fn begin_authorization_manager(
@@ -606,18 +651,26 @@ pub(crate) async fn begin_authorization_manager(
     store: ScopedCredentialStore,
     challenge: Option<&str>,
 ) -> Result<(AuthorizationManager, String), BoxError> {
-    let prior_scopes = store
+    let prior_grant = store
         .load()
         .await?
-        .map(|stored| stored.granted_scopes)
-        .unwrap_or_default();
-
-    let mut manager = AuthorizationManager::new(url).await?;
-    manager.set_credential_store(store);
+        .map(|stored| (stored.issuer, stored.granted_scopes));
+    let mut manager = authorization_code_manager(url, ac, store).await?;
     let metadata = manager
         .resolve_metadata_from_challenge(challenge)
         .await?
         .metadata;
+    // Mirror rmcp's StoredCredentials::recorded_for, including grants
+    // recorded against a token endpoint when the issuer was unavailable.
+    let prior_scopes = match prior_grant {
+        Some((Some(recorded), scopes))
+            if metadata.issuer.as_deref() == Some(recorded.as_str())
+                || recorded == metadata.token_endpoint =>
+        {
+            scopes
+        }
+        _ => Vec::new(),
+    };
     manager.set_metadata(metadata);
 
     let mut request = AuthorizationRequest::new(ac.redirect_uri.clone())
@@ -696,8 +749,7 @@ pub(crate) async fn authorize_from_store(
     store: ScopedCredentialStore,
     challenge: Option<&str>,
 ) -> Result<AuthorizationManager, BoxError> {
-    let mut manager = AuthorizationManager::new(url).await?;
-    manager.set_credential_store(store);
+    let mut manager = authorization_code_manager(url, ac, store).await?;
     if challenge.is_some() {
         let resolution = manager.resolve_metadata_from_challenge(challenge).await?;
         manager.set_metadata(resolution.metadata);
@@ -738,6 +790,9 @@ pub(crate) async fn authorize_client_credentials(
     config: &OAuthClientCredentialsConfig,
 ) -> Result<(AuthorizationManager, Option<Instant>), BoxError> {
     let mut state = OAuthState::new(url, None).await?;
+    if let Some(issuer) = &config.expected_issuer {
+        state.set_expected_issuer(issuer)?;
+    }
     state
         .authenticate_client_credentials(ClientCredentialsConfig::ClientSecret {
             client_id: config.client_id.clone(),

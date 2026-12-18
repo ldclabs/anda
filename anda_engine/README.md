@@ -437,6 +437,10 @@ additional terms or conditions.
 Use `McpServerConfig` constructors, then configure `limits`, `timeouts`,
 `concurrency`, `required`, and `startup`. Stdio forwards only platform essentials
 plus explicit `env` by default (`inherit_env = true` restores full inheritance).
+Releasing a session terminates its Unix process group or Windows Job Object.
+Both HTTP OAuth flows support `expected_issuer` to pin the authorization server.
+Credential stores must retain `StoredCredentials.issuer` to reuse grants and
+carry forward scopes when requesting additional permissions.
 `routes()` preserves original tool metadata; `server_statuses()` is observational.
 Raw MCP outputs remain auditable while the runner uses bounded
 `ToolOutput::model_output` presentations, including supported images in tool

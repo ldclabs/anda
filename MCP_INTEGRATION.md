@@ -236,8 +236,8 @@ supports a static `bearer_token`, or `McpOAuthConfig` for OAuth 2.1:
   When a 401 or 403 `WWW-Authenticate` challenge was observed on the server,
   `last_auth_challenge` retains it and `begin_authorization` automatically seeds
   reactive metadata discovery and cumulative step-up scope upgrades (SEP-2350,
-  preserving previously granted scopes). A present RFC 9207 `iss` on the
-  redirect is validated against the recorded issuer before the code is redeemed
+  preserving scopes granted by the same authorization server). A present RFC 9207
+  `iss` on the redirect is checked against the issuer before the code is redeemed
   (SEP-2468). Refresh happens on demand from the stored credentials.
   Within a server registration, the discovered `resource_metadata` location
   survives successful authorization and session reconnects, even after the
@@ -249,11 +249,27 @@ supports a static `bearer_token`, or `McpOAuthConfig` for OAuth 2.1:
   `client_id_metadata_document_supported` so an application can decide from a
   bare URL whether and how to authorize.
 
+Both OAuth flows accept an optional `expected_issuer`. Use the authorization
+server's published issuer URL, for example `https://login.example.com/tenant`.
+Omit user information, query parameters and fragments. Set it before login,
+credential restoration or a headless token exchange. During discovery, rmcp
+requires a matching metadata `issuer` and ignores a trailing slash only on a
+host with no path. A mismatch or missing issuer fails setup with the original
+OAuth error and leaves stored credentials intact. Check the configuration and
+server metadata before retrying. Omitting the option keeps discovery unpinned.
+
 Credential persistence belongs to the application. Implement
 `McpCredentialStore` to store tokens durably (and optionally override
 `on_refresh_token_rejected` and `acquire_refresh_guard`);
 `InMemoryMcpCredentialStore` is provided for tests and short-lived processes,
 and loses tokens on restart.
+
+Persist the complete `StoredCredentials`, including `issuer`. Even without
+an issuer pin, stored tokens and step-up scopes are reusable only when the
+recorded value matches the discovered issuer or token endpoint. The endpoint
+identifies grants issued when the server published no issuer. Older entries
+without that field and entries for a different server require fresh consent.
+On restore, rmcp discards those tokens but can retain a portable CIMD client ID.
 
 ### Headless And SSH Authorization
 
@@ -292,9 +308,8 @@ intermediate PKCE/CSRF state lives in memory.
 
 ### Re-Authorization And Sign-Out
 
-`begin_authorization` can run at any time — it never consults the stored token,
-so a re-consent for updated permission scopes works even while the current
-access token is still valid. Completing the flow persists the new grant *and
+`begin_authorization` can request consent for updated scopes even while the
+current access token is still valid. Completing the flow persists the new grant *and
 drops the server's live session*: a session pins the credentials it connected
 with, so without the drop the new grant would sit unused in the store until the
 old session happened to die. The next refresh or tool call reconnects with the
@@ -311,8 +326,8 @@ Two related primitives:
   the next connection fails with `McpAuthorizationRequired` until the
   interactive flow runs again — the "sign out / force re-consent" primitive.
 
-Setup reports `McpAuthorizationRequired`. An authorization failure during a
-live tool call instead returns `is_error: true` and
+Setup reports `McpAuthorizationRequired` when a new login is needed.
+An authorization failure during a live tool call returns `is_error: true` and
 `{"error":{"code":"authorization_required","server_id":"..."}}` (plus
 `"required_scope"` when the server returned a 403 `insufficient_scope`
 challenge with a `scope` parameter), allowing the model and application to
@@ -333,9 +348,10 @@ stored credentials in place) and run the flow again.
 - MCP servers are never enabled implicitly by this crate.
 - Stdio uses `command` plus `args`; it does not invoke a shell string. It inherits
   only platform essentials by default; put extra values in `env`, or explicitly
-  opt into the old full-parent behavior with `inherit_env = true`. Unix child
-  processes get a dedicated process group that is terminated when the session
-  is released. Windows currently guarantees direct-child cleanup only.
+  opt into the old full-parent behavior with `inherit_env = true`. Session
+  teardown terminates the dedicated Unix process group or Windows Job Object,
+  including descendants still in it. This also applies to failed or cancelled
+  handshakes.
 - Streamable HTTP validates URLs and custom headers before connecting. Protocol,
   routing (including SEP-2243 `Mcp-Method`, `Mcp-Name`, and `Mcp-Param-*`), and
   conflicting Authorization headers are rejected. Both static and OAuth data
@@ -444,8 +460,10 @@ Install `McpToolProviderBuilder::elicitation_handler(Arc<dyn McpElicitationHandl
 and set `server.elicitation = true`. The handler declares supported standard
 form/URL modes and receives the server id, typed request and cancellation token.
 The application owns UI, consent, URL presentation, input validation and approval.
-Legacy server requests, tool-call MRTR, resource-read MRTR, and in-task
-`tasks/update` rounds all use that handler. An MRTR or task round is checked for
+Legacy sessions dispatch server-initiated `elicitation/create` to the handler.
+On `2026-07-28` sessions rmcp rejects that reverse request with `-32601`.
+Tool and resource `input_required` rounds and in-task `tasks/update` rounds
+still use the handler. An MRTR or task round is checked for
 unsupported methods before any prompt is opened. Sampling, Roots, Logging control
 and proprietary verification extensions remain disabled.
 
