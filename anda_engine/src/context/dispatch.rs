@@ -260,14 +260,14 @@ impl CallableDispatch {
             || strip_routing_prefix(&lower)
                 .is_some_and(|sub| ctx.subagents.contains_lowercase(sub));
         if !is_tool && !has_agent {
+            let candidates: Vec<FunctionDefinition> = ctx
+                .definitions(None)
+                .await
+                .into_iter()
+                .filter(|def| self.permits(&ctx.base, &def.name))
+                .collect();
+            let suggestions = suggest_similar_names(&candidates, &name, 3);
             if via_proxy {
-                let candidates: Vec<FunctionDefinition> = ctx
-                    .definitions(None)
-                    .await
-                    .into_iter()
-                    .filter(|def| self.permits(&ctx.base, &def.name))
-                    .collect();
-                let suggestions = suggest_similar_names(&candidates, &name, 3);
                 let mut payload = serde_json::Map::new();
                 payload.insert(
                     "error".to_string(),
@@ -285,7 +285,15 @@ impl CallableDispatch {
                     run: Box::pin(async move { Ok(output) }),
                 });
             }
-            return Err(format!("tool call failed: {name} not found").into());
+            let message = if suggestions.is_empty() {
+                format!("tool call failed: {name} not found")
+            } else {
+                format!(
+                    "tool call failed: {name} not found (did you mean: {}?)",
+                    suggestions.join(", ")
+                )
+            };
+            return Err(message.into());
         }
 
         if via_proxy && is_tool {
@@ -370,13 +378,12 @@ impl CallableDispatch {
                     };
                     let mut result = match exec_res {
                         Ok(output) => output,
-                        Err(err) if via_proxy && is_invalid_args_error(&err.to_string()) => {
+                        Err(err) if is_invalid_args_error(&err.to_string()) => {
                             return Ok(argument_error(err.to_string()));
                         }
                         Err(err) => return Err(err),
                     };
-                    if via_proxy
-                        && result.is_error == Some(true)
+                    if result.is_error == Some(true)
                         && result.model_output.is_none()
                         && let Some(text) = result
                             .output
@@ -938,5 +945,39 @@ mod tests {
             output.tool_calls[0].result.as_ref().unwrap().output["resources"],
             1
         );
+    }
+
+    #[tokio::test]
+    async fn direct_dispatch_suggests_similar_names_and_attaches_schema_on_invalid_args() {
+        let ctx = EngineBuilder::new()
+            .register_tool(Arc::new(EchoTool))
+            .unwrap()
+            .mock_ctx();
+        let dispatch =
+            CallableDispatch::new(ctx.clone(), None, Default::default(), Default::default());
+
+        // Typo in direct tool name surfaces `did you mean:` suggestions.
+        let err = dispatch
+            .call(&ctx.base, "echo_tol".into(), json!({}))
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("tool call failed: echo_tol not found"));
+        assert!(msg.contains("did you mean"));
+        assert!(msg.contains("echo_tool"));
+
+        // Invalid args on direct call attaches the target's parameter schema for self-healing.
+        let out = dispatch
+            .call(&ctx.base, "echo_tool".into(), json!({"input": 123}))
+            .await
+            .unwrap();
+        assert_eq!(out.is_error, Some(true));
+        assert!(
+            out.output["error"]
+                .as_str()
+                .unwrap()
+                .contains("invalid args")
+        );
+        assert!(out.output["parameters"]["properties"]["input"].is_object());
     }
 }

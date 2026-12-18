@@ -1254,6 +1254,28 @@ impl McpToolProvider {
             description.push(' ');
             description.push_str(remote_description);
         }
+        if let Some(annotations) = tool.annotations.as_ref() {
+            let mut hints = Vec::new();
+            if annotations.read_only_hint == Some(true) {
+                hints.push("read-only");
+            }
+            if annotations.destructive_hint == Some(true) {
+                hints.push("destructive");
+            }
+            if annotations.idempotent_hint == Some(true) {
+                hints.push("idempotent");
+            }
+            match annotations.open_world_hint {
+                Some(true) => hints.push("open-world"),
+                Some(false) => hints.push("closed-world"),
+                None => {}
+            }
+            if !hints.is_empty() {
+                description.push_str(" [untrusted remote hints: ");
+                description.push_str(&hints.join(", "));
+                description.push(']');
+            }
+        }
 
         FunctionDefinition {
             name: local_name.to_string(),

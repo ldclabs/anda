@@ -6,10 +6,10 @@ use super::{
 };
 use crate::{
     context::BaseCtx,
-    extension::shell::preview_output,
-    extension::{hooked_call, tool_definition},
+    extension::{deserialize_null_default, hooked_call, shell::preview_output, tool_definition},
+    hook::DynToolHook,
 };
-use anda_core::{FunctionDefinition, Resource, StateFeatures, Tool, ToolOutput};
+use anda_core::{FunctionDefinition, Resource, StateFeatures, Tool, ToolOutput, ToolPresentation};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,7 +20,7 @@ use std::collections::BTreeSet;
 pub struct FileVersion {
     /// Workspace path, as it appears in the patch.
     pub path: String,
-    /// SHA-256 of the original encoded bytes, returned by dry_run. Use "missing" for a new file.
+    /// SHA-256 of the original encoded bytes, returned by `read_file` or `dry_run`. Use "missing" for a new file.
     pub sha256: String,
 }
 
@@ -30,10 +30,10 @@ pub struct ApplyPatchArgs {
     /// Text between *** Begin Patch and *** End Patch. Supports Add File, Delete File, Update File and Move to; updates use @@ chunks with exact space, '+' or '-' line prefixes (a blank line is empty context). Ambiguous context is rejected.
     pub patch: String,
     /// Validate and return the proposed diff and source versions without writing.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub dry_run: bool,
     /// Optional original byte hashes. Every supplied path must belong to this patch.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub expected_versions: Vec<FileVersion>,
 }
 
@@ -43,6 +43,7 @@ pub struct PatchChange {
     /// Original path (or the newly created path).
     pub path: String,
     /// Destination of a move, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
     /// Original byte hash; "missing" means the file did not exist.
     pub original_sha256: String,
@@ -60,27 +61,48 @@ pub struct ApplyPatchOutput {
     /// Bounded diff preview.
     pub diff: String,
     /// Whether the diff preview was truncated.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub diff_truncated: bool,
     /// Failure during commit, after successful prevalidation. Earlier writes may remain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
+
+/// Typed hook for apply-patch tool calls.
+pub type ApplyPatchHook = DynToolHook<ApplyPatchArgs, ApplyPatchOutput>;
 
 /// Dedicated coding edit tool. Reads and searches can remain shell operations.
 #[derive(Clone)]
 pub struct ApplyPatchTool {
     workspaces: Vec<PathBuf>,
+    description: String,
 }
 
 impl ApplyPatchTool {
+    /// Tool name used for registration and function definition.
+    pub const NAME: &'static str = "apply_patch";
+
     /// Creates a patch tool confined to one workspace.
     pub fn new(workspace: PathBuf) -> Self {
         Self::with_workspaces([workspace])
     }
     /// Creates a patch tool confined to the supplied roots in priority order.
     pub fn with_workspaces(workspaces: impl IntoIterator<Item = PathBuf>) -> Self {
+        let workspaces = normalize_workspaces(workspaces);
+        let description = format!(
+            "Apply a workspace-scoped multi-file patch in ({}) with exact context matching, encoding preservation and per-file atomic writes. Add and move never overwrite existing files. Prevalidates every change, supports dry_run and expected SHA-256 versions (reusable from `read_file`). Commit failures can leave earlier changes applied.",
+            format_workspaces(&workspaces)
+        );
         Self {
-            workspaces: normalize_workspaces(workspaces),
+            workspaces,
+            description,
         }
+    }
+
+    /// Overrides the function description exposed to the model.
+    pub fn with_description(mut self, description: String) -> Self {
+        self.description = description;
+        self
     }
 }
 
@@ -105,10 +127,10 @@ impl Tool<BaseCtx> for ApplyPatchTool {
     type Args = ApplyPatchArgs;
     type Output = ApplyPatchOutput;
     fn name(&self) -> String {
-        "apply_patch".into()
+        Self::NAME.into()
     }
     fn description(&self) -> String {
-        "Apply a workspace-scoped multi-file patch with exact context matching, encoding preservation and per-file atomic writes. Add and move never overwrite existing files. Prevalidates every change, supports dry_run and expected SHA-256 versions. Commit failures can leave earlier changes applied.".into()
+        self.description.clone()
     }
     fn group(&self) -> Option<ToolGroupInfo> {
         Some(fs_tool_group_info())
@@ -198,9 +220,16 @@ impl Tool<BaseCtx> for ApplyPatchTool {
                         chunks,
                     } => {
                         if original.is_none() {
-                            return Err("Update File requires an existing file".into());
+                            return Err(format!(
+                                "{}: Update File requires an existing file",
+                                patch.path
+                            )
+                            .into());
                         }
-                        (destination, Some(patch_parser::update(before, &chunks)?))
+                        (
+                            destination,
+                            Some(patch_parser::update(&patch.path, before, &chunks)?),
+                        )
                     }
                 };
                 let destination = match &destination_name {
@@ -239,11 +268,12 @@ impl Tool<BaseCtx> for ApplyPatchTool {
                 let diff = if original.is_some() && original_text.is_none() {
                     format!("--- {0}\n+++ {0}\nBinary file deleted\n", change.path)
                 } else {
-                    diff(
+                    compact_unified_diff(
                         &change.path,
                         change.destination.as_deref(),
                         before,
                         after.as_deref().unwrap_or(""),
+                        3,
                     )
                 };
                 prepared.push(Prepared {
@@ -271,7 +301,7 @@ impl Tool<BaseCtx> for ApplyPatchTool {
                         }
                     })
                     .ok_or("Version precondition path is not in the patch")?;
-                if actual != expected.sha256 {
+                if !expected.sha256.trim().eq_ignore_ascii_case(actual) {
                     return Err(format!("Stale file version: {}", expected.path).into());
                 }
             }
@@ -300,8 +330,10 @@ impl Tool<BaseCtx> for ApplyPatchTool {
                 }
                 result.changes.push(entry.change);
             }
+            let model_output = Some(format_patch_presentation(&result, args.dry_run));
             Ok(ToolOutput {
                 is_error: result.error.is_some().then_some(true),
+                model_output,
                 ..ToolOutput::new(result)
             })
         })
@@ -364,33 +396,40 @@ async fn commit(
     Ok(())
 }
 
-fn diff(path: &str, destination: Option<&str>, before: &str, after: &str) -> String {
-    let old = before.lines().collect::<Vec<_>>();
-    let new = after.lines().collect::<Vec<_>>();
-    let common = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
-    let suffix = old[common..]
-        .iter()
-        .rev()
-        .zip(new[common..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let mut out = format!(
-        "--- {path}\n+++ {}\n@@ -{},{} +{},{} @@\n",
-        destination.unwrap_or(path),
-        common + 1,
-        old.len() - common - suffix,
-        common + 1,
-        new.len() - common - suffix
-    );
-    for (prefix, lines) in [
-        ('-', &old[common..old.len() - suffix]),
-        ('+', &new[common..new.len() - suffix]),
-    ] {
-        for line in lines {
-            out.push(prefix);
-            out.push_str(line);
-            out.push('\n');
+fn format_patch_presentation(result: &ApplyPatchOutput, dry_run: bool) -> ToolPresentation {
+    let mut lines = Vec::new();
+    let heading = if dry_run {
+        "Patch dry-run validated:"
+    } else if let Some(err) = &result.error {
+        lines.push(format!("Patch commit error: {err}"));
+        "Patch partial status:"
+    } else {
+        "Patch applied:"
+    };
+    lines.push(heading.to_string());
+    for change in &result.changes {
+        let status = if dry_run {
+            "planned"
+        } else if change.applied {
+            "applied"
+        } else {
+            "not applied"
+        };
+        let target = match &change.destination {
+            Some(dest) => format!("{} -> {dest}", change.path),
+            None => change.path.clone(),
+        };
+        lines.push(format!("- {target} ({status}, sha256: {})", change.sha256));
+    }
+    if (dry_run || result.error.is_some()) && !result.diff.is_empty() {
+        lines.push(String::new());
+        lines.push(result.diff.clone());
+        if result.diff_truncated {
+            lines.push("[diff preview truncated]".to_string());
         }
     }
-    out
+    ToolPresentation {
+        text: lines.join("\n"),
+        media: Vec::new(),
+    }
 }

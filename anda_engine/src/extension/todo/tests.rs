@@ -293,7 +293,7 @@ async fn tool_rejects_missing_items_unknown_ops_and_invalid_statuses() {
         serde_json::json!({"op":"set", "items":null}),
         serde_json::json!({"op":"update"}),
         serde_json::json!({"op":"typo"}),
-        serde_json::json!({"op":"read", "items":[]}),
+        serde_json::json!({"op":"read", "items":[{"id":"a"}]}),
         serde_json::json!({"op":"update", "items":[{"id":"a","status":"done"}]}),
     ] {
         let result = tool.call_raw(ctx.clone(), args, vec![]).await.unwrap();
@@ -315,6 +315,34 @@ async fn tool_rejects_missing_items_unknown_ops_and_invalid_statuses() {
         .await
         .is_err()
     );
+    // Empty `items: []` on `read` is tolerated (common under strict schemas).
+    let read_empty = tool
+        .call_raw(
+            ctx.clone(),
+            serde_json::json!({"op":"read","items":[]}),
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert_ne!(read_empty.is_error, Some(true));
+    assert_eq!(read_empty.output["items"].as_array().unwrap().len(), 1);
+
+    // `delete` removes specific task IDs without replacing the whole list.
+    let deleted = tool
+        .call_raw(
+            ctx.clone(),
+            serde_json::json!({"op":"delete","items":[{"id":"a"}]}),
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert_ne!(deleted.is_error, Some(true));
+    assert!(session.snapshot().is_empty());
+
+    // Restore then test `set` with `[]` clearing.
+    session
+        .set(vec![input("a", Some("keep"), Some("completed"))])
+        .unwrap();
     let result = tool
         .call_raw(
             ctx.clone(),

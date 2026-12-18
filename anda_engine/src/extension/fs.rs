@@ -21,9 +21,12 @@ use std::{
 use tokio::io::AsyncReadExt;
 
 mod access;
+mod grep;
 mod locks;
 mod patch;
 mod patch_parser;
+mod walker;
+pub use grep::*;
 pub use patch::*;
 
 mod edit;
@@ -41,16 +44,16 @@ pub const FS_TOOL_GROUP_ID: &str = "fs_workspace";
 
 /// Returns the shared [`ToolGroupInfo`] for the filesystem workspace tools.
 ///
-/// Each read, search, edit, write, and apply_patch tool reports
+/// Each read, search, content-search, edit, write, and apply_patch tool reports
 /// this so the registry presents them as one bundle. The registry fills in the
 /// member list from the tools actually registered.
 pub fn fs_tool_group_info() -> ToolGroupInfo {
     ToolGroupInfo {
         id: FS_TOOL_GROUP_ID.to_string(),
         title: "Filesystem workspace".to_string(),
-        description: "Read, search, edit, and write files within the agent's sandboxed workspace directories.".to_string(),
+        description: "Read, search paths or file contents, edit, patch, and write files within the agent's sandboxed workspace directories.".to_string(),
         instructions: Some(
-            "Use the registered members of this group for workspace-scoped file operations. Relative paths resolve in configured root order; request metadata can prioritize a subdirectory but does not grant access or revoke the default roots. search_file matches paths, not file contents.".to_string(),
+            "Use the registered members of this group for workspace-scoped file operations. Relative paths resolve in configured root order; request metadata can prioritize a subdirectory but does not grant access or revoke the default roots. Use `search_file` to match paths and `search_content` to search inside file contents. `read_file` returns line numbers and a `sha256` hash that can be passed to `edit_file` or `apply_patch` for optimistic concurrency control.".to_string(),
         ),
     }
 }
@@ -60,6 +63,10 @@ pub(crate) const MAX_FILE_SIZE_BYTES: u64 = 10 * 1024 * 1024;
 /// Maximum bytes of file content returned inline in a tool response. Larger
 /// content is truncated so a single read cannot flood the model context.
 pub(crate) const MAX_INLINE_CONTENT_BYTES: usize = 256 * 1024;
+
+/// Default inline content budget for `read_file` (64 KiB) to avoid flooding
+/// model context windows on a single unbounded read.
+pub(crate) const DEFAULT_INLINE_CONTENT_BYTES: usize = 64 * 1024;
 
 pub(crate) const UTF8_ENCODING: &str = "utf8";
 pub(crate) const BASE64_ENCODING: &str = "base64";
@@ -163,8 +170,18 @@ impl WorkspaceScope {
     /// opens it through `access::open_read`, which enforces the regular-file,
     /// hard-link, and size-limit checks on the opened handle.
     pub(crate) async fn open_read(&self, user_path: &str) -> Result<ReadTarget, BoxError> {
+        self.open_read_with_limit(user_path, MAX_FILE_SIZE_BYTES)
+            .await
+    }
+
+    /// Opens an existing file for reading with an explicit byte-size ceiling.
+    pub(crate) async fn open_read_with_limit(
+        &self,
+        user_path: &str,
+        max_size: u64,
+    ) -> Result<ReadTarget, BoxError> {
         let resolved = resolve_read_path_in_workspaces(&self.workspaces, user_path).await?;
-        let (file, metadata) = access::open_read(&resolved.path).await?;
+        let (file, metadata) = access::open_read_with_limit(&resolved.path, max_size).await?;
 
         Ok(ReadTarget {
             workspace: resolved.workspace,
@@ -255,6 +272,11 @@ impl ReadTarget {
             return Err("File grew beyond the maximum file size of 10 MiB".into());
         }
         Ok(bytes)
+    }
+
+    /// Consumes this target and returns the validated open file handle for streaming reads.
+    pub(crate) fn into_file(self) -> tokio::fs::File {
+        self.file
     }
 
     /// Atomically replaces the file's content, preserving its permissions.
@@ -674,13 +696,16 @@ fn decode_file_text_with_fallback(
     fallback_encoding: Option<&'static Encoding>,
 ) -> Result<DecodedFileText, Vec<u8>> {
     // Take ownership on success so valid UTF-8 content is not copied.
+    // Reject NUL bytes even when valid UTF-8 so binary formats (e.g. protobufs,
+    // sparse headers) are not misclassified as text.
     let bytes = match String::from_utf8(bytes) {
-        Ok(text) => {
+        Ok(text) if !text.contains('\0') => {
             return Ok(DecodedFileText {
                 text,
                 encoding: UTF8_ENCODING.to_string(),
             });
         }
+        Ok(text) => text.into_bytes(),
         Err(err) => err.into_bytes(),
     };
 
@@ -740,6 +765,232 @@ pub(crate) fn truncate_inline_text(content: &mut String, max_bytes: usize) -> bo
     };
     content.truncate(cut);
     true
+}
+
+/// Builds a compact hunk-based unified diff between `before` and `after`.
+///
+/// Emits only changed hunks with `context_lines` of surrounding context instead
+/// of dumping unchanged lines spanning distant edits. Falls back cleanly to a
+/// single bounded hunk when the changed middle region is very large.
+pub(crate) fn compact_unified_diff(
+    path: &str,
+    destination: Option<&str>,
+    before: &str,
+    after: &str,
+    context_lines: usize,
+) -> String {
+    let old: Vec<&str> = before.lines().collect();
+    let new: Vec<&str> = after.lines().collect();
+
+    let common_prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let old_rem = old.len() - common_prefix;
+    let new_rem = new.len() - common_prefix;
+    let common_suffix = old[common_prefix..]
+        .iter()
+        .rev()
+        .zip(new[common_prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count()
+        .min(old_rem.min(new_rem));
+
+    let old_mid_end = old.len() - common_suffix;
+    let new_mid_end = new.len() - common_suffix;
+
+    let mut out = format!("--- {path}\n+++ {}\n", destination.unwrap_or(path));
+    if common_prefix == old_mid_end && common_prefix == new_mid_end {
+        return out;
+    }
+
+    let old_mid = &old[common_prefix..old_mid_end];
+    let new_mid = &new[common_prefix..new_mid_end];
+
+    // Edit ops over the changed middle slice: Equal(old_idx, new_idx), Delete(old_idx), Insert(new_idx).
+    #[derive(Clone, Copy)]
+    enum Op {
+        Equal(usize, usize),
+        Delete(usize),
+        Insert(usize),
+    }
+
+    let ops: Vec<Op> = if old_mid.len().saturating_mul(new_mid.len()) <= 500_000 {
+        // Exact LCS DP on the changed middle region.
+        let m = old_mid.len();
+        let n = new_mid.len();
+        let mut dp = vec![0u32; (m + 1) * (n + 1)];
+        let stride = n + 1;
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                dp[i * stride + j] = if old_mid[i] == new_mid[j] {
+                    dp[(i + 1) * stride + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
+                };
+            }
+        }
+        let mut ops = Vec::with_capacity(m + n);
+        let (mut i, mut j) = (0, 0);
+        while i < m && j < n {
+            if old_mid[i] == new_mid[j] {
+                ops.push(Op::Equal(common_prefix + i, common_prefix + j));
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
+                ops.push(Op::Delete(common_prefix + i));
+                i += 1;
+            } else {
+                ops.push(Op::Insert(common_prefix + j));
+                j += 1;
+            }
+        }
+        while i < m {
+            ops.push(Op::Delete(common_prefix + i));
+            i += 1;
+        }
+        while j < n {
+            ops.push(Op::Insert(common_prefix + j));
+            j += 1;
+        }
+        ops
+    } else {
+        // Large middle slice: anchor on unique shared lines so distant edits
+        // still split into separate hunks without O(m*n) memory.
+        let mut old_counts = std::collections::HashMap::<&str, (usize, usize)>::new();
+        for (idx, line) in old_mid.iter().enumerate() {
+            old_counts
+                .entry(*line)
+                .and_modify(|(count, _)| *count += 1)
+                .or_insert((1, idx));
+        }
+        let mut new_counts = std::collections::HashMap::<&str, usize>::new();
+        for line in new_mid {
+            *new_counts.entry(*line).or_insert(0) += 1;
+        }
+        let mut anchors: Vec<(usize, usize)> = Vec::new();
+        let mut last_old = 0usize;
+        for (j, line) in new_mid.iter().enumerate() {
+            if new_counts.get(*line) == Some(&1)
+                && let Some(&(1, i)) = old_counts.get(*line)
+                && i >= last_old
+            {
+                anchors.push((i, j));
+                last_old = i + 1;
+            }
+        }
+        let mut ops = Vec::with_capacity(old_mid.len() + new_mid.len());
+        let (mut oi, mut nj) = (0usize, 0usize);
+        for (ai, aj) in anchors {
+            while oi < ai {
+                ops.push(Op::Delete(common_prefix + oi));
+                oi += 1;
+            }
+            while nj < aj {
+                ops.push(Op::Insert(common_prefix + nj));
+                nj += 1;
+            }
+            ops.push(Op::Equal(common_prefix + oi, common_prefix + nj));
+            oi += 1;
+            nj += 1;
+        }
+        while oi < old_mid.len() {
+            ops.push(Op::Delete(common_prefix + oi));
+            oi += 1;
+        }
+        while nj < new_mid.len() {
+            ops.push(Op::Insert(common_prefix + nj));
+            nj += 1;
+        }
+        ops
+    };
+
+    // Include bounded prefix/suffix context around `ops` so hunks carry real context lines.
+    let mut full_ops = Vec::with_capacity(ops.len() + context_lines * 2);
+    let prefix_ctx_start = common_prefix.saturating_sub(context_lines);
+    for idx in prefix_ctx_start..common_prefix {
+        full_ops.push(Op::Equal(idx, idx));
+    }
+    full_ops.extend(ops);
+    let suffix_ctx_len = common_suffix.min(context_lines);
+    for offset in 0..suffix_ctx_len {
+        full_ops.push(Op::Equal(old_mid_end + offset, new_mid_end + offset));
+    }
+
+    // Group non-Equal ops into hunks separated by more than `2 * context_lines` Equal ops.
+    let change_indices: Vec<usize> = full_ops
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, op)| (!matches!(op, Op::Equal(_, _))).then_some(idx))
+        .collect();
+    if change_indices.is_empty() {
+        return out;
+    }
+
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let mut start = change_indices[0].saturating_sub(context_lines);
+    let mut end = (change_indices[0] + context_lines + 1).min(full_ops.len());
+    for &idx in &change_indices[1..] {
+        let next_start = idx.saturating_sub(context_lines);
+        let next_end = (idx + context_lines + 1).min(full_ops.len());
+        if next_start <= end {
+            end = end.max(next_end);
+        } else {
+            groups.push((start, end));
+            start = next_start;
+            end = next_end;
+        }
+    }
+    groups.push((start, end));
+
+    for (g_start, g_end) in groups {
+        let slice = &full_ops[g_start..g_end];
+        let mut old_start = None;
+        let mut new_start = None;
+        let mut old_count = 0usize;
+        let mut new_count = 0usize;
+        for op in slice {
+            match *op {
+                Op::Equal(oi, nj) => {
+                    old_start.get_or_insert(oi + 1);
+                    new_start.get_or_insert(nj + 1);
+                    old_count += 1;
+                    new_count += 1;
+                }
+                Op::Delete(oi) => {
+                    old_start.get_or_insert(oi + 1);
+                    old_count += 1;
+                }
+                Op::Insert(nj) => {
+                    new_start.get_or_insert(nj + 1);
+                    new_count += 1;
+                }
+            }
+        }
+        let old_start = old_start.unwrap_or(common_prefix + 1);
+        let new_start = new_start.unwrap_or(common_prefix + 1);
+        out.push_str(&format!(
+            "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
+        ));
+        for op in slice {
+            match *op {
+                Op::Equal(oi, _) => {
+                    out.push(' ');
+                    out.push_str(old[oi]);
+                    out.push('\n');
+                }
+                Op::Delete(oi) => {
+                    out.push('-');
+                    out.push_str(old[oi]);
+                    out.push('\n');
+                }
+                Op::Insert(nj) => {
+                    out.push('+');
+                    out.push_str(new[nj]);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+
+    out
 }
 
 /// Returns true when a file has multiple hard links.

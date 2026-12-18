@@ -558,6 +558,18 @@ pub trait CompletionFeaturesDyn: Send + Sync + 'static {
         raw::prune_inline_media(raw_history);
     }
 
+    /// Folds stale, oversized tool outputs in `raw_history` into compact placeholders while
+    /// preserving the `keep_recent` most recent tool outputs verbatim. Returns how many outputs
+    /// were folded.
+    fn prune_stale_tool_outputs(
+        &self,
+        raw_history: &mut Vec<Json>,
+        keep_recent: usize,
+        min_bytes: usize,
+    ) -> usize {
+        raw::prune_stale_tool_outputs(raw_history, keep_recent, min_bytes)
+    }
+
     /// Whether this model activates mid-conversation [`CompletionRequest::tool_additions`]
     /// without invalidating the cached prompt prefix for requests at `effort`.
     fn supports_tool_additions(&self, _effort: Option<ModelEffort>) -> bool {
@@ -704,6 +716,18 @@ impl Model {
     /// See [`CompletionFeaturesDyn::prune_inline_media`].
     pub fn prune_inline_media(&self, raw_history: &mut Vec<Json>) {
         self.completer.prune_inline_media(raw_history);
+    }
+
+    /// Folds stale, oversized tool outputs in `raw_history` into compact placeholders while
+    /// keeping the `keep_recent` most recent tool outputs verbatim.
+    pub fn prune_stale_tool_outputs(
+        &self,
+        raw_history: &mut Vec<Json>,
+        keep_recent: usize,
+        min_bytes: usize,
+    ) -> usize {
+        self.completer
+            .prune_stale_tool_outputs(raw_history, keep_recent, min_bytes)
     }
 
     /// Whether this model activates mid-conversation [`CompletionRequest::tool_additions`]

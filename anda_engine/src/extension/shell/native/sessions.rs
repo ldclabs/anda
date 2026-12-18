@@ -72,6 +72,8 @@ struct Entry {
     id: String,
     owner: Owner,
     workspace: String,
+    command_preview: String,
+    started_at: Instant,
     pid: Option<u32>,
     tty: bool,
     token: CancellationToken,
@@ -188,6 +190,8 @@ impl NativeRuntime {
             || limits.max_runtime > Duration::from_secs(86400)
             || limits.max_log_bytes > 128 * 1024 * 1024
             || limits.max_output_bytes < 128
+            || limits.max_yield_time.is_zero()
+            || limits.max_yield_time > Duration::from_secs(300)
         {
             return Err("Invalid host session limits".into());
         }
@@ -258,10 +262,13 @@ impl NativeRuntime {
             spawn(command, args.stdin, args.tty)?;
         let pid = child.id();
         let token = ctx.cancellation_token().child_token();
+        let command_preview = summarize_command(&args.command);
         let entry = Arc::new(Entry {
             id: id.clone(),
             owner,
             workspace: workspace.display().to_string(),
+            command_preview,
+            started_at: Instant::now(),
             pid,
             tty: args.tty,
             token,
@@ -296,10 +303,11 @@ impl NativeRuntime {
             .background_progress_interval
             .max(Duration::from_millis(10));
         let task = entry.clone();
+        let max_yield_ms = limits.max_yield_time.as_millis().min(300_000) as u64;
         let wait = if args.background {
             0
         } else {
-            args.yield_time_ms.unwrap_or(10_000).min(30_000)
+            args.yield_time_ms.unwrap_or(20_000).min(max_yield_ms)
         };
         let foreground_deadline = tokio::time::Instant::now() + Duration::from_millis(wait);
         let output_budget = budget(args.max_output_bytes, limits);
@@ -467,6 +475,12 @@ impl NativeRuntime {
         if args.input.is_some() && args.action != SessionAction::Write {
             return Err("input is accepted only by the write action".into());
         }
+        if (args.tail || args.query.is_some()) && args.action != SessionAction::ReadLog {
+            return Err("tail and query are accepted only by the read_log action".into());
+        }
+        if args.query.as_ref().is_some_and(|q| q.len() > 1024) {
+            return Err("query exceeds 1024 bytes".into());
+        }
         self.sessions.prune(&self.session_limits);
         if args.action == SessionAction::List {
             let registry = self.sessions.registry.lock();
@@ -474,9 +488,20 @@ impl NativeRuntime {
             let mut sessions = entries
                 .values()
                 .filter(|entry| entry.owner == owner)
-                .map(|entry| SessionInfo {
-                    task_id: entry.id.clone(),
-                    state: entry.status.lock().state,
+                .map(|entry| {
+                    let status = entry.status.lock();
+                    let elapsed = match status.finished {
+                        Some(finished) => finished.saturating_duration_since(entry.started_at),
+                        None => entry.started_at.elapsed(),
+                    };
+                    SessionInfo {
+                        task_id: entry.id.clone(),
+                        state: status.state,
+                        command_preview: Some(entry.command_preview.clone()),
+                        cwd: Some(entry.workspace.clone()),
+                        elapsed_ms: Some(elapsed.as_millis() as u64),
+                        exit_code: status.code,
+                    }
                 })
                 .collect::<Vec<_>>();
             sessions.sort_by(|a, b| a.task_id.cmp(&b.task_id));
@@ -508,22 +533,135 @@ impl NativeRuntime {
         if args.action == SessionAction::ReadLog {
             let mut log = entry.log.lock().await;
             log.file.flush().await?;
-            log.file.seek(std::io::SeekFrom::Start(args.offset)).await?;
-            let mut bytes = vec![0; limit / 3];
-            let count = log.file.read(&mut bytes).await?;
+            let total_bytes = log.bytes as u64;
+            let query = args
+                .query
+                .as_deref()
+                .map(str::trim)
+                .filter(|q| !q.is_empty());
+
+            if let Some(needle) = query {
+                let needle_lower = needle.to_ascii_lowercase();
+                let max_scan = (limit.saturating_mul(16)).clamp(64 * 1024, 2 * 1024 * 1024);
+                let start = if args.tail {
+                    total_bytes.saturating_sub(max_scan as u64)
+                } else {
+                    args.offset.min(total_bytes)
+                };
+                log.file.seek(std::io::SeekFrom::Start(start)).await?;
+                let to_read = max_scan.min(total_bytes.saturating_sub(start) as usize);
+                let raw = read_up_to(&mut log.file, to_read).await?;
+                log.file.seek(std::io::SeekFrom::End(0)).await?;
+                let count = raw.len();
+
+                let (matched, next_offset) = if args.tail {
+                    let mut lead_skip = 0usize;
+                    if start > 0 {
+                        while lead_skip < raw.len() && (raw[lead_skip] & 0b1100_0000) == 0b1000_0000
+                        {
+                            lead_skip += 1;
+                        }
+                    }
+                    let decoded = decode_shell_output(&raw[lead_skip..]);
+                    let mut picked: Vec<String> = Vec::new();
+                    let mut used_bytes = 0usize;
+                    for line in decoded.lines().rev() {
+                        if line.to_ascii_lowercase().contains(&needle_lower) {
+                            let extra = line.len() + usize::from(!picked.is_empty());
+                            if !picked.is_empty() && used_bytes.saturating_add(extra) > limit {
+                                break;
+                            }
+                            if extra > limit {
+                                let cut = crate::grapheme_safe_cutoff(line, limit);
+                                picked.push(line[..cut].to_string());
+                                break;
+                            }
+                            used_bytes = used_bytes.saturating_add(extra);
+                            picked.push(line.to_string());
+                        }
+                    }
+                    picked.reverse();
+                    (picked.join("\n"), start.saturating_add(count as u64))
+                } else {
+                    let mut matched = String::new();
+                    let mut consumed = 0usize;
+                    for raw_line in raw.split_inclusive(|&b| b == b'\n') {
+                        let decoded_line = decode_shell_output(raw_line);
+                        let line = decoded_line.trim_end_matches(['\r', '\n']);
+                        if line.to_ascii_lowercase().contains(&needle_lower) {
+                            let extra = line.len() + usize::from(!matched.is_empty());
+                            if !matched.is_empty() && matched.len().saturating_add(extra) > limit {
+                                break;
+                            }
+                            if !matched.is_empty() {
+                                matched.push('\n');
+                            }
+                            if extra > limit {
+                                let cut = crate::grapheme_safe_cutoff(line, limit);
+                                matched.push_str(&line[..cut]);
+                                consumed = consumed.saturating_add(raw_line.len());
+                                break;
+                            }
+                            matched.push_str(line);
+                        }
+                        consumed = consumed.saturating_add(raw_line.len());
+                    }
+                    (matched, start.saturating_add(consumed as u64))
+                };
+                return Ok(SessionOutput {
+                    log: Some(LogChunk {
+                        text: matched,
+                        next_offset,
+                        total_bytes,
+                        eof: next_offset >= total_bytes,
+                        complete: log.complete,
+                    }),
+                    ..Default::default()
+                });
+            }
+
+            let start = if args.tail {
+                total_bytes.saturating_sub(limit as u64)
+            } else {
+                args.offset.min(total_bytes)
+            };
+            log.file.seek(std::io::SeekFrom::Start(start)).await?;
+            let bytes = read_up_to(&mut log.file, limit).await?;
             log.file.seek(std::io::SeekFrom::End(0)).await?;
+
+            // When tail-seeking into the middle of a UTF-8 sequence, skip any leading
+            // continuation bytes so decoding stays clean without U+FFFD noise.
+            let mut lead_skip = 0usize;
+            if args.tail && start > 0 {
+                while lead_skip < bytes.len() && (bytes[lead_skip] & 0b1100_0000) == 0b1000_0000 {
+                    lead_skip += 1;
+                }
+            }
+            let slice = &bytes[lead_skip..];
             // Leave a character split by the byte budget to the next read; a lone
             // trailing fragment is still returned so reads always make progress.
-            let count = match complete_shell_output_prefix_len(&bytes[..count]) {
-                0 => count,
+            let mut valid_len = match complete_shell_output_prefix_len(slice) {
+                0 => slice.len(),
                 complete => complete,
             };
-            bytes.truncate(count);
+            // Ensure decoded UTF-8 length never exceeds `limit` even when legacy encodings expand.
+            let mut text = decode_shell_output(&slice[..valid_len]);
+            while text.len() > limit && valid_len > 1 {
+                valid_len = (valid_len * 2) / 3;
+                let aligned = complete_shell_output_prefix_len(&slice[..valid_len]);
+                if aligned > 0 {
+                    valid_len = aligned;
+                }
+                text = decode_shell_output(&slice[..valid_len]);
+            }
+            let consumed = lead_skip.saturating_add(valid_len) as u64;
+            let next_offset = start.saturating_add(consumed);
             return Ok(SessionOutput {
                 log: Some(LogChunk {
-                    text: decode_shell_output(&bytes),
-                    next_offset: args.offset.saturating_add(count as u64),
-                    eof: args.offset.saturating_add(count as u64) >= log.bytes as u64,
+                    text,
+                    next_offset,
+                    total_bytes,
+                    eof: next_offset >= total_bytes,
                     complete: log.complete,
                 }),
                 ..Default::default()
@@ -559,13 +697,44 @@ impl NativeRuntime {
             SessionAction::Poll => (),
             SessionAction::ReadLog | SessionAction::List => unreachable!(),
         }
-        let wait = args.yield_time_ms.unwrap_or(1000).min(30_000);
+        let max_yield_ms = self.session_limits.max_yield_time.as_millis().min(300_000) as u64;
+        let default_wait = if args.action == SessionAction::Poll {
+            5_000
+        } else {
+            1_000
+        };
+        let wait = args.yield_time_ms.unwrap_or(default_wait).min(max_yield_ms);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(wait);
         wait_output(&entry, &cursor, deadline, false, &cancellation).await?;
         Ok(SessionOutput {
             command: Some(snapshot(&entry, &mut cursor, limit).await),
             ..Default::default()
         })
+    }
+}
+
+async fn read_up_to(file: &mut tokio::fs::File, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; max_bytes];
+    let mut filled = 0usize;
+    while filled < max_bytes {
+        let n = file.read(&mut buf[filled..]).await?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    buf.truncate(filled);
+    Ok(buf)
+}
+
+fn summarize_command(command: &str) -> String {
+    let collapsed = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned: String = collapsed.chars().filter(|ch| !ch.is_control()).collect();
+    if cleaned.len() <= 120 {
+        cleaned
+    } else {
+        let cut = crate::grapheme_safe_cutoff(&cleaned, 120);
+        format!("{}…", &cleaned[..cut])
     }
 }
 

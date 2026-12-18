@@ -6,7 +6,7 @@ provider, a separate database, or an event service.
 
 ## Todo contract
 
-`todo` supports `read`, `set`, and `update`. Tasks keep stable IDs and one of
+`todo` supports `read`, `set`, `update`, and `delete`. Tasks keep stable IDs and one of
 `pending`, `in_progress`, `completed`, or `cancelled`. Operation and status names
 are trimmed and normalized to lowercase. Writes validate the complete batch
 before changing the list:
@@ -14,6 +14,9 @@ before changing the list:
 - `set` replaces the list and requires `items`; only `items: []` clears it.
 - `update` patches existing IDs, preserving fields supplied as null. A new ID
   requires nonempty content and defaults to `pending` when status is null.
+- `delete` removes tasks by ID without requiring the caller to resend the
+  entire remaining list.
+- `read` tolerates `items: null` or `items: []` and rejects non-empty `items`.
 - Empty IDs/content, unknown operations/statuses/JSON fields, and invalid limits
   fail explicitly. They do not silently skip tasks or reset statuses.
 - All duplicate entries must validate; the last occurrence of an ID wins.
@@ -56,14 +59,14 @@ not a new user instruction.
 
 `note` retains its `id + content` storage format and agent isolation. There is
 no implicit cross-agent or per-caller sharing change. Existing `set`, `upsert`,
-`delete`, host-side `load_notes`, and explicit legacy-store loading remain.
+`delete` (accepting either `ids` or `items`), host-side `load_notes`, and explicit legacy-store loading remain.
 The tool now also supports bounded retrieval:
 
 | Operation | Input | Result |
 | --- | --- | --- |
 | `read` | Optional exact `ids` | Content in `items` |
 | `list` | Optional exact `ids` | IDs, content lengths, and short excerpts in `entries` |
-| `search` | Literal `query`, optional exact `ids` | First match per matching note, excerpt, and character positions in `entries` |
+| `search` | Case-insensitive `query` (multi-term whitespace matching across IDs and content), optional exact `ids` | First match per matching note, excerpt, and character positions in `entries` |
 
 ```json
 {"op":"read","ids":["build_commands"]}
@@ -73,7 +76,8 @@ The tool now also supports bounded retrieval:
 {"op":"search","query":"cargo test","limit":10}
 ```
 
-Search is a case-sensitive literal substring search, not semantic retrieval or
+Search is a case-insensitive literal multi-term match across note IDs and
+content (every whitespace-separated term must match), not semantic retrieval or
 regular-expression matching. It examines the bounded note document; no search
 index or additional storage system is created. Results preserve stored order.
 Unknown requested IDs are errors, while a search with no matches succeeds with

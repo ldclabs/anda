@@ -207,6 +207,248 @@ pub(crate) fn inline_media_text(mime: Option<&str>) -> String {
     format!("[inline {} data omitted]", mime.unwrap_or("media"))
 }
 
+const STALE_TOOL_OUTPUT_MARKER_PREFIX: &str = "[earlier tool output omitted to save context";
+
+pub(crate) fn stale_tool_output_placeholder(original_bytes: usize) -> String {
+    format!("{STALE_TOOL_OUTPUT_MARKER_PREFIX}; original size: {original_bytes} bytes]")
+}
+
+/// Counts tool-output entries in provider raw history using the same rules as
+/// [`prune_stale_tool_outputs`].
+pub(crate) fn count_tool_outputs(raw_history: &[Json]) -> usize {
+    raw_history.iter().map(count_tool_output_slots).sum()
+}
+
+/// Folds oversized tool-output payloads older than the most recent `keep_recent` tool outputs in
+/// provider raw history into compact placeholders.
+///
+/// Covers all four built-in provider wire formats (OpenAI Chat Completions, OpenAI Responses,
+/// Anthropic Messages, and Gemini Contents) while preserving every tool-call / tool-result ID
+/// pairing, `is_error` flag, and assistant/model reasoning item untouched. Returns the number
+/// of tool outputs folded.
+pub(crate) fn prune_stale_tool_outputs(
+    raw_history: &mut [Json],
+    keep_recent: usize,
+    min_bytes: usize,
+) -> usize {
+    if raw_history.is_empty() || min_bytes == 0 {
+        return 0;
+    }
+    let total = count_tool_outputs(raw_history);
+    let fold_count = total.saturating_sub(keep_recent);
+    if fold_count == 0 {
+        return 0;
+    }
+
+    let mut seen = 0usize;
+    let mut folded = 0usize;
+    for item in raw_history {
+        if seen >= fold_count {
+            break;
+        }
+        fold_stale_tool_output_item(item, fold_count, min_bytes, &mut seen, &mut folded);
+    }
+    folded
+}
+
+fn json_payload_len(value: &Json) -> usize {
+    match value {
+        Json::String(s) => s.len(),
+        _ => serde_json::to_vec(value).map_or(0, |v| v.len()),
+    }
+}
+
+fn is_already_folded_text(value: &Json) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| s.starts_with(STALE_TOOL_OUTPUT_MARKER_PREFIX))
+}
+
+fn count_tool_output_slots(item: &Json) -> usize {
+    let Some(map) = item.as_object() else {
+        return 0;
+    };
+    let role = map.get("role").and_then(Json::as_str);
+    if matches!(role, Some("assistant" | "model")) {
+        return 0;
+    }
+    // OpenAI Chat Completions tool message.
+    if role == Some("tool") {
+        return 1;
+    }
+    // OpenAI Responses top-level tool output item.
+    if matches!(
+        map.get("type").and_then(Json::as_str),
+        Some(
+            "function_call_output"
+                | "custom_tool_call_output"
+                | "local_shell_call_output"
+                | "shell_call_output"
+                | "apply_patch_call_output"
+                | "tool_result"
+        )
+    ) {
+        return 1;
+    }
+    let mut count = 0usize;
+    // Anthropic Messages: user message containing `tool_result` blocks.
+    if let Some(Json::Array(blocks)) = map.get("content") {
+        count += blocks
+            .iter()
+            .filter(|block| block.get("type").and_then(Json::as_str) == Some("tool_result"))
+            .count();
+    }
+    // Gemini Contents: user/function content containing `functionResponse` parts.
+    if let Some(Json::Array(parts)) = map.get("parts") {
+        count += parts
+            .iter()
+            .filter(|part| {
+                part.get("functionResponse").is_some() || part.get("function_response").is_some()
+            })
+            .count();
+    }
+    count
+}
+
+fn fold_stale_tool_output_item(
+    item: &mut Json,
+    fold_limit: usize,
+    min_bytes: usize,
+    seen: &mut usize,
+    folded: &mut usize,
+) {
+    let Some(map) = item.as_object_mut() else {
+        return;
+    };
+    let role = map.get("role").and_then(Json::as_str);
+    if matches!(role, Some("assistant" | "model")) {
+        return;
+    }
+
+    // 1. OpenAI Chat Completions (`role: "tool"`).
+    if role == Some("tool") {
+        if *seen < fold_limit {
+            *seen += 1;
+            if let Some(content) = map.get_mut("content") {
+                let bytes = json_payload_len(content);
+                if bytes >= min_bytes && !is_already_folded_text(content) {
+                    *content = Json::String(stale_tool_output_placeholder(bytes));
+                    *folded += 1;
+                }
+            }
+        }
+        return;
+    }
+
+    // 2. OpenAI Responses top-level tool output items (and standalone Anthropic tool_result).
+    match map.get("type").and_then(Json::as_str) {
+        Some(
+            "function_call_output"
+            | "custom_tool_call_output"
+            | "local_shell_call_output"
+            | "shell_call_output"
+            | "apply_patch_call_output",
+        ) => {
+            if *seen < fold_limit {
+                *seen += 1;
+                if let Some(output) = map.get_mut("output") {
+                    let bytes = json_payload_len(output);
+                    if bytes >= min_bytes && !is_already_folded_text(output) {
+                        *output = Json::String(stale_tool_output_placeholder(bytes));
+                        *folded += 1;
+                    }
+                }
+            }
+            return;
+        }
+        Some("tool_result") => {
+            if *seen < fold_limit {
+                *seen += 1;
+                if let Some(content) = map.get_mut("content") {
+                    let bytes = json_payload_len(content);
+                    if bytes >= min_bytes && !is_already_folded_text(content) {
+                        *content = Json::String(stale_tool_output_placeholder(bytes));
+                        *folded += 1;
+                    }
+                }
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    // 3. Anthropic Messages (`role: "user"`, `content: [ { "type": "tool_result", ... } ]`).
+    if let Some(Json::Array(blocks)) = map.get_mut("content") {
+        for block in blocks {
+            if *seen >= fold_limit {
+                break;
+            }
+            if let Some(block_map) = block.as_object_mut()
+                && block_map.get("type").and_then(Json::as_str) == Some("tool_result")
+            {
+                *seen += 1;
+                if let Some(content) = block_map.get_mut("content") {
+                    let bytes = json_payload_len(content);
+                    if bytes >= min_bytes && !is_already_folded_text(content) {
+                        *content = Json::String(stale_tool_output_placeholder(bytes));
+                        *folded += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Gemini Contents (`parts: [ { "functionResponse": { "name": ..., "response": ... } } ]`).
+    if let Some(Json::Array(parts)) = map.get_mut("parts") {
+        for part in parts {
+            if *seen >= fold_limit {
+                break;
+            }
+            let Some(part_map) = part.as_object_mut() else {
+                continue;
+            };
+            let func_resp = if part_map.contains_key("functionResponse") {
+                part_map.get_mut("functionResponse")
+            } else {
+                part_map.get_mut("function_response")
+            };
+            if let Some(Json::Object(resp_map)) = func_resp {
+                *seen += 1;
+                let response_bytes = resp_map.get("response").map_or(0, json_payload_len);
+                let parts_bytes = resp_map.get("parts").map_or(0, json_payload_len);
+                let total_bytes = response_bytes.saturating_add(parts_bytes);
+                let already_folded = resp_map
+                    .get("response")
+                    .and_then(Json::as_object)
+                    .is_some_and(|obj| {
+                        obj.get("output")
+                            .or_else(|| obj.get("error"))
+                            .is_some_and(is_already_folded_text)
+                    });
+                if total_bytes >= min_bytes && !already_folded {
+                    let key = resp_map
+                        .get("response")
+                        .and_then(Json::as_object)
+                        .map(|obj| {
+                            if obj.contains_key("error") && !obj.contains_key("output") {
+                                "error"
+                            } else {
+                                "output"
+                            }
+                        })
+                        .unwrap_or("output");
+                    resp_map.remove("parts");
+                    resp_map.insert(
+                        "response".to_string(),
+                        json!({ key: stale_tool_output_placeholder(total_bytes) }),
+                    );
+                    *folded += 1;
+                }
+            }
+        }
+    }
+}
+
 /// Drops every item `is_pruned` classifies, recursing into wrapper items so a
 /// wrapper keeps its non-tool context and disappears only once nothing
 /// meaningful is left.
@@ -839,5 +1081,99 @@ mod tests {
         prune_inline_media(&mut raw_history);
 
         assert_eq!(raw_history, generated);
+    }
+
+    #[test]
+    fn prunes_stale_large_tool_outputs_across_all_providers_preserving_recent_and_signatures() {
+        let big = "payload-line\n".repeat(400);
+        let mut raw_history = vec![
+            // 1. OpenAI Chat tool output (old, large -> folded)
+            json!({"role": "tool", "tool_call_id": "chat_1", "content": big}),
+            // 2. OpenAI Responses tool output (old, small -> kept)
+            json!({"type": "function_call_output", "call_id": "resp_small", "output": "ok"}),
+            // 3. OpenAI Responses tool output (old, large -> folded)
+            json!({"type": "function_call_output", "call_id": "resp_big", "output": big}),
+            // Assistant thinking & signature must remain completely untouched
+            json!({
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "keep me", "signature": "sig-123"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {}}
+                ]
+            }),
+            // 4. Anthropic tool_result (old, large -> folded; tool_use_id & is_error preserved)
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "is_error": true, "content": [{"type": "text", "text": big}]}
+                ]
+            }),
+            // 5. Gemini functionResponse (old, large -> folded, error key preserved)
+            json!({
+                "role": "user",
+                "parts": [
+                    {"functionResponse": {
+                        "name": "shell",
+                        "response": {"error": big},
+                        "parts": [{"inlineData": {"mimeType": "image/png", "data": "AAAA"}}]
+                    }}
+                ]
+            }),
+            // 6. Recent OpenAI Responses tool output (within keep_recent=1 -> kept verbatim)
+            json!({"type": "function_call_output", "call_id": "resp_recent", "output": big}),
+        ];
+
+        let folded = prune_stale_tool_outputs(&mut raw_history, 1, 1024);
+        assert_eq!(folded, 4);
+
+        // Old large OpenAI Chat folded, call_id preserved
+        assert_eq!(raw_history[0]["tool_call_id"], "chat_1");
+        assert!(
+            raw_history[0]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with(STALE_TOOL_OUTPUT_MARKER_PREFIX)
+        );
+        // Old small output kept
+        assert_eq!(raw_history[1]["output"], "ok");
+        // Old large Responses output folded
+        assert!(
+            raw_history[2]["output"]
+                .as_str()
+                .unwrap()
+                .starts_with(STALE_TOOL_OUTPUT_MARKER_PREFIX)
+        );
+        // Assistant thinking signature intact
+        assert_eq!(raw_history[3]["content"][0]["signature"], "sig-123");
+        // Anthropic tool_result folded with tool_use_id & is_error intact
+        assert_eq!(raw_history[4]["content"][0]["tool_use_id"], "toolu_1");
+        assert_eq!(raw_history[4]["content"][0]["is_error"], true);
+        assert!(
+            raw_history[4]["content"][0]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with(STALE_TOOL_OUTPUT_MARKER_PREFIX)
+        );
+        // Gemini functionResponse folded with error key intact and media parts cleared
+        assert_eq!(
+            raw_history[5]["parts"][0]["functionResponse"]["name"],
+            "shell"
+        );
+        assert!(
+            raw_history[5]["parts"][0]["functionResponse"]
+                .get("parts")
+                .is_none()
+        );
+        assert!(
+            raw_history[5]["parts"][0]["functionResponse"]["response"]["error"]
+                .as_str()
+                .unwrap()
+                .starts_with(STALE_TOOL_OUTPUT_MARKER_PREFIX)
+        );
+        // Most recent large output kept verbatim
+        assert_eq!(raw_history[6]["output"], big);
+
+        // Calling again is idempotent (0 newly folded).
+        assert_eq!(prune_stale_tool_outputs(&mut raw_history, 1, 1024), 0);
     }
 }

@@ -12,6 +12,9 @@ use std::{
 pub(super) const MAX_SKILL_FILE_BYTES: u64 = 512 * 1024;
 pub(super) const MAX_RESOURCE_BYTES: u64 = 1024 * 1024;
 const MAX_METADATA_BYTES: u64 = 32 * 1024;
+const MAX_PACKAGE_RESOURCE_LIST: usize = 64;
+const MAX_PACKAGE_RESOURCE_DEPTH: usize = 4;
+const MAX_PACKAGE_RESOURCE_ENTRIES: usize = 256;
 
 pub(super) struct Scan {
     pub files: Vec<PathBuf>,
@@ -143,6 +146,77 @@ pub(super) async fn read_text(
         return Err(format!("Decoded skill file exceeds maximum size of {limit} bytes").into());
     }
     Ok(content)
+}
+
+/// Lists non-hidden regular non-symlink files bundled inside a skill package directory,
+/// excluding `SKILL.md`, using portable `/`-separated relative paths.
+pub(super) async fn list_package_resources(root: &Path, base_relative: &Path) -> Vec<String> {
+    if base_relative
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Vec::new();
+    }
+    let package_dir = root.join(base_relative);
+    let mut results = Vec::new();
+    let mut pending = VecDeque::from([(package_dir, PathBuf::new(), 0usize)]);
+    let mut entries_seen = 0usize;
+
+    while let Some((dir, rel_dir, depth)) = pending.pop_front() {
+        let mut reader = match tokio::fs::read_dir(&dir).await {
+            Ok(reader) => reader,
+            Err(_) => continue,
+        };
+        let mut entries = Vec::new();
+        while let Ok(Some(entry)) = reader.next_entry().await {
+            entries_seen += 1;
+            if entries_seen > MAX_PACKAGE_RESOURCE_ENTRIES {
+                break;
+            }
+            entries.push(entry);
+        }
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.starts_with('.') {
+                continue;
+            }
+            let Ok(kind) = entry.file_type().await else {
+                continue;
+            };
+            if kind.is_symlink() {
+                continue;
+            }
+            let rel_path = if rel_dir.as_os_str().is_empty() {
+                PathBuf::from(name_str)
+            } else {
+                rel_dir.join(name_str)
+            };
+            if kind.is_dir() {
+                if depth < MAX_PACKAGE_RESOURCE_DEPTH {
+                    pending.push_back((entry.path(), rel_path, depth + 1));
+                }
+            } else if kind.is_file() {
+                let normalized = crate::extension::fs::normalize_relative_path(&rel_path);
+                if normalized == "SKILL.md" || validate_resource(&normalized).is_err() {
+                    continue;
+                }
+                results.push(normalized);
+                if results.len() >= MAX_PACKAGE_RESOURCE_LIST {
+                    results.sort();
+                    return results;
+                }
+            }
+        }
+        if entries_seen > MAX_PACKAGE_RESOURCE_ENTRIES {
+            break;
+        }
+    }
+    results.sort();
+    results
 }
 
 pub(super) async fn read_entry(

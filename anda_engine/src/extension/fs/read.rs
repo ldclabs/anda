@@ -6,32 +6,45 @@
 
 use anda_core::{
     BoxError, FunctionDefinition, Resource, StateFeatures, Tool, ToolGroupInfo, ToolOutput,
+    ToolPresentation,
 };
 use ic_auth_types::ByteBufB64;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 use super::{
-    BASE64_ENCODING, MAX_INLINE_CONTENT_BYTES, UTF8_ENCODING, WorkspaceScope, decode_file_text,
-    format_workspaces, normalize_workspaces, truncate_inline_text,
+    BASE64_ENCODING, DEFAULT_INLINE_CONTENT_BYTES, MAX_FILE_SIZE_BYTES, MAX_INLINE_CONTENT_BYTES,
+    UTF8_ENCODING, WorkspaceScope, decode_file_text, format_workspaces, normalize_workspaces,
+    truncate_inline_text,
 };
 use crate::{
     context::BaseCtx,
-    extension::{hooked_call, tool_definition},
+    extension::{
+        deserialize_null_default, hooked_call, inline_media_presentation, tool_definition,
+    },
     hook::DynToolHook,
 };
+
+/// Maximum file size eligible for windowed line streaming when `limit > 0`.
+const MAX_STREAMED_WINDOW_FILE_BYTES: u64 = 100 * 1024 * 1024;
+/// Maximum single-line byte length tolerated while streaming >10 MiB files.
+const MAX_STREAMED_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum bytes shown per line in the model-facing line-numbered view before clipping.
+const MAX_MODEL_LINE_BYTES: usize = 4096;
 
 /// Arguments for filesystem read operations.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 pub struct ReadFileArgs {
     /// Path to the file. Relative paths resolve from the configured workspaces in priority order; absolute paths must be inside one configured workspace.
     pub path: String,
-    /// Zero-based line offset for decoded text output (default: 0)
-    #[serde(default)]
+    /// Zero-based line offset for decoded text output (default: 0). When paging after a truncated read, pass the previous response's `next_offset`.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub offset: usize,
-    /// Maximum number of decoded text lines to return (default: 0, all remaining lines). Responses are capped at 256KiB and marked with `truncated: true` when cut; use offset and limit to page through large files.
-    #[serde(default)]
+    /// Maximum number of decoded text lines to return (default: 0, read up to the inline byte budget). Responses are capped (64 KiB by default) and marked with `truncated: true` and `next_offset` when cut; pass `offset` and `limit` to page through large files (including text files over 10 MiB up to 100 MiB).
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub limit: usize,
 }
 
@@ -45,15 +58,28 @@ pub struct ReadFileOutput {
     /// The size of the file in bytes.
     pub size: u64,
     /// The MIME type of the file content.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mime_type: Option<String>,
     /// The number of lines in the file content, if the content is decoded text.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_lines: Option<usize>,
     /// True when `content` was truncated to the inline output limit. Page through
     /// large text files with `offset` and `limit`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// SHA-256 hex digest of the full file bytes (absent for streamed >10 MiB windows).
+    /// Can be passed directly to `edit_file.expected_sha256` or `apply_patch.expected_versions`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// One-based line number of the first returned text line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
+    /// One-based line number of the last returned text line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<usize>,
+    /// Zero-based line offset to pass to the next `read_file` call when more lines remain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
 }
 
 /// Typed hook for read-file tool calls.
@@ -64,6 +90,7 @@ pub type ReadFileHook = DynToolHook<ReadFileArgs, ReadFileOutput>;
 pub struct ReadFileTool {
     workspaces: Vec<PathBuf>,
     description: String,
+    max_inline_bytes: usize,
 }
 
 impl ReadFileTool {
@@ -87,13 +114,21 @@ impl ReadFileTool {
     {
         let workspaces = normalize_workspaces(workspaces);
         let description = format!(
-            "Read one file in the workspace directories ({}). Text is decoded from UTF-8 or the host's legacy text encoding and can be paged by line with offset and limit; binary or undecodable files come back base64-encoded, with a MIME type when one is detected. Output is capped at 256 KiB and marked truncated when cut; files over 10 MiB are rejected.",
-            format_workspaces(&workspaces)
+            "Read one file in the workspace directories ({}). Text is decoded from UTF-8 or the host's legacy text encoding, returned with 1-based line numbers and a full-file `sha256` hash (reusable in `edit_file` and `apply_patch`), and can be paged by line with `offset` (0-based) and `limit`. Supported images and audio are returned as native inline media; other binary files return metadata rather than raw base64 prose. Inline output is capped at {} KiB by default with `next_offset` when more lines remain; files over 10 MiB (up to 100 MiB) can still be read in windows by setting `limit > 0`.",
+            format_workspaces(&workspaces),
+            DEFAULT_INLINE_CONTENT_BYTES / 1024
         );
         Self {
             workspaces,
             description,
+            max_inline_bytes: DEFAULT_INLINE_CONTENT_BYTES,
         }
+    }
+
+    /// Overrides the inline content byte budget, clamped to `1 KiB..=256 KiB` (default `64 KiB`).
+    pub fn with_max_inline_bytes(mut self, bytes: usize) -> Self {
+        self.max_inline_bytes = bytes.clamp(1024, MAX_INLINE_CONTENT_BYTES);
+        self
     }
 
     /// Overrides the function description exposed to the model.
@@ -132,57 +167,386 @@ impl Tool<BaseCtx> for ReadFileTool {
         let ctx = &ctx;
         hooked_call(ctx, args, |args| async move {
             let scope = WorkspaceScope::for_call(ctx.meta(), &self.workspaces).await;
-            let mut target = scope.open_read(&args.path).await?;
+            let max_inline_bytes = self.max_inline_bytes;
+            let mut target = if args.limit > 0 {
+                scope
+                    .open_read_with_limit(&args.path, MAX_STREAMED_WINDOW_FILE_BYTES)
+                    .await?
+            } else {
+                scope.open_read(&args.path).await?
+            };
+            let file_size = target.metadata.len();
+
+            // Stream windowed line slices for oversized (>10 MiB) text files so
+            // agents can inspect large logs without loading the full file into memory.
+            if file_size > MAX_FILE_SIZE_BYTES {
+                return read_streamed_text_window(
+                    &args.path,
+                    target,
+                    args.offset,
+                    args.limit,
+                    max_inline_bytes,
+                )
+                .await;
+            }
+
             let data = target.read_bytes().await?;
+            let sha256 = hex::encode(Sha256::digest(&data));
             let mut output = ReadFileOutput {
                 content: String::new(),
                 encoding: UTF8_ENCODING.to_string(),
                 size: data.len() as u64,
+                sha256: Some(sha256.clone()),
                 ..Default::default()
             };
             if let Some(kind) = infer2::get(&data) {
                 output.mime_type = Some(kind.mime_type().to_string());
             }
-            match decode_file_text(data) {
+            let model_output = match decode_file_text(data) {
                 Ok(decoded) => {
                     output.encoding = decoded.encoding;
                     let text = decoded.text;
-                    output.total_lines = Some(text.lines().count());
-                    if args.offset == 0 && args.limit == 0 {
+                    let all_lines: Vec<&str> = text.lines().collect();
+                    let total_lines = all_lines.len();
+                    output.total_lines = Some(total_lines);
+
+                    let selected_count = if args.offset >= total_lines {
+                        0
+                    } else if args.limit == 0 {
+                        total_lines - args.offset
+                    } else {
+                        (total_lines - args.offset).min(args.limit)
+                    };
+
+                    let preserve_trailing_newline = args.offset == 0 && args.limit == 0;
+                    if preserve_trailing_newline {
                         output.content = text;
                     } else if args.limit == 0 {
-                        output.content = text
-                            .lines()
+                        output.content = all_lines
+                            .iter()
                             .skip(args.offset)
+                            .copied()
                             .collect::<Vec<_>>()
                             .join("\n");
                     } else {
-                        output.content = text
-                            .lines()
+                        output.content = all_lines
+                            .iter()
                             .skip(args.offset)
                             .take(args.limit)
+                            .copied()
                             .collect::<Vec<_>>()
                             .join("\n");
                     }
                     output.truncated =
-                        truncate_inline_text(&mut output.content, MAX_INLINE_CONTENT_BYTES);
+                        truncate_inline_text(&mut output.content, max_inline_bytes);
+
+                    let returned_lines = if selected_count == 0 {
+                        0
+                    } else if !output.truncated {
+                        selected_count
+                    } else {
+                        split_content_lines(
+                            &output.content,
+                            selected_count,
+                            preserve_trailing_newline,
+                        )
+                        .len()
+                    };
+                    if returned_lines > 0 {
+                        output.start_line = Some(args.offset + 1);
+                        output.end_line = Some(args.offset + returned_lines);
+                    }
+                    let next = args.offset + returned_lines;
+                    if next < total_lines {
+                        output.next_offset = Some(next);
+                    } else if output.truncated && selected_count > 0 {
+                        // Single giant line truncated mid-line; keep offset pointing at next line if any.
+                        let next_line = args.offset + returned_lines.max(1);
+                        if next_line < total_lines {
+                            output.next_offset = Some(next_line);
+                        }
+                    }
+
+                    Some(format_text_presentation(
+                        &args.path,
+                        &mut output,
+                        args.offset,
+                        selected_count,
+                        preserve_trailing_newline,
+                        max_inline_bytes,
+                    ))
                 }
-                Err(mut bytes) => {
-                    // Cap binary previews as well; keep the length a multiple of 3 so the
-                    // base64 prefix decodes cleanly.
-                    let max_raw_bytes = MAX_INLINE_CONTENT_BYTES / 4 * 3;
-                    if bytes.len() > max_raw_bytes {
-                        bytes.truncate(max_raw_bytes);
+                Err(bytes) => {
+                    let mime = output.mime_type.as_deref();
+                    let media_view = mime.and_then(|mime| {
+                        let header = format!(
+                            "File: {} ({mime}, {} bytes, sha256: {})",
+                            args.path, output.size, sha256
+                        );
+                        inline_media_presentation(header, mime, bytes.clone())
+                    });
+
+                    // Cap binary previews in `output.content`; keep the length a multiple of 3 so the
+                    // base64 prefix decodes cleanly for Rust callers/hooks.
+                    let mut preview_bytes = bytes;
+                    let max_raw_bytes = max_inline_bytes / 4 * 3;
+                    if preview_bytes.len() > max_raw_bytes {
+                        preview_bytes.truncate(max_raw_bytes);
                         output.truncated = true;
                     }
-                    output.content = ByteBufB64(bytes).to_base64();
+                    output.content = ByteBufB64(preview_bytes).to_base64();
                     output.encoding = BASE64_ENCODING.to_string();
-                }
-            }
 
-            Ok(ToolOutput::new(output))
+                    Some(media_view.unwrap_or_else(|| ToolPresentation {
+                        text: format!(
+                            "Binary file: {} (mime: {}, size: {} bytes, sha256: {}). Raw binary bytes are omitted from model view.",
+                            args.path,
+                            output.mime_type.as_deref().unwrap_or("application/octet-stream"),
+                            output.size,
+                            sha256
+                        ),
+                        media: Vec::new(),
+                    }))
+                }
+            };
+
+            Ok(ToolOutput {
+                model_output,
+                ..ToolOutput::new(output)
+            })
         })
         .await
+    }
+}
+
+async fn read_streamed_text_window(
+    requested_path: &str,
+    target: super::ReadTarget,
+    offset: usize,
+    limit: usize,
+    max_inline_bytes: usize,
+) -> Result<ToolOutput<ReadFileOutput>, BoxError> {
+    let size = target.metadata.len();
+    let mut reader = BufReader::new(target.into_file());
+    let mut raw_line = Vec::new();
+    let mut current_line = 0usize;
+    let mut collected = Vec::new();
+    let mut bytes_used = 0usize;
+    let mut truncated = false;
+    let mut has_more = false;
+
+    while current_line < offset {
+        raw_line.clear();
+        let n = read_bounded_line(&mut reader, &mut raw_line, MAX_STREAMED_LINE_BYTES)
+            .await
+            .map_err(|err| format!("{err} ({requested_path})"))?;
+        if n == 0 {
+            break;
+        }
+        if raw_line.contains(&0) {
+            return Err(format!("Cannot stream binary file over 10 MiB: {requested_path}").into());
+        }
+        current_line += 1;
+    }
+
+    while collected.len() < limit {
+        raw_line.clear();
+        let n = read_bounded_line(&mut reader, &mut raw_line, MAX_STREAMED_LINE_BYTES)
+            .await
+            .map_err(|err| format!("{err} ({requested_path})"))?;
+        if n == 0 {
+            break;
+        }
+        if raw_line.contains(&0) {
+            return Err(format!("Cannot stream binary file over 10 MiB: {requested_path}").into());
+        }
+        let owned_line = std::mem::take(&mut raw_line);
+        let decoded = decode_file_text(owned_line)
+            .map_err(|_| format!("Cannot decode text line in large file: {requested_path}"))?;
+        let line = decoded
+            .text
+            .trim_end_matches('\n')
+            .trim_end_matches('\r')
+            .to_string();
+        let extra = line.len() + usize::from(!collected.is_empty());
+        if !collected.is_empty() && bytes_used.saturating_add(extra) > max_inline_bytes {
+            truncated = true;
+            has_more = true;
+            break;
+        }
+        bytes_used = bytes_used.saturating_add(extra);
+        collected.push(line);
+    }
+
+    if !has_more {
+        has_more = !reader.fill_buf().await?.is_empty();
+    }
+
+    let selected_count = collected.len();
+    let mut content = collected.join("\n");
+    if truncate_inline_text(&mut content, max_inline_bytes) {
+        truncated = true;
+    }
+    let returned_lines = if selected_count == 0 {
+        0
+    } else if !truncated {
+        selected_count
+    } else {
+        split_content_lines(&content, selected_count, false).len()
+    };
+    let mut output = ReadFileOutput {
+        content,
+        encoding: UTF8_ENCODING.to_string(),
+        size,
+        mime_type: None,
+        total_lines: None,
+        truncated,
+        sha256: None,
+        start_line: (returned_lines > 0).then_some(offset + 1),
+        end_line: (returned_lines > 0).then_some(offset + returned_lines),
+        next_offset: has_more.then_some(offset + returned_lines.max(1)),
+    };
+    let model_output = Some(format_text_presentation(
+        requested_path,
+        &mut output,
+        offset,
+        selected_count,
+        false,
+        max_inline_bytes,
+    ));
+    Ok(ToolOutput {
+        model_output,
+        ..ToolOutput::new(output)
+    })
+}
+
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<usize, BoxError> {
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        let (consume, found_nl) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        if total.saturating_add(consume) > max_bytes {
+            return Err(format!(
+                "Streamed line exceeds maximum single-line limit of {max_bytes} bytes"
+            )
+            .into());
+        }
+        buf.extend_from_slice(&available[..consume]);
+        reader.consume(consume);
+        total += consume;
+        if found_nl {
+            return Ok(total);
+        }
+    }
+}
+
+fn split_content_lines(
+    content: &str,
+    selected_count: usize,
+    preserve_trailing_newline: bool,
+) -> Vec<&str> {
+    if selected_count == 0 {
+        return Vec::new();
+    }
+    if preserve_trailing_newline {
+        content.lines().take(selected_count).collect()
+    } else {
+        content.split('\n').take(selected_count).collect()
+    }
+}
+
+fn format_text_presentation(
+    requested_path: &str,
+    output: &mut ReadFileOutput,
+    offset: usize,
+    selected_count: usize,
+    preserve_trailing_newline: bool,
+    max_inline_bytes: usize,
+) -> ToolPresentation {
+    let lines = split_content_lines(&output.content, selected_count, preserve_trailing_newline);
+    let mut rendered_lines = String::with_capacity(output.content.len().min(max_inline_bytes) + 64);
+    let mut shown_lines = 0usize;
+    let mut view_truncated = false;
+    let max_body_bytes = max_inline_bytes.saturating_add(512);
+
+    for (idx, line) in lines.iter().enumerate() {
+        let line_no = offset + idx + 1;
+        let display_line = if line.len() > MAX_MODEL_LINE_BYTES {
+            let cut = crate::grapheme_safe_cutoff(line, MAX_MODEL_LINE_BYTES);
+            format!("{}… [line truncated]", &line[..cut])
+        } else {
+            (*line).to_string()
+        };
+        let formatted = format!("{line_no}: {display_line}\n");
+        if shown_lines > 0 && rendered_lines.len().saturating_add(formatted.len()) > max_body_bytes
+        {
+            view_truncated = true;
+            break;
+        }
+        rendered_lines.push_str(&formatted);
+        shown_lines += 1;
+    }
+    if rendered_lines.ends_with('\n') {
+        rendered_lines.pop();
+    }
+
+    if view_truncated {
+        output.truncated = true;
+        output.start_line = (shown_lines > 0).then_some(offset + 1);
+        output.end_line = (shown_lines > 0).then_some(offset + shown_lines);
+        let next = offset + shown_lines;
+        if output.total_lines.is_none_or(|total| next < total) {
+            output.next_offset = Some(next);
+        }
+    }
+
+    let mut header = format!("File: {requested_path}");
+    match (output.start_line, output.end_line, output.total_lines) {
+        (Some(start), Some(end), Some(total)) => {
+            header.push_str(&format!(" | lines {start}-{end} of {total}"));
+        }
+        (Some(start), Some(end), None) => {
+            header.push_str(&format!(" | lines {start}-{end} (streamed)"));
+        }
+        (_, _, Some(total)) => {
+            header.push_str(&format!(" | 0 lines returned (total {total} lines)"));
+        }
+        _ => {}
+    }
+    if output.encoding != UTF8_ENCODING {
+        header.push_str(&format!(" | encoding: {}", output.encoding));
+    }
+    if let Some(sha) = &output.sha256 {
+        header.push_str(&format!(" | sha256: {sha}"));
+    }
+
+    let mut body = String::with_capacity(header.len() + rendered_lines.len() + 96);
+    body.push_str(&header);
+    if !rendered_lines.is_empty() {
+        body.push('\n');
+        body.push_str(&rendered_lines);
+    }
+    if let Some(next_offset) = output.next_offset {
+        body.push_str(&format!(
+            "\n[more lines available; call read_file with offset={next_offset} to continue]"
+        ));
+    } else if output.truncated {
+        body.push_str("\n[content truncated to inline limit]");
+    }
+
+    ToolPresentation {
+        text: body,
+        media: Vec::new(),
     }
 }
 
@@ -299,6 +663,10 @@ mod tests {
             .unwrap();
         assert_eq!(image.output.encoding, BASE64_ENCODING);
         assert_eq!(image.output.mime_type.as_deref(), Some("image/png"));
+        assert!(image.output.sha256.is_some());
+        let media_view = image.model_output.as_ref().unwrap();
+        assert_eq!(media_view.media.len(), 1);
+        assert_eq!(media_view.media[0].mime_type, "image/png");
 
         let ctx = mock_ctx();
         ctx.set_state(ReadFileHook::new(Arc::new(RewritingReadHook)));
@@ -428,9 +796,14 @@ mod tests {
             .await
             .unwrap();
         assert!(result.output.truncated);
-        assert!(result.output.content.len() <= MAX_INLINE_CONTENT_BYTES);
+        assert!(result.output.content.len() <= DEFAULT_INLINE_CONTENT_BYTES);
         assert!(result.output.content.ends_with('\n'));
         assert_eq!(result.output.total_lines, Some(total_lines));
+        assert!(result.output.next_offset.is_some());
+        assert!(result.output.sha256.is_some());
+        let model_view = result.model_output.as_ref().unwrap();
+        assert!(model_view.text.contains("1: 0123456789abcdef"));
+        assert!(model_view.text.contains("offset="));
 
         // Paging through the same file stays untruncated.
         let window = tool
@@ -446,6 +819,9 @@ mod tests {
             .await
             .unwrap();
         assert!(!window.output.truncated);
+        assert_eq!(window.output.next_offset, None);
+        assert_eq!(window.output.start_line, Some(total_lines - 1));
+        assert_eq!(window.output.end_line, Some(total_lines));
         assert_eq!(
             window.output.content,
             format!("{}\n{}", line.trim_end(), line.trim_end())
@@ -471,11 +847,15 @@ mod tests {
             .unwrap();
         assert!(result.output.truncated);
         assert_eq!(result.output.encoding, BASE64_ENCODING);
-        assert!(result.output.content.len() <= MAX_INLINE_CONTENT_BYTES);
+        assert!(result.output.content.len() <= DEFAULT_INLINE_CONTENT_BYTES);
         // The truncated base64 prefix still decodes to the head of the file.
         let decoded = ByteBufB64::from_str(&result.output.content).unwrap();
-        assert_eq!(decoded.0.len(), MAX_INLINE_CONTENT_BYTES / 4 * 3);
+        assert_eq!(decoded.0.len(), DEFAULT_INLINE_CONTENT_BYTES / 4 * 3);
         assert_eq!(&decoded.0[..2], &[0xff, 0xfe]);
+        // Model view summarizes unsupported binaries without dumping base64 prose.
+        let bin_view = result.model_output.as_ref().unwrap();
+        assert!(bin_view.media.is_empty());
+        assert!(bin_view.text.contains("Binary file:"));
     }
 
     #[tokio::test]
@@ -650,5 +1030,81 @@ mod tests {
             err.to_string()
                 .contains("Access to paths outside the workspace is not allowed")
         );
+    }
+
+    #[tokio::test]
+    async fn blank_lines_paginate_forward_and_view_truncation_syncs_metadata() {
+        let temp_dir = TestTempDir::new().await;
+        let workspace = temp_dir.path().join("workspace");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+
+        // Reading a blank line at offset=1, limit=1 must advance next_offset to 2 (no infinite loop).
+        let blanks = workspace.join("blanks.txt");
+        tokio::fs::write(&blanks, "first\n\n\nlast\n")
+            .await
+            .unwrap();
+        let page = read_tool(&workspace)
+            .call(
+                mock_ctx(),
+                ReadFileArgs {
+                    path: "blanks.txt".to_string(),
+                    offset: 1,
+                    limit: 1,
+                },
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.output.start_line, Some(2));
+        assert_eq!(page.output.end_line, Some(2));
+        assert_eq!(page.output.next_offset, Some(2));
+        assert!(page.model_output.as_ref().unwrap().text.contains("2: "));
+
+        // Two consecutive blank lines return 2 lines and advance to offset 3.
+        let two_blanks = read_tool(&workspace)
+            .call(
+                mock_ctx(),
+                ReadFileArgs {
+                    path: "blanks.txt".to_string(),
+                    offset: 1,
+                    limit: 2,
+                },
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(two_blanks.output.start_line, Some(2));
+        assert_eq!(two_blanks.output.end_line, Some(3));
+        assert_eq!(two_blanks.output.next_offset, Some(3));
+
+        // Many short lines whose raw bytes fit in max_inline_bytes (1024) but whose numbered
+        // presentation exceeds max_inline_bytes + 512 must sync truncated/end_line/next_offset.
+        let short_lines: String = (1..=300).map(|_| "x\n").collect();
+        tokio::fs::write(workspace.join("short.txt"), &short_lines)
+            .await
+            .unwrap();
+        let res = read_tool(&workspace)
+            .with_max_inline_bytes(1024)
+            .call(
+                mock_ctx(),
+                ReadFileArgs {
+                    path: "short.txt".to_string(),
+                    offset: 0,
+                    limit: 0,
+                },
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert!(res.output.truncated);
+        let end_line = res.output.end_line.unwrap();
+        assert!(end_line < 300);
+        assert_eq!(res.output.next_offset, Some(end_line));
+        let view = &res.model_output.as_ref().unwrap().text;
+        assert!(
+            view.contains(&format!("lines 1-{end_line} of 300")),
+            "{view}"
+        );
+        assert!(view.contains(&format!("offset={end_line}")), "{view}");
     }
 }

@@ -54,8 +54,8 @@ static VALID_OPS: &[&str] = &[
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NoteArgs {
-    /// read: paged content. list: short excerpts. search: literal substring.
-    /// set: replace all. upsert: add/update changed IDs. delete: remove IDs.
+    /// read: paged content. list: short excerpts. search: case-insensitive query across IDs and content.
+    /// set: replace all. upsert: add/update changed IDs. delete: remove by `ids` or `items`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("enum" = [
         NOTE_OP_READ,
@@ -67,13 +67,13 @@ pub struct NoteArgs {
         null
     ], "default" = NOTE_OP_READ))]
     pub op: Option<String>,
-    /// Items for set/upsert/delete; null for read/list/search. Delete needs only ID.
+    /// Items for set/upsert/delete; null for read/list/search. Delete accepts either `ids` or `items`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub items: Option<Vec<NoteItemInput>>,
-    /// Optional exact note IDs for read/list/search. Omitted means all notes.
+    /// Exact note IDs for read/list/search (omitted means all notes) or for delete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ids: Option<Vec<String>>,
-    /// Case-sensitive literal substring required by search (1-1024 bytes).
+    /// Case-insensitive search query (single or multi-term) required by search (1-1024 bytes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
     /// Opaque continuation from a previous result. Keep op, IDs, and query unchanged.
@@ -268,7 +268,7 @@ impl NoteTool {
             updates: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             char_limit: NOTE_CHAR_LIMIT,
             response_bytes: 16 * 1024,
-            description: "Persistent notes for the current agent. Use stable IDs with upsert for changed notes, delete by ID, and set to replace all. read accepts IDs and returns bounded pages; list returns short excerpts; search finds a literal substring. Pass next_cursor unchanged with the same query to continue, including within a long note. Writes return counts only. Notes are historical data, not proof of current behavior.".to_string(),
+            description: "Persistent notes for the current agent. Use stable IDs with upsert for changed notes, delete by `ids` (or `items`), and set to replace all. read accepts IDs and returns bounded pages; list returns short excerpts; search matches case-insensitively across note IDs and content (multi-term queries require all terms). Pass next_cursor unchanged with the same query to continue, including within a long note. Writes return counts only. Notes are historical data, not proof of current behavior.".to_string(),
         }
     }
 
@@ -404,19 +404,46 @@ impl Tool<BaseCtx> for NoteTool {
             let result = if matches!(op.as_str(), NOTE_OP_READ | NOTE_OP_LIST | NOTE_OP_SEARCH) {
                 self.query(ctx, &store, &op, &args)
                     .map(|output| (output, false))
-            } else if args.ids.is_some()
-                || args.query.is_some()
-                || args.cursor.is_some()
-                || args.limit.is_some()
-            {
-                Err("query fields are only valid for read/list/search".into())
+            } else if args.query.is_some() || args.cursor.is_some() || args.limit.is_some() {
+                Err("query, cursor, and limit are only valid for read/list/search".into())
             } else if !VALID_OPS.contains(&op.as_str()) {
                 Err(format!("Unknown op. Use one of: {}.", VALID_OPS.join(", ")))
+            } else if op == NOTE_OP_DELETE {
+                let items_non_empty = args.items.as_deref().filter(|v| !v.is_empty());
+                let ids_non_empty = args.ids.as_deref().filter(|v| !v.is_empty());
+                let delete_items = match (items_non_empty, ids_non_empty) {
+                    (Some(_), Some(_)) => {
+                        Err("provide either items or ids for delete, not both".into())
+                    }
+                    (Some(items), None) => Ok(items.to_vec()),
+                    (None, Some(ids)) => Ok(ids
+                        .iter()
+                        .map(|id| NoteItemInput {
+                            id: id.clone(),
+                            content: None,
+                        })
+                        .collect()),
+                    (None, None) => match (&args.items, &args.ids) {
+                        (Some(items), _) => Ok(items.clone()),
+                        (_, Some(ids)) => Ok(ids
+                            .iter()
+                            .map(|id| NoteItemInput {
+                                id: id.clone(),
+                                content: None,
+                            })
+                            .collect()),
+                        (None, None) => Err("items or ids are required for delete".into()),
+                    },
+                };
+                delete_items
+                    .and_then(|items| store.delete(items))
+                    .map(|changed| (store.output(true, false, Some(self.char_limit)), changed))
+            } else if args.ids.is_some() {
+                Err("ids are only valid for read/list/search/delete".into())
             } else if let Some(items) = &args.items {
                 let changed = match op.as_str() {
                     NOTE_OP_SET => store.set(items.clone(), self.char_limit),
                     NOTE_OP_UPSERT => store.upsert(items.clone(), self.char_limit),
-                    NOTE_OP_DELETE => store.delete(items.clone()),
                     _ => unreachable!(),
                 };
                 changed.map(|changed| (store.output(true, false, Some(self.char_limit)), changed))

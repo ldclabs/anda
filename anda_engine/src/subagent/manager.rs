@@ -246,8 +246,7 @@ impl SubAgentManager {
                     },
                     "idle_timeout": {
                         "type": "integer",
-                        "minimum": 0,
-                        "description": "Optional idle timeout in seconds for this subagent's sessions. A session with no running background task ends after this much inactivity. Use 0 to keep the engine default; larger values are capped at the background-task wait ceiling. Tune it up for sessions you will revisit after gaps, down to reclaim idle workers sooner. For operation=list, use 0.",
+                        "description": "Optional non-negative idle timeout in seconds for this subagent's sessions. A session with no running background task ends after this much inactivity. Use 0 to keep the engine default; larger values are capped at the background-task wait ceiling. Tune it up for sessions you will revisit after gaps, down to reclaim idle workers sooner.",
                         "default": 0
                     },
                     "task": {
@@ -362,8 +361,7 @@ impl Agent<AgentCtx> for SubAgentManager {
         let prompt = serde_json::to_string(&SubAgentArgs {
             prompt: task,
             session,
-            model: String::new(),
-            effort: None,
+            ..Default::default()
         })?;
 
         match agent.run(ctx.child(&name, &name)?, prompt, resources).await {

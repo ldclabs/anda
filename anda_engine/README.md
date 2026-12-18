@@ -146,6 +146,14 @@ reference alongside the bytes so the attachment can be found later.
 `add_tools` offers more tool definitions mid-session without forgetting the
 tools the model discovered, unlike `set_tools`.
 
+`CompletionRunner` also applies a configurable per-tool output guard
+(`set_max_tool_output_bytes`, default `Some(128 KiB)`) that head+tail truncates
+oversized model-facing tool text while preserving `ToolPresentation.media` and
+leaving full host outputs intact in `ToolCall.result`. For long multi-step
+sessions, `set_stale_tool_output_pruning(Some(StaleToolOutputPruning::default()))`
+enables micro-compaction that folds large, older tool results in request
+history into compact placeholders before a full `handoff` is needed.
+
 Agent dependencies supplied by dynamic providers are verified after provider
 initialization during engine build. Exact `SA_` callable names can be used when
 requesting definitions.
@@ -234,25 +242,27 @@ Completion adapter behavior:
 
 The `extension` module provides reusable tools for common agent capabilities:
 
-- `fetch`: signed HTTP fetching and resource loading.
-- `fs`: workspace-scoped file read, write, search, and edit tools.
-- `shell`: native or sandboxed shell command execution.
-- `mcp`: MCP servers as runtime-discovered tool providers.
-- `note`: per-agent persistent notes with bounded ID reads, listings, and substring search.
-- `skill`: file-backed skills with bounded discovery, immutable catalog generations, stable identities, package resource reads, and optional delegated execution.
-- `todo`: validated session tasks with incremental updates and bounded recovery after handoff.
+- `fetch`: signed HTTP fetching with HTML-to-Markdown/text extraction, byte-offset pagination, and native image/audio media presentation.
+- `fs`: workspace-scoped file read, write, edit, path search (`search_file`), content search (`search_content`), and multi-file patch (`apply_patch`) tools.
+- `shell`: native or sandboxed shell command execution and interactive sessions with ANSI sanitization and head+tail previews.
+- `mcp`: MCP servers as runtime-discovered tool providers with head+tail presentation truncation and labeled untrusted remote hints.
+- `note`: per-agent persistent notes with bounded ID reads, listings, case-insensitive multi-term search, and `ids`-based deletion.
+- `skill`: file-backed skills with bounded discovery, multi-term search, immutable catalog generations, stable identities, package resource listings/reads, optional static catalog descriptions, and optional delegated execution.
+- `todo`: validated session tasks with `read`, `set`, `update`, and `delete` operations plus bounded recovery after handoff.
 
 Notes have an opt-in context index; task changes use existing typed hooks with an optional explanation. See [notes and tasks](../docs/note-todo.md) for pagination, limits, context lifecycle, and Rust API migration.
 
 Filesystem tools enforce configured workspace roots. A native shell's working directory alone does not confine the process: use an isolated host or opt into `NativeRuntime::with_sandbox`. Shell commands receive a restricted environment; only allowlisted host variables and explicitly configured keys are forwarded. Configured environment keys are normalized case-insensitively on Windows.
 
-Use `extension::workspace::coding_tools` for a coding agent: it registers `shell`, `shell_session`, and `apply_patch`, with no redundant read/search tools. `readonly_file_tools` registers only `read_file` and `search_file`; `file_tools` preserves the four filesystem tools for hosts without a shell. Existing tools remain available individually.
+Use `extension::workspace::coding_tools` for a coding agent: it registers `shell`, `shell_session`, and `apply_patch`, with no redundant read/search tools. `readonly_file_tools` registers `read_file`, `search_file`, and `search_content`; `file_tools` registers `read_file`, `edit_file`, `write_file`, `search_file`, and `search_content` for hosts without a shell. Existing tools remain available individually.
+
+All built-in strict extension tools strip numeric/length schema bounds unsupported by Anthropic strict mode during definition generation, so `strict: true` stays active across OpenAI, Anthropic, and Gemini without silent degradation. Built-in tools also emit concise, bounded `ToolPresentation` views (line-numbered text windows, native image/audio media, compact hunk diffs, ANSI-stripped shell previews, and conversation summaries) while keeping full typed outputs for hooks and host code.
 
 The coding bundle uses `ShellCommandTool` in place of the legacy `ShellTool` (both have the name `shell`; do not register both). Its `CommandArgs` supports a scoped `cwd`, a wait duration separate from the process deadline, and a combined stdout/stderr preview budget. Optional stdin and Unix PTYs require host opt-in through `SessionLimits`. Shell selection is host-controlled through `NativeShell`; login profiles are not enabled. Legacy `ExecArgs`, `ExecOutput`, custom `Executor` implementations, and `ShellTool` remain source-compatible. The new session methods on `Executor` default to unsupported.
 
 Before dispatching session tools, the host must install a `ShellSessionScope::new()` in parent context state. Reuse that capability only for the same conversation on subsequent turns. Sessions are also checked against the engine, verified caller, and agent; request metadata is not an authorization source. A session retains its launch runtime policy; changing runtime sandbox, shell, environment inheritance, log directory or session limits invalidates and cancels old sessions. No approval UI or persistent permission grants are implemented by the tool. Argument hooks are typed on the session tools' own types (`ShellCommandToolHook` and `ShellSessionToolHook`). An approval gate installed as `ShellToolHook` for the legacy tool keeps gating `shell` after the switch: its `before_tool_call` sees the legacy fields (`command`, `env_keys`, `background`) just before execution and its rewrites apply, and its `after_tool_call` sees the legacy part of the result. It does not gate `shell_session`, whose `write` needs host-enabled stdin. `ShellToolHook` and `DynToolJsonHook` also receive background events.
 
-Session execution defaults to a 10-second foreground wait (ending early only when the process exits), a 10-minute total runtime limit, a 32KiB combined output preview (minimum request 128 bytes), 1MiB capture per stream, and a 32MiB combined log quota. Host limits cap caller requests. Output preserves the beginning and tail; `omitted_bytes` distinguishes a non-complete preview, while `log_complete` separately describes raw-log completeness. The log keeps raw chunks in arrival order and labels each switch between stdout and stderr. `shell_session` provides poll, write, close_stdin, stop, list, and bounded log reads by byte offset. PTYs combine both streams, and close_stdin is only supported for pipes. A write timeout or cancellation can leave a partially sent input; callers must not blindly retry it.
+Session execution defaults to a 20-second foreground wait (capped by `SessionLimits::max_yield_time`, default 60s; ending early only when the process exits), a 10-minute total runtime limit, a 32KiB combined output preview (25% head / 75% tail aligned on line boundaries, minimum request 128 bytes), 1MiB capture per stream, and a 32MiB combined log quota. Host limits cap caller requests. Output preserves the beginning and tail; `omitted_bytes` distinguishes a non-complete preview, while `log_complete` separately describes raw-log completeness. The log keeps raw chunks in arrival order and labels each switch between stdout and stderr. `shell_session` provides poll (default 5s wait), write, close_stdin, stop, list (with command preview, cwd, elapsed time, and exit code), and bounded log reads by byte offset, `tail`, or case-insensitive `query` filter. Disabled `stdin`/`tty` parameters are pruned from the `shell` tool schema. PTYs combine both streams, and close_stdin is only supported for pipes. A write timeout or cancellation can leave a partially sent input; callers must not blindly retry it.
 
 The default registry retains at most 64 sessions and refuses new launches when all slots are active. Completed sessions expire after five minutes or are evicted to admit a new command; expiration cleanup is lazy on the next session operation. Logs are deleted when their session is released. Dropping the runtime cancels retained sessions, so run a call in a directory the host authorized separately on `NativeRuntime::for_workspace`, which shares the runtime's sessions and policy, rather than on a new runtime. On Windows, session processes start without a console window. Request cancellation also propagates to its processes. On Unix, when the launched shell exits, the session terminates descendants still in its process group. Use `background: true` to keep a supervised command running instead of appending `&`. Legacy shell raw-output files retain their previous caller-managed cleanup behavior, and legacy background commands retain their existing lifecycle; use the session bundle when total runtime limits and polling are required.
 
@@ -279,16 +289,20 @@ To expose skills declaring `execution: subagent`, additionally insert the same
 `Arc<SkillManager>` into `engine.sub_agents_manager()`; inline remains the default.
 
 - `skills_list({"query":null,"cursor":null})` returns at most 20 compact identities
-  per page. Pass `next_cursor` back until it is null. Queries search names and
-  descriptions; an exact name or ID also finds explicit-only skills.
+  per page. Pass `next_cursor` back until it is null. Queries match whitespace-separated
+  terms across names and descriptions; an exact name or ID also finds explicit-only skills.
 - `skills_read({"skill":"my-skill","resource":null,"cursor":null})` reads
-  `SKILL.md`. Use an ID from the list to distinguish duplicate names. Set
+  `SKILL.md` (returning `total_bytes` and, on page 0, a bounded list of bundled
+  non-hidden package `resources`). Use an ID from the list to distinguish duplicate names. Set
   `resource` to a package-relative text path such as `references/guide.md`.
   Read every page of an instruction document before acting on it. Changed content,
   package metadata, or resource identity invalidates a continuation; restart without
   a cursor. Reads revalidate current admission even when a cursor is supplied.
 - `skills_manager` returns an error directing the model to `skills_read` when the
   complete JSON response would exceed the budget. It never returns partial instructions.
+  Call `SkillManager::with_embed_catalog_in_description(false)` when you want
+  `skills_manager`'s tool definition to stay static across skill reloads for
+  prompt-prefix cache stability.
 
 `catalog()` returns immutable host metadata, a generation and structured diagnostics.
 Generation is unchanged by an identical reload. `reload()` / `load()` rescan membership;

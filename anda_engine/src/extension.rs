@@ -51,8 +51,12 @@
 //! errors (`fetch`, `skills_manager`) describe genuinely different
 //! conditions, and folding them into one field would lose that meaning.
 
-use anda_core::{BoxError, FunctionDefinition, StateFeatures, ToolOutput, gen_schema_for};
+use anda_core::{
+    BoxError, ByteBufB64, FunctionDefinition, Json, StateFeatures, ToolMedia, ToolOutput,
+    ToolPresentation, gen_schema_for,
+};
 use schemars::JsonSchema;
+use serde::{Deserialize, Deserializer};
 use std::future::Future;
 
 use crate::{
@@ -69,19 +73,139 @@ pub mod skill;
 pub mod todo;
 pub mod workspace;
 
+/// Maximum decoded binary bytes embedded as inline model media in a built-in tool response.
+pub(crate) const MAX_INLINE_MEDIA_BYTES: usize = 5 * 1024 * 1024;
+
 /// Builds a strict [`FunctionDefinition`] from a typed argument schema.
 ///
 /// The parameter schema is derived from `A` via [`gen_schema_for`], so the
 /// argument struct (doc comments, `#[schemars(...)]` attributes) is the single
-/// source of truth for the wire schema. Tools whose schema has
-/// instance-dependent parts mutate `parameters` on the returned definition.
+/// source of truth for the wire schema. Pure range/length keywords that strict
+/// providers such as Anthropic reject (`minimum`, `maximum`, `minLength`, etc.)
+/// are stripped from schema nodes (runtime validation enforces them instead),
+/// keeping built-in tools eligible for strict constrained decoding everywhere.
+/// Tools whose schema has instance-dependent parts mutate `parameters` on the
+/// returned definition.
 pub fn tool_definition<A: JsonSchema>(name: String, description: String) -> FunctionDefinition {
+    let mut parameters = gen_schema_for::<A>();
+    strip_strict_unsupported_bounds(&mut parameters);
     FunctionDefinition {
         name,
         description,
-        parameters: gen_schema_for::<A>(),
+        parameters,
         strict: Some(true),
     }
+}
+
+/// Removes schema bounds rejected by strict structured-output/tool decoders
+/// (for example `minimum: 0` emitted by `schemars` for unsigned Rust integers).
+/// Literal `default`, `const`, and `enum` payloads are never modified.
+pub(crate) fn strip_strict_unsupported_bounds(schema: &mut Json) {
+    let Some(map) = schema.as_object_mut() else {
+        return;
+    };
+
+    for key in [
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        "minLength",
+        "maxLength",
+        "maxItems",
+        "uniqueItems",
+        "contains",
+        "minContains",
+        "maxContains",
+    ] {
+        map.remove(key);
+    }
+    if map
+        .get("minItems")
+        .is_some_and(|value| !matches!(value.as_u64(), Some(0 | 1)))
+    {
+        map.remove("minItems");
+    }
+
+    for key in ["properties", "$defs", "definitions", "patternProperties"] {
+        if let Some(Json::Object(children)) = map.get_mut(key) {
+            for child in children.values_mut() {
+                strip_strict_unsupported_bounds(child);
+            }
+        }
+    }
+    for key in ["items", "additionalProperties", "not", "if", "then", "else"] {
+        if let Some(child) = map.get_mut(key)
+            && child.is_object()
+        {
+            strip_strict_unsupported_bounds(child);
+        }
+    }
+    for key in ["allOf", "anyOf", "oneOf", "prefixItems"] {
+        if let Some(Json::Array(children)) = map.get_mut(key) {
+            for child in children {
+                strip_strict_unsupported_bounds(child);
+            }
+        }
+    }
+}
+
+/// Returns whether `mime` is a bounded inline image or audio type supported by
+/// provider adapters inside [`ToolPresentation::media`].
+pub(crate) fn is_supported_inline_media_mime(mime: &str) -> bool {
+    let normalized = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    normalized.len() <= 128
+        && (matches!(
+            normalized.as_str(),
+            "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+        ) || normalized.starts_with("audio/"))
+}
+
+/// Builds a [`ToolPresentation`] carrying inline media when `mime_type` and
+/// `bytes` fit within provider media support and [`MAX_INLINE_MEDIA_BYTES`].
+pub(crate) fn inline_media_presentation(
+    text: String,
+    mime_type: &str,
+    bytes: Vec<u8>,
+) -> Option<ToolPresentation> {
+    if bytes.is_empty()
+        || bytes.len() > MAX_INLINE_MEDIA_BYTES
+        || !is_supported_inline_media_mime(mime_type)
+    {
+        return None;
+    }
+    let normalized_mime = mime_type
+        .split(';')
+        .next()
+        .unwrap_or(mime_type)
+        .trim()
+        .to_ascii_lowercase();
+    Some(ToolPresentation {
+        text,
+        media: vec![ToolMedia {
+            mime_type: normalized_mime,
+            data: ByteBufB64(bytes),
+        }],
+    })
+}
+
+/// Deserializes `null` as `T::default()` alongside normal values.
+///
+/// Strict schemas mark optional fields as nullable (`["string", "null"]`, etc.)
+/// so models can pass `null` instead of dummy empty values; this helper keeps
+/// typed Rust fields ergonomic without breaking existing struct definitions.
+pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// Runs a tool body under the shared tool-call protocol.
@@ -125,7 +249,7 @@ mod tests {
     use crate::engine::EngineBuilder;
     use crate::extension::{
         fetch::FetchWebResourcesTool,
-        fs::{EditFileTool, ReadFileTool, SearchFileTool, WriteFileTool},
+        fs::{EditFileTool, ReadFileTool, SearchContentTool, SearchFileTool, WriteFileTool},
         note::NoteTool,
         shell::{ExecArgs, ExecOutput, Executor, ShellTool},
         skill::{SkillManager, SkillsListTool, SkillsReadTool},
@@ -172,6 +296,7 @@ mod tests {
             EditFileTool::new(dir.clone()).definition(),
             WriteFileTool::new(dir.clone()).definition(),
             SearchFileTool::new(dir.clone()).definition(),
+            SearchContentTool::new(dir.clone()).definition(),
             fs::ApplyPatchTool::new(dir.clone()).definition(),
             shell::ShellCommandTool::new(
                 Arc::new(StubRuntime {
@@ -228,7 +353,7 @@ mod tests {
     #[test]
     fn extension_tool_definitions_are_strict_and_union_free() {
         let definitions = extension_tool_definitions();
-        assert_eq!(definitions.len(), 14);
+        assert_eq!(definitions.len(), 15);
 
         for definition in definitions {
             let tool = &definition.name;
@@ -264,6 +389,115 @@ mod tests {
             );
 
             assert_union_free(tool, &definition.parameters);
+
+            // Every built-in strict extension tool must also pass Anthropic's
+            // strict schema normalization without silently degrading `strict`.
+            let mut anthropic_schema = definition.parameters.clone();
+            crate::model::anthropic::normalize_output_schema(&mut anthropic_schema).unwrap_or_else(
+                |err| panic!("tool {tool}: rejected by Anthropic strict mode: {err}"),
+            );
+        }
+
+        // Verify all additional built-in strict agents/tools (discovery, compaction, subagent)
+        // also satisfy union-free Anthropic strict normalization.
+        use crate::context::{ToolsGroups, ToolsSearch, ToolsSelect};
+        use crate::subagent::{SubAgent, SubAgentManager};
+        use anda_core::Agent;
+        let extra_strict_defs = vec![
+            ToolsSearch::new().definition(),
+            ToolsSelect::new().definition(),
+            ToolsGroups::new().definition(),
+            crate::context::SelfCompaction::default().definition(),
+            SubAgent {
+                name: "helper".into(),
+                description: "Helper".into(),
+                instructions: "Help.".into(),
+                ..Default::default()
+            }
+            .definition(),
+            SubAgentManager::default().definition(),
+            tool_definition::<crate::memory::GetResourceContentArgs>(
+                crate::memory::GetResourceContentTool::NAME.into(),
+                "Get resource".into(),
+            ),
+            tool_definition::<crate::memory::ListConversationsArgs>(
+                crate::memory::ListConversationsTool::NAME.into(),
+                "List conversations".into(),
+            ),
+            tool_definition::<crate::memory::SearchConversationsArgs>(
+                crate::memory::SearchConversationsTool::NAME.into(),
+                "Search conversations".into(),
+            ),
+        ];
+        for def in extra_strict_defs {
+            assert_eq!(def.strict, Some(true), "extra strict def {}", def.name);
+            assert_union_free(&def.name, &def.parameters);
+            let mut schema = def.parameters.clone();
+            crate::model::anthropic::normalize_output_schema(&mut schema).unwrap_or_else(|err| {
+                panic!("def {}: rejected by Anthropic strict: {err}", def.name)
+            });
+        }
+
+        // Common upfront agent tool bundles must stay within Anthropic's request-wide
+        // strict caps (<=20 tools, <=24 optional params, <=16 union parameters) so no
+        // tool in the bundle silently loses strict constrained decoding.
+        let dir = std::env::temp_dir();
+        let stub = Arc::new(StubRuntime {
+            workspace: dir.clone(),
+        });
+        let bundles: [(&str, Vec<FunctionDefinition>); 3] = [
+            (
+                "coding_tools + todo + fetch + discovery",
+                vec![
+                    fs::ApplyPatchTool::new(dir.clone()).definition(),
+                    shell::ShellCommandTool::new(stub.clone(), vec![]).definition(),
+                    shell::ShellSessionTool::new(stub).definition(),
+                    TodoTool::new().definition(),
+                    FetchWebResourcesTool::new().definition(),
+                    ToolsGroups::new().definition(),
+                    ToolsSearch::new().definition(),
+                    ToolsSelect::new().definition(),
+                ],
+            ),
+            (
+                "file_tools + todo + note + fetch",
+                vec![
+                    ReadFileTool::new(dir.clone()).definition(),
+                    SearchFileTool::new(dir.clone()).definition(),
+                    SearchContentTool::new(dir.clone()).definition(),
+                    EditFileTool::new(dir.clone()).definition(),
+                    WriteFileTool::new(dir.clone()).definition(),
+                    TodoTool::new().definition(),
+                    NoteTool::new().definition(),
+                    FetchWebResourcesTool::new().definition(),
+                ],
+            ),
+            (
+                "file_tools + skills_list + skills_read + subagents",
+                vec![
+                    ReadFileTool::new(dir.clone()).definition(),
+                    SearchFileTool::new(dir.clone()).definition(),
+                    SearchContentTool::new(dir.clone()).definition(),
+                    EditFileTool::new(dir.clone()).definition(),
+                    WriteFileTool::new(dir.clone()).definition(),
+                    SkillsListTool::new(Arc::new(SkillManager::new(dir.clone()))).definition(),
+                    SkillsReadTool::new(Arc::new(SkillManager::new(dir))).definition(),
+                    SubAgentManager::default().definition(),
+                ],
+            ),
+        ];
+        for (label, defs) in bundles {
+            let mut total = crate::model::anthropic::StrictCost::default();
+            for def in defs {
+                let mut schema = def.parameters.clone();
+                let cost = crate::model::anthropic::normalize_output_schema(&mut schema)
+                    .unwrap_or_else(|err| panic!("bundle {label}, tool {}: {err}", def.name));
+                total = total.plus(cost);
+            }
+            assert!(
+                total.within_caps(),
+                "bundle `{label}` exceeded Anthropic strict request caps"
+            );
         }
     }
 
@@ -273,7 +507,7 @@ mod tests {
         assert_eq!(todo["properties"]["op"]["type"], json!(["string", "null"]));
         assert_eq!(
             todo["properties"]["op"]["enum"],
-            json!(["read", "set", "update", null])
+            json!(["read", "set", "update", "delete", null])
         );
         assert_eq!(todo["properties"]["op"]["default"], json!("read"));
         assert_eq!(

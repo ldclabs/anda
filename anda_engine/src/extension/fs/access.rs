@@ -9,6 +9,13 @@ use std::{
 };
 
 pub(super) async fn open_read(path: &Path) -> Result<(tokio::fs::File, Metadata), BoxError> {
+    open_read_with_limit(path, MAX_FILE_SIZE_BYTES).await
+}
+
+pub(super) async fn open_read_with_limit(
+    path: &Path,
+    max_size: u64,
+) -> Result<(tokio::fs::File, Metadata), BoxError> {
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || {
         let file = platform::open_read(&path)?;
@@ -18,7 +25,7 @@ pub(super) async fn open_read(path: &Path) -> Result<(tokio::fs::File, Metadata)
             &path,
             "Access to multiply-linked files is not allowed",
         )?;
-        ensure_file_size_within_limit(&metadata, &path, MAX_FILE_SIZE_BYTES)?;
+        ensure_file_size_within_limit(&metadata, &path, max_size)?;
         Ok((tokio::fs::File::from_std(file), metadata))
     })
     .await?

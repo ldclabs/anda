@@ -740,3 +740,36 @@ fn native_diagnostic_paths_serialize_even_when_they_are_not_utf8() {
             .starts_with("bad-")
     );
 }
+
+#[tokio::test]
+async fn skills_list_supports_multi_term_queries_and_read_lists_package_resources() {
+    let root = Root::new();
+    let skill_dir = root.0.join("pdf-processing");
+    fs::create_dir_all(skill_dir.join("references")).unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: pdf-processing\ndescription: Extract text and tables from PDF documents.\n---\nUse references/guide.md.\n",
+    )
+    .unwrap();
+    fs::write(skill_dir.join("references/guide.md"), "# Guide\n").unwrap();
+    fs::write(skill_dir.join(".hidden"), "ignored").unwrap();
+
+    let manager =
+        Arc::new(SkillManager::new(root.0.clone()).with_embed_catalog_in_description(false));
+    manager.load().await.unwrap();
+
+    // Static description omits dynamic catalog when disabled.
+    assert!(!manager.description().contains("Loaded skills"));
+
+    // Multi-term query spans name and description regardless of word order or case.
+    let matched = list(&manager, Some("PDF tables"), None).await.unwrap();
+    assert_eq!(matched.skills.len(), 1);
+    assert_eq!(matched.skills[0].name, "pdf-processing");
+
+    // Reading SKILL.md page 0 exposes total_bytes and bundled non-hidden resources.
+    let page = read(&manager, "pdf-processing", "SKILL.md", None)
+        .await
+        .unwrap();
+    assert_eq!(page.total_bytes, page.content.len());
+    assert_eq!(page.resources, vec!["references/guide.md".to_string()]);
+}

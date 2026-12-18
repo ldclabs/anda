@@ -24,27 +24,42 @@
 //! # }
 //! ```
 
-use anda_core::{BoxError, FunctionDefinition, HttpFeatures, Resource, Tool, ToolOutput};
+use anda_core::{
+    BoxError, FunctionDefinition, HttpFeatures, Resource, Tool, ToolOutput, ToolPresentation,
+};
 use encoding_rs::Encoding;
 use futures_util::StreamExt;
-use http::header;
+use http::{StatusCode, header};
 use ic_auth_types::ByteBufB64;
 use mime::Mime;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
+mod html;
+
 use crate::{
     context::BaseCtx,
-    extension::{hooked_call, tool_definition},
+    extension::{
+        deserialize_null_default, hooked_call, inline_media_presentation, tool_definition,
+    },
     hook::DynToolHook,
 };
 
 /// Maximum response body size accepted by [`FetchWebResourcesTool::fetch`].
 ///
-/// Fetched content is buffered in memory and usually ends up in model context,
-/// so anything larger is rejected instead of exhausting engine memory.
+/// Fetched content is buffered in memory, so anything larger is rejected
+/// instead of exhausting engine memory. Model-facing tool responses are
+/// additionally capped by [`DEFAULT_FETCH_INLINE_BYTES`] / `max_bytes`.
 pub const MAX_FETCH_BODY_SIZE: usize = 20 * 1024 * 1024; // 20 MB
+
+/// Default inline text budget returned to the model by [`FetchWebResourcesTool`].
+pub const DEFAULT_FETCH_INLINE_BYTES: usize = 32 * 1024;
+
+/// Maximum configurable inline text budget for [`FetchWebResourcesTool`].
+pub const MAX_FETCH_INLINE_BYTES: usize = 256 * 1024;
+
+const MAX_ERROR_BODY_PREVIEW_BYTES: usize = 2048;
 
 /// Validates that `url` targets a public host before a model-controlled fetch.
 ///
@@ -120,11 +135,21 @@ fn is_non_public_ip(ip: &IpAddr) -> bool {
     }
 }
 
-/// Arguments for fetching resources from a URL
+/// Arguments for fetching resources from a URL.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 pub struct FetchWebResourcesArgs {
-    /// The URL to fetch resources from
+    /// The public HTTP(S) URL to fetch.
     pub url: String,
+    /// Output format for HTML pages: `"markdown"` (default for HTML, strips scripts/styles/boilerplate), `"text"` (plain text), or `"raw"` (unmodified decoded body). Non-HTML text/JSON is always returned decoded as-is.
+    #[serde(default)]
+    #[schemars(extend("enum" = ["markdown", "text", "raw", null]))]
+    pub format: Option<String>,
+    /// Zero-based byte offset into the extracted text for paging through truncated responses (default: 0).
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub offset: usize,
+    /// Maximum inline text bytes to return (default: 32768, clamped to 1024..=262144).
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
 }
 
 /// Typed hook for fetch tool calls.
@@ -132,47 +157,66 @@ pub type FetchToolHook = DynToolHook<FetchWebResourcesArgs, String>;
 
 /// Fetch Resources Tool implementation
 ///
-/// Provides functionality to fetch content from web URLs and return it as a string.
-/// If the content is not valid UTF-8, it will be base64-url encoded.
-///
-/// # Content Handling
-/// - UTF-8 text content is returned as-is
-/// - Binary content is automatically base64-url encoded
-/// - Supports various content types including HTML, JSON, and binary data
-///
-/// # HTTP Features
-/// - Uses GET method for all requests
-/// - Sets appropriate Accept headers for broad compatibility
-/// - Handles HTTP status codes and error responses
-#[derive(Debug, Clone, Default)]
-pub struct FetchWebResourcesTool;
+/// Fetches public HTTP(S) resources with bounded, agent-friendly output:
+/// - HTML pages are converted to clean Markdown by default (`format: "markdown" | "text" | "raw"`)
+/// - Text output is capped to an inline byte budget (default 32 KiB) and pageable via `offset`
+/// - Supported images and audio are returned as native [`ToolPresentation`] media
+/// - Unsupported binary payloads return concise metadata instead of dumping base64 prose
+/// - Non-2xx responses include status, `Retry-After` (when present), and a bounded error preview
+#[derive(Debug, Clone)]
+pub struct FetchWebResourcesTool {
+    max_inline_bytes: usize,
+    description: String,
+}
+
+impl Default for FetchWebResourcesTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl FetchWebResourcesTool {
     /// Function name used when registering the fetch tool.
     pub const NAME: &'static str = "fetch_web_resources";
 
-    /// Creates a new FetchWebResourcesTool instance
+    /// Creates a new FetchWebResourcesTool instance with the default 32 KiB inline budget.
     pub fn new() -> Self {
-        Self
+        Self {
+            max_inline_bytes: DEFAULT_FETCH_INLINE_BYTES,
+            description: format!(
+                "Fetch a public URL over HTTP(S) with GET. Hosts resolving to loopback, private, link-local, or non-public addresses are rejected. HTML pages are cleaned and converted to Markdown by default (set `format` to `text` or `raw` if needed). Inline text output is capped (default {} KiB, max {} KiB) and pageable with `offset`. Supported images and audio are returned as inline media; other binaries return metadata instead of raw base64. Bodies over 20 MB are rejected.",
+                DEFAULT_FETCH_INLINE_BYTES / 1024,
+                MAX_FETCH_INLINE_BYTES / 1024
+            ),
+        }
     }
 
-    /// Fetches content from the specified URL
+    /// Overrides the default inline text budget (clamped to `1 KiB..=256 KiB`).
+    pub fn with_max_inline_bytes(mut self, bytes: usize) -> Self {
+        self.max_inline_bytes = bytes.clamp(1024, MAX_FETCH_INLINE_BYTES);
+        self
+    }
+
+    /// Overrides the model-facing tool description.
+    pub fn with_description(mut self, description: String) -> Self {
+        self.description = description;
+        self
+    }
+
+    /// Fetches content from the specified URL, returning status, final URL, headers, and raw bytes.
     ///
-    /// # Arguments
-    /// * `ctx` - HTTP context for making requests
-    /// * `url` - The URL to fetch content from
-    ///
-    /// # Returns
-    /// Response headers and raw bytes of the fetched content or an error
-    pub async fn fetch(
+    /// When `validate_redirects` is true, if the final response URL differs from `url` it is
+    /// re-validated with [`validate_public_url`] before reading either an error or success body.
+    async fn fetch_detailed(
         ctx: &impl HttpFeatures,
         url: &str,
-    ) -> Result<(header::HeaderMap, Vec<u8>), BoxError> {
+        validate_redirects: bool,
+    ) -> Result<(StatusCode, String, header::HeaderMap, Vec<u8>), BoxError> {
         let mut headers = header::HeaderMap::new();
 
         headers.insert(
             header::ACCEPT,
-            "application/json, text/*, */*;q=0.9"
+            "text/markdown, application/json, text/plain, text/html;q=0.9, */*;q=0.8"
                 .parse()
                 .expect("invalid header value"),
         );
@@ -181,10 +225,44 @@ impl FetchWebResourcesTool {
             .https_call(url, http::Method::GET, Some(headers), None)
             .await?;
 
-        if !response.status().is_success() {
-            return Err(format!("Fetch failed with status: {}", response.status()).into());
-        }
+        let status = response.status();
+        let final_url = response.url().to_string();
         let headers = response.headers().clone();
+
+        if validate_redirects && !final_url.is_empty() && final_url != url {
+            validate_public_url(&final_url).await?;
+        }
+
+        if !status.is_success() {
+            let retry_after = headers
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| format!(" (Retry-After: {v})"))
+                .unwrap_or_default();
+            let mut err_body = Vec::new();
+            let mut stream = response.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                if let Ok(chunk) = chunk {
+                    let take = chunk
+                        .len()
+                        .min(MAX_ERROR_BODY_PREVIEW_BYTES.saturating_sub(err_body.len()));
+                    err_body.extend_from_slice(&chunk[..take]);
+                    if err_body.len() >= MAX_ERROR_BODY_PREVIEW_BYTES {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let body_hint = String::from_utf8_lossy(&err_body).trim().to_string();
+            let detail = if body_hint.is_empty() {
+                String::new()
+            } else {
+                format!(": {body_hint}")
+            };
+            return Err(format!("Fetch failed with status: {status}{retry_after}{detail}").into());
+        }
+
         if let Some(content_length) = response.content_length()
             && content_length > MAX_FETCH_BODY_SIZE as u64
         {
@@ -209,7 +287,38 @@ impl FetchWebResourcesTool {
             body.extend_from_slice(&chunk);
         }
 
+        Ok((status, final_url, headers, body))
+    }
+
+    /// Fetches content from the specified URL
+    ///
+    /// # Arguments
+    /// * `ctx` - HTTP context for making requests
+    /// * `url` - The URL to fetch content from
+    ///
+    /// # Returns
+    /// Response headers and raw bytes of the fetched content or an error
+    pub async fn fetch(
+        ctx: &impl HttpFeatures,
+        url: &str,
+    ) -> Result<(header::HeaderMap, Vec<u8>), BoxError> {
+        let (_, _, headers, body) = Self::fetch_detailed(ctx, url, false).await?;
         Ok((headers, body))
+    }
+
+    /// Fetches a model-supplied public URL as bytes after validating both the initial
+    /// target and the final redirected URL against non-public addresses.
+    pub(crate) async fn fetch_public_bytes(
+        ctx: &impl HttpFeatures,
+        url: &str,
+    ) -> Result<(header::HeaderMap, ByteBufB64), BoxError> {
+        validate_public_url(url).await?;
+        let (_, _, headers, body) = Self::fetch_detailed(ctx, url, true).await?;
+        let buf = match Self::decode_text(&headers, &body) {
+            Some(text) => ByteBufB64(text.into_bytes()),
+            None => ByteBufB64(body),
+        };
+        Ok((headers, buf))
     }
 
     /// Fetches content from the specified URL and returns it as text (base64-url encoded if not UTF-8)
@@ -289,22 +398,14 @@ impl Tool<BaseCtx> for FetchWebResourcesTool {
     }
 
     fn description(&self) -> String {
-        "Fetch a public URL with GET and return the response body. Hosts that resolve to loopback, private, link-local, or other non-public addresses are rejected, and a non-2xx status is an error. The body is returned as-is (HTML is not converted or summarized) after charset decoding; content that is not text comes back base64url-encoded. Bodies over 20 MB are rejected.".to_string()
+        self.description.clone()
     }
 
     fn definition(&self) -> FunctionDefinition {
         tool_definition::<Self::Args>(self.name(), self.description())
     }
 
-    /// Executes the fetch operation
-    ///
-    /// # Arguments
-    /// * `ctx` - Base context
-    /// * `args` - Fetch arguments containing the URL
-    /// * `_resources` - Unused resources parameter
-    ///
-    /// # Returns
-    /// String content (UTF-8 or base64-url encoded) or an error
+    /// Executes the fetch operation with bounded, model-friendly formatting.
     async fn call(
         &self,
         ctx: BaseCtx,
@@ -312,15 +413,198 @@ impl Tool<BaseCtx> for FetchWebResourcesTool {
         _resources: Vec<Resource>,
     ) -> Result<ToolOutput<Self::Output>, BoxError> {
         let ctx = &ctx;
+        let default_budget = self.max_inline_bytes;
         hooked_call(ctx, args, |args| async move {
             // The URL here is model-controlled, so reject internal/metadata targets
             // before fetching.
             validate_public_url(&args.url).await?;
-            let text = FetchWebResourcesTool::fetch_as_text(ctx, &args.url).await?;
-            Ok(ToolOutput::new(text))
+            let format = args
+                .format
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "markdown".to_string());
+            if !matches!(format.as_str(), "markdown" | "text" | "raw") {
+                return Err(format!(
+                    "Unsupported fetch format {format:?}; use \"markdown\", \"text\", or \"raw\""
+                )
+                .into());
+            }
+
+            let budget = args
+                .max_bytes
+                .unwrap_or(default_budget)
+                .clamp(1024, MAX_FETCH_INLINE_BYTES);
+            let (status, final_url, headers, body) =
+                FetchWebResourcesTool::fetch_detailed(ctx, &args.url, true).await?;
+            format_fetch_output(&args, &format, status, &final_url, &headers, body, budget)
         })
         .await
     }
+}
+
+fn format_fetch_output(
+    args: &FetchWebResourcesArgs,
+    format: &str,
+    status: StatusCode,
+    final_url: &str,
+    headers: &header::HeaderMap,
+    body: Vec<u8>,
+    budget: usize,
+) -> Result<ToolOutput<String>, BoxError> {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.split(';').next().unwrap_or(v).trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+        .or_else(|| infer2::get(&body).map(|k| k.mime_type().to_string()));
+    let mime_str = content_type
+        .as_deref()
+        .unwrap_or("application/octet-stream");
+    let total_raw_bytes = body.len();
+
+    // Check if response is an inline-displayable image or audio payload.
+    if let Some(media_view) = inline_media_presentation(
+        format_fetch_header(
+            &args.url,
+            final_url,
+            status,
+            mime_str,
+            total_raw_bytes,
+            None,
+        ),
+        mime_str,
+        body.clone(),
+    ) {
+        let text_summary = media_view.text.clone();
+        return Ok(ToolOutput {
+            model_output: Some(media_view),
+            ..ToolOutput::new(text_summary)
+        });
+    }
+
+    // Decode text using charset header or UTF-8 (rejecting NUL-bearing binaries).
+    let decoded_text = match FetchWebResourcesTool::decode_text(headers, &body) {
+        Some(text) if !text.contains('\0') => Some(text),
+        _ => String::from_utf8(body.clone())
+            .ok()
+            .filter(|text| !text.contains('\0')),
+    };
+
+    let Some(raw_text) = decoded_text else {
+        let summary = format!(
+            "{}\nBinary response ({} bytes, mime: {mime_str}); raw binary bytes are omitted from model output.",
+            format_fetch_header(
+                &args.url,
+                final_url,
+                status,
+                mime_str,
+                total_raw_bytes,
+                None
+            ),
+            total_raw_bytes
+        );
+        return Ok(ToolOutput {
+            model_output: Some(ToolPresentation {
+                text: summary.clone(),
+                media: Vec::new(),
+            }),
+            ..ToolOutput::new(summary)
+        });
+    };
+
+    let is_html = matches!(mime_str, "text/html" | "application/xhtml+xml")
+        || (content_type.is_none() && looks_like_html(&raw_text));
+    let processed = if is_html && format != "raw" {
+        html::extract_html(&raw_text, format == "markdown")
+    } else {
+        raw_text
+    };
+
+    let total_bytes = processed.len();
+    let start = args.offset.min(total_bytes);
+    let start = floor_char_boundary(&processed, start);
+    let slice = &processed[start..];
+    let (chunk, next_offset) = if slice.len() <= budget {
+        (slice, None)
+    } else {
+        let mut end = crate::grapheme_safe_cutoff(slice, budget);
+        if end == 0 {
+            end = slice.chars().next().map_or(0, char::len_utf8);
+        }
+        if let Some(nl) = slice[..end].rfind('\n')
+            && nl > end / 2
+        {
+            end = nl + 1;
+        }
+        (&slice[..end], Some(start + end))
+    };
+
+    let header = format_fetch_header(
+        &args.url,
+        final_url,
+        status,
+        mime_str,
+        total_bytes,
+        Some((start, start + chunk.len())),
+    );
+    let mut presentation_text = if chunk.is_empty() {
+        format!("{header}\n(empty)")
+    } else {
+        format!("{header}\n{chunk}")
+    };
+    if let Some(next) = next_offset {
+        presentation_text.push_str(&format!(
+            "\n[response truncated at {next} of {total_bytes} bytes; call fetch_web_resources with offset={next} to continue]"
+        ));
+    }
+
+    Ok(ToolOutput {
+        model_output: Some(ToolPresentation {
+            text: presentation_text,
+            media: Vec::new(),
+        }),
+        ..ToolOutput::new(chunk.to_string())
+    })
+}
+
+fn looks_like_html(text: &str) -> bool {
+    let head = text.trim_start().as_bytes();
+    (head.len() >= 14 && head[..14].eq_ignore_ascii_case(b"<!doctype html"))
+        || (head.len() >= 5 && head[..5].eq_ignore_ascii_case(b"<html"))
+}
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn format_fetch_header(
+    url: &str,
+    final_url: &str,
+    status: StatusCode,
+    mime: &str,
+    total_bytes: usize,
+    range: Option<(usize, usize)>,
+) -> String {
+    let mut parts = vec![
+        format!("status={}", status.as_u16()),
+        format!("type={mime}"),
+    ];
+    if let Some((start, end)) = range {
+        parts.push(format!("bytes={start}-{end}/{total_bytes}"));
+    } else {
+        parts.push(format!("bytes={total_bytes}"));
+    }
+    if !final_url.is_empty() && final_url != url {
+        parts.push(format!("final_url={final_url}"));
+    } else {
+        parts.push(format!("url={url}"));
+    }
+    format!("[{}]", parts.join(" | "))
 }
 
 #[cfg(test)]
@@ -556,6 +840,7 @@ mod tests {
                 ctx,
                 FetchWebResourcesArgs {
                     url: "https://1.1.1.1/data".to_string(),
+                    ..Default::default()
                 },
                 Vec::new(),
             )
@@ -579,6 +864,7 @@ mod tests {
                     ctx,
                     FetchWebResourcesArgs {
                         url: url.to_string(),
+                        ..Default::default()
                     },
                     Vec::new(),
                 )
@@ -646,5 +932,104 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("404 Not Found"));
+    }
+
+    #[test]
+    fn fetch_tool_definition_supports_format_offset_and_max_bytes() {
+        let tool = FetchWebResourcesTool::new().with_max_inline_bytes(4096);
+        let def = tool.definition();
+        assert_eq!(def.strict, Some(true));
+        let props = def.parameters["properties"].as_object().unwrap();
+        assert!(props.contains_key("url"));
+        assert!(props.contains_key("format"));
+        assert!(props.contains_key("offset"));
+        assert!(props.contains_key("max_bytes"));
+        assert_eq!(
+            props["format"]["enum"],
+            serde_json::json!(["markdown", "text", "raw", null])
+        );
+    }
+
+    #[test]
+    fn format_fetch_output_cleans_html_pages_and_attaches_media() {
+        let mut html_headers = header::HeaderMap::new();
+        html_headers.insert(
+            header::CONTENT_TYPE,
+            "text/html; charset=utf-8".parse().unwrap(),
+        );
+        let body = format!(
+            "<html><head><title>Doc</title><script>evil()</script></head><body><p>{}</p></body></html>",
+            "hello world line\n".repeat(120)
+        );
+        let args = FetchWebResourcesArgs {
+            url: "https://example.com/doc".into(),
+            ..Default::default()
+        };
+        let page1 = format_fetch_output(
+            &args,
+            "markdown",
+            StatusCode::OK,
+            "https://example.com/doc",
+            &html_headers,
+            body.as_bytes().to_vec(),
+            1024,
+        )
+        .unwrap();
+        assert!(!page1.output.contains("evil()"));
+        assert!(page1.output.len() <= 1024);
+        let view = page1.model_output.as_ref().unwrap();
+        assert!(view.text.contains("offset="));
+
+        // PNG response attaches inline media instead of raw base64 text.
+        let mut png_headers = header::HeaderMap::new();
+        png_headers.insert(header::CONTENT_TYPE, "image/png".parse().unwrap());
+        let png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let img = format_fetch_output(
+            &args,
+            "markdown",
+            StatusCode::OK,
+            "https://example.com/logo.png",
+            &png_headers,
+            png.clone(),
+            4096,
+        )
+        .unwrap();
+        let media = &img.model_output.as_ref().unwrap().media;
+        assert_eq!(media.len(), 1);
+        assert_eq!(media[0].mime_type, "image/png");
+        assert_eq!(media[0].data.0, png);
+
+        // Unsupported binary returns metadata summary without base64 prose.
+        let mut bin_headers = header::HeaderMap::new();
+        bin_headers.insert(
+            header::CONTENT_TYPE,
+            "application/octet-stream".parse().unwrap(),
+        );
+        let bin = format_fetch_output(
+            &args,
+            "markdown",
+            StatusCode::OK,
+            "https://example.com/archive.bin",
+            &bin_headers,
+            vec![0x00, 0xff, 0xfe, 0x01],
+            4096,
+        )
+        .unwrap();
+        assert!(bin.model_output.as_ref().unwrap().media.is_empty());
+        assert!(bin.output.contains("Binary response"));
+
+        // Non-ASCII plain text without Content-Type must not panic when sniffing HTML.
+        let cjk_body = "这是一个没有Content-Type头的中文纯文本响应内容，长度超过三十二字节。";
+        let cjk = format_fetch_output(
+            &args,
+            "markdown",
+            StatusCode::OK,
+            "https://example.com/cjk.txt",
+            &header::HeaderMap::new(),
+            cjk_body.as_bytes().to_vec(),
+            4096,
+        )
+        .unwrap();
+        assert_eq!(cjk.output, cjk_body);
     }
 }

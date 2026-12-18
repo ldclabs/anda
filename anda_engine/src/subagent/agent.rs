@@ -118,7 +118,13 @@ impl Agent<AgentCtx> for SubAgent {
                 "properties": {
                     "prompt": {
                         "type": "string",
-                        "description": "Self-contained task handoff for this subagent. Include objective, context/resources, constraints, dependencies, expected deliverable, success criteria, and what progress/final output should contain. To control or inspect an already-running session, send a control command here instead of a task: `/message <text>` to queue attributed data without waking an idle worker, `/wait <after_sequence> [timeout_ms]` to wait up to 60 seconds for lifecycle events, `/status` to fetch the session's live progress (elapsed time, token usage, turns, active background tasks) synchronously without disturbing the run, `/steer <guidance>` to adjust course mid-run, `/stop_task <task_id>` to stop one specific background task (a task_id from `/status`) while leaving the session and its other background tasks running, `/stop <reason>` to stop the current task and keep the session idle, or `/cancel <reason>` to end the session runner."
+                        "description": "Self-contained task handoff for this subagent (or the command argument when `action` is a session control action such as `wait`, `message`, `steer`, `stop_task`, `stop`, or `cancel`; may be empty for `status`/`wait`). Include objective, context/resources, constraints, dependencies, expected deliverable, success criteria, and what progress/final output should contain. Legacy `/command` syntax (`/status`, `/wait <after_sequence> [timeout_ms]`, `/message <text>`, `/steer <guidance>`, `/stop_task <task_id>`, `/stop <reason>`, `/cancel <reason>`) also remains supported when `action` is null or `run`."
+                    },
+                    "action": {
+                        "type": ["string", "null"],
+                        "enum": ["run", "status", "wait", "message", "steer", "stop_task", "stop", "cancel", null],
+                        "description": "Optional structured session control action. Use null or `run` for a normal task (or `/command` prompt). Control actions (`status`, `wait`, `message`, `steer`, `stop_task`, `stop`, `cancel`) require a non-empty `session` ID and read their argument from `prompt`.",
+                        "default": null
                     },
                     "session": {
                         "type": "string",
@@ -137,7 +143,7 @@ impl Agent<AgentCtx> for SubAgent {
                         "default": null
                     },
                 },
-                "required": ["prompt", "session", "model", "effort"],
+                "required": ["prompt", "action", "session", "model", "effort"],
                 "additionalProperties": false
             }),
             strict: Some(true),
@@ -191,6 +197,7 @@ impl Agent<AgentCtx> for SubAgent {
         if session_id.len() > 128 {
             return Err("subagent session alias exceeds 128 bytes".into());
         }
+        let command = resolve_subagent_command(&args, &session_id)?;
         if session_id.is_empty() {
             if args.prompt.trim().is_empty() && resources.is_empty() {
                 return Err("prompt cannot be empty".into());
@@ -233,7 +240,7 @@ impl Agent<AgentCtx> for SubAgent {
 
         let agent = self.name();
         let mut input = SubAgentInput {
-            command: PromptCommand::from(args.prompt),
+            command,
             resources,
             usage: Usage::default(),
             model,
@@ -869,6 +876,42 @@ async fn finish_with_hook(
     match agent_hook {
         Some(hook) => hook.after_agent_run(ctx, rt).await,
         None => Ok(rt),
+    }
+}
+
+fn resolve_subagent_command(
+    args: &SubAgentArgs,
+    session_id: &str,
+) -> Result<PromptCommand, BoxError> {
+    let Some(action) = args
+        .action
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(PromptCommand::from(args.prompt.clone()));
+    };
+    let normalized = action.to_ascii_lowercase();
+    if normalized == "run" {
+        return Ok(PromptCommand::from(args.prompt.clone()));
+    }
+    match normalized.as_str() {
+        "status" | "wait" | "message" | "steer" | "stop_task" | "stop" | "cancel" => {
+            if session_id.is_empty() {
+                return Err(format!(
+                    "subagent action `{normalized}` requires a non-empty `session` ID"
+                )
+                .into());
+            }
+            Ok(PromptCommand::Command {
+                command: normalized,
+                prompt: args.prompt.trim().to_string(),
+            })
+        }
+        other => Err(format!(
+            "unsupported subagent action `{other}`; expected one of: run, status, wait, message, steer, stop_task, stop, cancel"
+        )
+        .into()),
     }
 }
 

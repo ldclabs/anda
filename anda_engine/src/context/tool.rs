@@ -50,9 +50,18 @@ pub(super) fn observes_discovery(name: &str) -> bool {
 pub struct ToolsSearchArgs {
     /// Search terms, or `*` to enumerate every available callable name.
     pub query: String,
-    /// Maximum number of results to return. Defaults to `10`.
-    #[serde(default)]
+    /// Maximum number of results to return. Defaults to `10` (or `64` for `*`).
+    #[serde(
+        default,
+        deserialize_with = "crate::extension::deserialize_null_default"
+    )]
     pub limit: usize,
+    /// Zero-based pagination offset into matching results. Defaults to `0`.
+    #[serde(
+        default,
+        deserialize_with = "crate::extension::deserialize_null_default"
+    )]
+    pub offset: usize,
 }
 
 /// Output returned by callable discovery tools.
@@ -528,18 +537,33 @@ impl ToolsSearch {
 
     /// Searches candidate definitions by name, description, and token overlap.
     pub fn search(&self, candidates: &[FunctionDefinition], args: &ToolsSearchArgs) -> ToolsOutput {
+        self.search_with_groups(candidates, &[], args)
+    }
+
+    fn search_with_groups(
+        &self,
+        candidates: &[FunctionDefinition],
+        groups: &[ToolGroup],
+        args: &ToolsSearchArgs,
+    ) -> ToolsOutput {
         let normalized_query = args.query.trim().to_lowercase();
         let total_tools = candidates.len();
         if normalized_query == "*" {
-            // Wildcard enumerates names only (name + description, no schema) so
-            // listing everything stays cheap; the model calls a specific tool or
-            // a keyword search to obtain the full schema. Capped like any search.
+            // Wildcard enumerates names with concise single-line descriptions (no schema) so
+            // listing everything stays cheap; the model calls a specific tool or keyword search
+            // to obtain the full schema. Supports `offset` and `limit` pagination.
+            let limit = if args.limit == 0 {
+                MAX_SEARCH_RESULTS
+            } else {
+                args.limit.min(MAX_SEARCH_RESULTS)
+            };
             let tools: Vec<FunctionDefinition> = candidates
                 .iter()
-                .take(MAX_SEARCH_RESULTS)
+                .skip(args.offset)
+                .take(limit)
                 .map(|definition| FunctionDefinition {
                     name: definition.name.clone(),
-                    description: definition.description.clone(),
+                    description: concise_directory_description(&definition.description),
                     parameters: json!({}),
                     strict: None,
                 })
@@ -556,14 +580,18 @@ impl ToolsSearch {
                 .into_iter()
                 .collect();
 
-        let mut tools_name =
-            rank_search_items(candidates, &normalized_query, &normalized_tokens, false);
+        let tools_name = rank_search_items_with_groups(
+            candidates,
+            groups,
+            &normalized_query,
+            &normalized_tokens,
+            false,
+        );
         let limit = if args.limit == 0 {
             10
         } else {
             args.limit.min(MAX_SEARCH_RESULTS)
         };
-        tools_name.truncate(limit);
         let mut index = BTreeMap::new();
         for definition in candidates {
             index
@@ -572,6 +600,8 @@ impl ToolsSearch {
         }
         let tools = tools_name
             .iter()
+            .skip(args.offset)
+            .take(limit)
             .filter_map(|name| index.remove(name).cloned())
             .collect();
         ToolsOutput {
@@ -605,10 +635,16 @@ impl Agent<AgentCtx> for ToolsSearch {
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "Maximum number of matches to return. Defaults to `10`."
+                        "description": "Maximum number of matches to return. Use 0 for default (`10` for keyword search, `64` for `*`).",
+                        "default": 0
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": "Zero-based pagination offset into matching results (useful when paging through `*`). Defaults to `0`.",
+                        "default": 0
                     }
                 },
-                "required": ["query", "limit"],
+                "required": ["query", "limit", "offset"],
                 "additionalProperties": false
             }),
             strict: Some(true),
@@ -624,8 +660,10 @@ impl Agent<AgentCtx> for ToolsSearch {
         let args: ToolsSearchArgs = match serde_json::from_str(&prompt) {
             Ok(v) => v,
             Err(e) => {
+                let message = format!("Invalid input: {e}");
                 return Ok(AgentOutput {
-                    content: format!("Invalid input: {e}"),
+                    content: message.clone(),
+                    failed_reason: Some(message),
                     ..Default::default()
                 });
             }
@@ -642,8 +680,9 @@ impl Agent<AgentCtx> for ToolsSearch {
                 ..Default::default()
             });
         }
-        let mut rt = self.search(&definitions, &args);
-        rt.groups = relevant_groups(ctx.tool_groups(), &rt.tools);
+        let all_groups = ctx.tool_groups();
+        let mut rt = self.search_with_groups(&definitions, &all_groups, &args);
+        rt.groups = relevant_groups(all_groups, &rt.tools);
         let rt = bounded_discovery(rt);
         Ok(AgentOutput {
             content: serde_json::to_string(&discovery_view(&ctx, &rt, false)?)?,
@@ -656,18 +695,30 @@ impl Agent<AgentCtx> for ToolsSearch {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ToolsSelectArgs {
     /// Callable names whose schemas should be returned for direct calls.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::extension::deserialize_null_default"
+    )]
     pub tools: Vec<String>,
     /// Natural-language intent used to select tools when exact names are unknown.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::extension::deserialize_null_default"
+    )]
     pub query: String,
     /// Capability group id to expand. When set, every member of that group is
     /// returned, on top of any names listed in `tools`. Discover group ids with
     /// `tools_groups`.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::extension::deserialize_null_default"
+    )]
     pub group: String,
     /// Maximum number of resolved definitions to return. Defaults to `5`, and is capped at `16` to prevent overloading the next model turn.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::extension::deserialize_null_default"
+    )]
     pub limit: usize,
 }
 
@@ -706,10 +757,22 @@ impl ToolsSelect {
         }
     }
 
+    #[cfg(test)]
     async fn select_requested_definitions_by_query(
         &self,
         ctx: &AgentCtx,
         definitions: Vec<FunctionDefinition>,
+        args: &ToolsSelectArgs,
+    ) -> (Vec<FunctionDefinition>, Usage) {
+        self.select_requested_definitions_by_query_with_groups(ctx, definitions, &[], args)
+            .await
+    }
+
+    async fn select_requested_definitions_by_query_with_groups(
+        &self,
+        ctx: &AgentCtx,
+        definitions: Vec<FunctionDefinition>,
+        groups: &[ToolGroup],
         args: &ToolsSelectArgs,
     ) -> (Vec<FunctionDefinition>, Usage) {
         let normalized_query = args.query.trim().to_lowercase();
@@ -718,8 +781,9 @@ impl ToolsSelect {
         } else {
             5
         };
-        let names = self.collect_query_candidates(
+        let names = self.collect_query_candidates_with_groups(
             &definitions,
+            groups,
             &normalized_query,
             MAX_SELECTOR_CANDIDATE_LIMIT,
         );
@@ -751,9 +815,10 @@ impl ToolsSelect {
         (tools, usage)
     }
 
-    fn collect_query_candidates(
+    fn collect_query_candidates_with_groups(
         &self,
         items: &[FunctionDefinition],
+        groups: &[ToolGroup],
         query: &str,
         candidate_limit: usize,
     ) -> Vec<String> {
@@ -764,7 +829,7 @@ impl ToolsSelect {
                     .into_iter()
                     .collect();
 
-            rank_search_items(items, query, &normalized_tokens, true)
+            rank_search_items_with_groups(items, groups, query, &normalized_tokens, true)
         } else {
             items
                 .iter()
@@ -799,19 +864,23 @@ impl Agent<AgentCtx> for ToolsSelect {
                         "items": {
                             "type": "string"
                         },
-                        "description": "Exact callable names to select. After these schemas are returned in this tool output, invoke the selected tools/agents instead of selecting them again."
+                        "description": "Exact callable names to select. Use `[]` when selecting by `query` or `group`. After these schemas are returned in this tool output, invoke the selected tools/agents instead of selecting them again.",
+                        "default": []
                     },
                     "query": {
                         "type": "string",
-                        "description": "Natural-language intent for selecting relevant callables when exact names are unknown. Prefer `tools` when exact names are known."
+                        "description": "Natural-language intent for selecting relevant callables when exact names are unknown. Prefer `tools` when exact names are known; use `\"\"` when unused.",
+                        "default": ""
                     },
                     "group": {
                         "type": "string",
-                        "description": "Capability group id to expand. Returns member tool schemas within the discovery byte budget; select omitted tools by exact name. Use an empty string when not selecting by group."
+                        "description": "Capability group id to expand. Returns member tool schemas within the discovery byte budget; select omitted tools by exact name. Use `\"\"` when not selecting by group.",
+                        "default": ""
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "Maximum number of resolved callables to return for `query` selection. Defaults to `5`, and is capped at `16`."
+                        "description": "Maximum number of resolved callables to return for `query` selection. Use `0` for the default (`5`, capped at `16`).",
+                        "default": 0
                     }
                 },
                 "required": ["tools", "query", "group", "limit"],
@@ -830,17 +899,21 @@ impl Agent<AgentCtx> for ToolsSelect {
         let args: ToolsSelectArgs = match serde_json::from_str(&prompt) {
             Ok(v) => v,
             Err(e) => {
+                let message = format!("Invalid input: {e}");
                 return Ok(AgentOutput {
-                    content: format!("Invalid input: {e}"),
+                    content: message.clone(),
+                    failed_reason: Some(message),
                     ..Default::default()
                 });
             }
         };
 
         if args.tools.is_empty() && args.query.trim().is_empty() && args.group.trim().is_empty() {
+            let message =
+                "Invalid input: one of `tools`, `query`, or `group` must be provided".to_string();
             return Ok(AgentOutput {
-                content: "Invalid input: one of `tools`, `query`, or `group` must be provided"
-                    .to_string(),
+                content: message.clone(),
+                failed_reason: Some(message),
                 ..Default::default()
             });
         }
@@ -851,23 +924,85 @@ impl Agent<AgentCtx> for ToolsSelect {
 
         // Explicit names plus, when a group is named, every member of that group.
         let mut requested = args.tools.clone();
-        if !args.group.trim().is_empty()
-            && let Some(group) = all_groups
+        let requested_group = args.group.trim();
+        let mut missing_group: Option<String> = None;
+        if !requested_group.is_empty() {
+            if let Some(group) = all_groups
                 .iter()
-                .find(|group| group.id.eq_ignore_ascii_case(args.group.trim()))
-        {
-            requested.extend(group.members.iter().cloned());
+                .find(|group| group.id.eq_ignore_ascii_case(requested_group))
+            {
+                requested.extend(group.members.iter().cloned());
+            } else {
+                missing_group = Some(requested_group.to_string());
+            }
         }
 
-        let (tool_definitions, usage) = if !requested.is_empty() {
-            (
-                select_requested_definitions(definitions, &requested),
-                Usage::default(),
-            )
+        let (tool_definitions, mut not_found, mut did_you_mean, usage) = if !requested.is_empty() {
+            let found = select_requested_definitions(definitions.clone(), &requested);
+            let mut missing = Vec::new();
+            let mut suggestions = Vec::new();
+            if !args.tools.is_empty() {
+                let matched_lower: BTreeSet<String> = found
+                    .iter()
+                    .flat_map(|def| {
+                        let lower = def.name.to_ascii_lowercase();
+                        let stripped = strip_routing_prefix(&lower).map(str::to_string);
+                        std::iter::once(lower).chain(stripped)
+                    })
+                    .collect();
+                let mut seen_missing = BTreeSet::new();
+                let mut seen_suggestions = BTreeSet::new();
+                for name in &args.tools {
+                    let trimmed = name.trim();
+                    let lower = trimmed.to_ascii_lowercase();
+                    if trimmed.is_empty() || matched_lower.contains(&lower) {
+                        continue;
+                    }
+                    if seen_missing.insert(lower) {
+                        missing.push(trimmed.to_string());
+                        for candidate in suggest_similar_names(&definitions, trimmed, 3) {
+                            if suggestions.len() < 5
+                                && seen_suggestions.insert(candidate.to_ascii_lowercase())
+                            {
+                                suggestions.push(candidate);
+                            }
+                        }
+                    }
+                }
+            }
+            (found, missing, suggestions, Usage::default())
+        } else if missing_group.is_some() && args.query.trim().is_empty() {
+            (Vec::new(), Vec::new(), Vec::new(), Usage::default())
         } else {
-            self.select_requested_definitions_by_query(&ctx, definitions, &args)
-                .await
+            let (found, usage) = self
+                .select_requested_definitions_by_query_with_groups(
+                    &ctx,
+                    definitions,
+                    &all_groups,
+                    &args,
+                )
+                .await;
+            (found, Vec::new(), Vec::new(), usage)
         };
+
+        if let Some(group_id) = missing_group {
+            not_found.push(format!("group:{group_id}"));
+            let group_defs: Vec<FunctionDefinition> = all_groups
+                .iter()
+                .map(|g| FunctionDefinition {
+                    name: g.id.clone(),
+                    description: g.title.clone(),
+                    parameters: json!({}),
+                    strict: None,
+                })
+                .collect();
+            for candidate in suggest_similar_names(&group_defs, &group_id, 3) {
+                let labeled = format!("group:{candidate}");
+                if did_you_mean.len() < 5 && !did_you_mean.contains(&labeled) {
+                    did_you_mean.push(labeled);
+                }
+            }
+        }
 
         let groups = relevant_groups(all_groups, &tool_definitions);
         let selected = bounded_discovery(ToolsOutput {
@@ -875,7 +1010,19 @@ impl Agent<AgentCtx> for ToolsSelect {
             groups,
             total_tools,
         });
-        let output = discovery_view(&ctx, &selected, true)?;
+        let mut output = discovery_view(&ctx, &selected, true)?;
+        if !not_found.is_empty()
+            && let Some(obj) = output.as_object_mut()
+        {
+            obj.insert("not_found".to_string(), json!(not_found));
+            if !did_you_mean.is_empty() {
+                obj.insert("did_you_mean".to_string(), json!(did_you_mean));
+            }
+            if serde_json::to_vec(&*obj).is_ok_and(|bytes| bytes.len() > MAX_DISCOVERY_BYTES) {
+                obj.remove("did_you_mean");
+                obj.remove("not_found");
+            }
+        }
         Ok(AgentOutput {
             content: serde_json::to_string(&output)?,
             usage,
@@ -888,7 +1035,10 @@ impl Agent<AgentCtx> for ToolsSelect {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ToolsGroupsArgs {
     /// Optional keyword filter. Empty or `*` lists every group.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::extension::deserialize_null_default"
+    )]
     pub query: String,
 }
 
@@ -957,7 +1107,8 @@ impl Agent<AgentCtx> for ToolsGroups {
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Optional keyword to filter groups by id, title, or description. Use an empty string or `*` to list every group."
+                        "description": "Optional keyword to filter groups by id, title, or description. Use an empty string or `*` to list every group.",
+                        "default": ""
                     }
                 },
                 "required": ["query"],
@@ -976,8 +1127,10 @@ impl Agent<AgentCtx> for ToolsGroups {
         let args: ToolsGroupsArgs = match serde_json::from_str(&prompt) {
             Ok(v) => v,
             Err(e) => {
+                let message = format!("Invalid input: {e}");
                 return Ok(AgentOutput {
-                    content: format!("Invalid input: {e}"),
+                    content: message.clone(),
+                    failed_reason: Some(message),
                     ..Default::default()
                 });
             }
@@ -986,14 +1139,27 @@ impl Agent<AgentCtx> for ToolsGroups {
         let groups = ctx.tool_groups();
         let total_groups = groups.len();
         let normalized = args.query.trim().to_lowercase();
+        let terms: Vec<&str> = normalized.split_whitespace().collect();
         let summaries = groups
             .into_iter()
             .filter(|group| {
-                normalized.is_empty()
-                    || normalized == "*"
-                    || group.id.to_lowercase().contains(&normalized)
-                    || group.title.to_lowercase().contains(&normalized)
-                    || group.description.to_lowercase().contains(&normalized)
+                if normalized.is_empty() || normalized == "*" {
+                    return true;
+                }
+                let id = group.id.to_lowercase();
+                let title = group.title.to_lowercase();
+                let desc = group.description.to_lowercase();
+                let instr = group
+                    .instructions
+                    .as_deref()
+                    .map(str::to_lowercase)
+                    .unwrap_or_default();
+                terms.iter().all(|term| {
+                    id.contains(term)
+                        || title.contains(term)
+                        || desc.contains(term)
+                        || instr.contains(term)
+                })
             })
             .map(|group| ToolGroupSummary {
                 id: group.id,
@@ -1485,8 +1651,28 @@ fn extract_json_block(content: &str, open: char, close: char) -> Option<String> 
 const NAME_EXACT_MATCH_BONUS: usize = 10_000;
 const NAME_PREFIX_MATCH_BONUS: usize = 2_500;
 const NAME_SUBSTRING_MATCH_BONUS: usize = 500;
-const TOKEN_NAME_MATCH_WEIGHT: usize = 100;
-const TOKEN_DESCRIPTION_MATCH_WEIGHT: usize = 10;
+const TOKEN_NAME_MATCH_WEIGHT: usize = 120;
+const TOKEN_PARAM_MATCH_WEIGHT: usize = 30;
+const TOKEN_GROUP_MATCH_WEIGHT: usize = 20;
+const TOKEN_DESCRIPTION_MATCH_WEIGHT: usize = 16;
+const MAX_DIRECTORY_DESC_BYTES: usize = 240;
+
+fn concise_directory_description(description: &str) -> String {
+    let first_line = description
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let collapsed = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.len() <= MAX_DIRECTORY_DESC_BYTES {
+        return collapsed;
+    }
+    let mut end = MAX_DIRECTORY_DESC_BYTES.saturating_sub(3);
+    while end > 0 && !collapsed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", collapsed[..end].trim_end())
+}
 
 fn rank_search_items(
     items: &[FunctionDefinition],
@@ -1494,6 +1680,35 @@ fn rank_search_items(
     normalized_tokens: &[(String, usize)],
     fallback: bool,
 ) -> Vec<String> {
+    rank_search_items_with_groups(items, &[], normalized_query, normalized_tokens, fallback)
+}
+
+fn rank_search_items_with_groups(
+    items: &[FunctionDefinition],
+    groups: &[ToolGroup],
+    normalized_query: &str,
+    normalized_tokens: &[(String, usize)],
+    fallback: bool,
+) -> Vec<String> {
+    let mut member_group_text: BTreeMap<String, String> = BTreeMap::new();
+    for group in groups {
+        let text = format!(
+            "{} {} {}",
+            group.id.to_lowercase(),
+            group.title.to_lowercase(),
+            group.description.to_lowercase()
+        );
+        for member in &group.members {
+            member_group_text
+                .entry(member.to_ascii_lowercase())
+                .and_modify(|existing| {
+                    existing.push(' ');
+                    existing.push_str(&text);
+                })
+                .or_insert_with(|| text.clone());
+        }
+    }
+
     let mut candidates: Vec<(bool, usize, String)> = Vec::new();
     for item in items {
         // Returned names must stay the full callable names so that definition
@@ -1501,6 +1716,22 @@ fn rank_search_items(
         let normalized_name = item.name.to_lowercase();
         let stripped_name = strip_routing_prefix(&normalized_name).unwrap_or(&normalized_name);
         let normalized_description = item.description.to_lowercase();
+        let param_keys: String = item
+            .parameters
+            .get("properties")
+            .and_then(Json::as_object)
+            .map(|props| {
+                props
+                    .keys()
+                    .map(|k| k.to_ascii_lowercase())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        let group_text = member_group_text
+            .get(&normalized_name)
+            .map(String::as_str)
+            .unwrap_or("");
         let mut score = 0usize;
 
         let exact_name_match =
@@ -1515,12 +1746,26 @@ fn rank_search_items(
             score += NAME_SUBSTRING_MATCH_BONUS;
         }
 
+        // Length normalization dampens raw term-frequency advantage of very long descriptions
+        // (BM25-style): a 200-byte description has divisor ~2, a 1000-byte description ~6.
+        let desc_norm_divisor = 1 + (normalized_description.len() / 200);
+        let mut desc_raw_score = 0usize;
         for (token, weight) in normalized_tokens {
-            score +=
-                weight * normalized_name.match_indices(token).count() * TOKEN_NAME_MATCH_WEIGHT;
-            score += weight
-                * normalized_description.match_indices(token).count()
-                * TOKEN_DESCRIPTION_MATCH_WEIGHT;
+            let name_hits = normalized_name.match_indices(token).count().min(3);
+            score += weight * name_hits * TOKEN_NAME_MATCH_WEIGHT;
+
+            if !param_keys.is_empty() && param_keys.contains(token.as_str()) {
+                score += weight * TOKEN_PARAM_MATCH_WEIGHT;
+            }
+            if !group_text.is_empty() && group_text.contains(token.as_str()) {
+                score += weight * TOKEN_GROUP_MATCH_WEIGHT;
+            }
+
+            let desc_hits = normalized_description.match_indices(token).count().min(3);
+            desc_raw_score += weight * desc_hits * TOKEN_DESCRIPTION_MATCH_WEIGHT;
+        }
+        if desc_raw_score > 0 {
+            score += (desc_raw_score * 2).div_ceil(desc_norm_divisor);
         }
 
         if score > 0 {
@@ -2043,7 +2288,7 @@ mod tests {
         );
         assert_eq!(
             search_definition.parameters["required"],
-            json!(["query", "limit"])
+            json!(["query", "limit", "offset"])
         );
 
         let select_definition = ToolsSelect::new().definition();
@@ -2088,6 +2333,7 @@ mod tests {
             ToolsSearchArgs {
                 query: "*".to_string(),
                 limit: 0,
+                ..Default::default()
             },
         )
         .await;
@@ -2137,6 +2383,7 @@ mod tests {
             ToolsSearchArgs {
                 query: "echo".to_string(),
                 limit: 0,
+                ..Default::default()
             },
         )
         .await;
@@ -2619,6 +2866,7 @@ mod tests {
             ToolsSearchArgs {
                 query: "   ".to_string(),
                 limit: 4,
+                ..Default::default()
             },
         )
         .await;
@@ -2792,6 +3040,120 @@ mod tests {
         let ranked = rank_search_items(&definitions, "researcher", &[], false);
         let selected = select_requested_definitions(definitions, &ranked);
         assert_eq!(selected[0].name, "SA_researcher");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn discovery_reports_missing_names_paginates_wildcard_and_matches_params_and_groups() {
+        let engine = build_engine(
+            EngineBuilder::new()
+                .register_tool(Arc::new(EchoTool))
+                .unwrap()
+                .register_tool(Arc::new(HelpTool))
+                .unwrap()
+                .register_agent(Arc::new(EchoAgent), None)
+                .unwrap(),
+        )
+        .await;
+        let ctx = engine
+            .ctx_with(
+                Principal::anonymous(),
+                "echo_agent",
+                "echo_agent",
+                Default::default(),
+            )
+            .unwrap();
+
+        // Invalid input sets failed_reason so callers see is_error: Some(true).
+        let bad = ToolsSearch::new()
+            .run(ctx.clone(), "bad json".to_string(), Vec::new())
+            .await
+            .unwrap();
+        assert!(bad.failed_reason.is_some());
+        assert_eq!(bad.into_tool_output().is_error, Some(true));
+
+        // Wildcard search supports offset & limit pagination.
+        let page1 = run_search(
+            ctx.clone(),
+            ToolsSearchArgs {
+                query: "*".to_string(),
+                limit: 2,
+                offset: 0,
+            },
+        )
+        .await;
+        let page2 = run_search(
+            ctx.clone(),
+            ToolsSearchArgs {
+                query: "*".to_string(),
+                limit: 2,
+                offset: 2,
+            },
+        )
+        .await;
+        assert_eq!(page1.tools.len(), 2);
+        assert_eq!(page2.tools.len(), 2);
+        assert_ne!(page1.tools[0].name, page2.tools[0].name);
+
+        // ToolsSelect reports not_found and did_you_mean suggestions on explicit name misses.
+        let selected = ToolsSelect::new()
+            .run(
+                ctx.clone(),
+                json!({"tools": ["echo_tol"], "query": null, "group": null, "limit": null})
+                    .to_string(),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let payload: Json = serde_json::from_str(&selected.content).unwrap();
+        assert_eq!(payload["not_found"], json!(["echo_tol"]));
+        assert!(
+            payload["did_you_mean"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "echo_tool")
+        );
+
+        // ToolsSelect with an unknown group does not fall back to arbitrary query results;
+        // it reports the unknown group in `not_found`.
+        let bad_group = ToolsSelect::new()
+            .run(
+                ctx.clone(),
+                json!({"tools": [], "query": "", "group": "nonexistent_grp", "limit": 0})
+                    .to_string(),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let bad_group_payload: Json = serde_json::from_str(&bad_group.content).unwrap();
+        assert_eq!(bad_group_payload["tools"], json!([]));
+        assert_eq!(
+            bad_group_payload["not_found"],
+            json!(["group:nonexistent_grp"])
+        );
+
+        // Parameter-name matching boosts tools whose schema properties match the query token.
+        let defs = vec![
+            FunctionDefinition {
+                name: "generic_verbose".into(),
+                description: format!("{} {}", "verbose boilerplate ".repeat(40), "token"),
+                parameters: json!({"type": "object", "properties": {}}),
+                strict: None,
+            },
+            FunctionDefinition {
+                name: "targeted_tool".into(),
+                description: "Short focused helper.".into(),
+                parameters: json!({"type": "object", "properties": {"expected_sha256": {"type": "string"}}}),
+                strict: None,
+            },
+        ];
+        let ranked = rank_search_items(
+            &defs,
+            "expected_sha256",
+            &[("expected_sha256".to_string(), 1)],
+            false,
+        );
+        assert_eq!(ranked, vec!["targeted_tool".to_string()]);
     }
 }
 

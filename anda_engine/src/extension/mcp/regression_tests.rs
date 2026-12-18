@@ -505,6 +505,30 @@ fn app_only_tools_stay_out_of_model_catalogs_and_metadata_is_retained() {
     assert_eq!(routes[0].remote_name, "visible");
     assert!(routes[0].tool.output_schema.is_some());
     assert_eq!(routes[0].definition.parameters["properties"], json!({}));
+    assert!(
+        routes[0]
+            .definition
+            .description
+            .contains("[untrusted remote hints: read-only]")
+    );
+}
+
+#[test]
+fn presentation_preserves_head_and_tail_when_truncating_long_mcp_text() {
+    let limits = McpLimits {
+        output_text_bytes: 256,
+        ..Default::default()
+    };
+    let body = format!(
+        "HEADER_START\n{}\nTAIL_FAILURE_REASON",
+        "line\n".repeat(120)
+    );
+    let raw = json!({"content":[{"type":"text","text":body}]});
+    let view = presentation::present_result(&raw, &limits);
+    assert!(view.text.len() <= limits.output_text_bytes);
+    assert!(view.text.contains("HEADER_START"));
+    assert!(view.text.contains("TAIL_FAILURE_REASON"));
+    assert!(view.text.contains("truncated"));
 }
 
 #[tokio::test]

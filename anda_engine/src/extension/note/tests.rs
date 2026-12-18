@@ -766,3 +766,90 @@ async fn cancellation_while_waiting_for_note_lock_never_writes() {
     drop(guard);
     assert!(NoteTool::load_store(&ctx).await.unwrap().items.is_empty());
 }
+
+#[tokio::test]
+async fn search_matches_case_insensitively_across_terms_and_ids_and_delete_accepts_ids() {
+    let ctx = note_ctx("search_delete");
+    let tool = NoteTool::new();
+    tool.call(
+        ctx.clone(),
+        NoteArgs {
+            op: Some("set".into()),
+            items: Some(vec![
+                input(
+                    "release-plan",
+                    Some("Coordinate Staging rollout and Tag v2"),
+                ),
+                input("ci-notes", Some("Cargo Clippy check on Linux")),
+                input("misc", Some("Unrelated scratch note")),
+            ]),
+            ..Default::default()
+        },
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    // Case-insensitive multi-term search spanning note id and content.
+    let searched = tool
+        .call(
+            ctx.clone(),
+            NoteArgs {
+                op: Some("search".into()),
+                query: Some("RELEASE staging".into()),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .unwrap()
+        .output;
+    assert!(searched.success);
+    assert_eq!(searched.entries.len(), 1);
+    assert_eq!(searched.entries[0].id, "release-plan");
+    assert!(searched.entries[0].excerpt.contains("Staging"));
+
+    // Multi-term match purely in content with mixed case.
+    let ci = tool
+        .call(
+            ctx.clone(),
+            NoteArgs {
+                op: Some("search".into()),
+                query: Some("clippy linux".into()),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .unwrap()
+        .output;
+    assert!(ci.success);
+    assert_eq!(ci.entries.len(), 1);
+    assert_eq!(ci.entries[0].id, "ci-notes");
+
+    // Delete via `ids` (also tolerating empty `items: Some([])` from strict callers).
+    let deleted = tool
+        .call(
+            ctx.clone(),
+            NoteArgs {
+                op: Some("delete".into()),
+                items: Some(Vec::new()),
+                ids: Some(vec!["misc".into(), "ci-notes".into()]),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .unwrap()
+        .output;
+    assert!(deleted.success);
+    assert_eq!(deleted.summary.total, 1);
+
+    let remaining = tool
+        .call(ctx, NoteArgs::default(), vec![])
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(remaining.items.len(), 1);
+    assert_eq!(remaining.items[0].id, "release-plan");
+}

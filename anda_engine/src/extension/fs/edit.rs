@@ -5,33 +5,43 @@
 
 use anda_core::{
     BoxError, FunctionDefinition, Resource, StateFeatures, Tool, ToolGroupInfo, ToolOutput,
+    ToolPresentation,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
 use super::{
-    FileTextEncodeError, MAX_FILE_SIZE_BYTES, WorkspaceScope, decode_file_text, encode_file_text,
-    format_workspaces, normalize_workspaces,
+    FileTextEncodeError, MAX_FILE_SIZE_BYTES, WorkspaceScope, compact_unified_diff,
+    decode_file_text, encode_file_text, format_workspaces, normalize_workspaces,
 };
 use crate::{
     context::BaseCtx,
-    extension::{hooked_call, tool_definition},
+    extension::{deserialize_null_default, hooked_call, shell::preview_output, tool_definition},
     hook::DynToolHook,
 };
+
+const MAX_EDIT_DIFF_BYTES: usize = 8 * 1024;
 
 /// Arguments for filesystem edit operations.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 pub struct EditFileArgs {
     /// Path to the text file. Relative paths resolve from the configured workspaces in priority order; absolute paths must be inside one configured workspace.
     pub path: String,
-    /// Old decoded text string to replace.
+    /// Old decoded text string to replace. Must match uniquely unless `replace_all` is true or `limit` is set.
     pub old_string: String,
     /// Replacement decoded text string.
     pub new_string: String,
-    /// Maximum number of replacements to apply (default: 0, replace all matches).
-    #[serde(default)]
+    /// Maximum number of replacements to apply (default: 0, requires a unique match unless `replace_all` is true).
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub limit: usize,
+    /// Replace every non-overlapping occurrence when `limit` is 0 (default: false, which rejects ambiguous multi-matches).
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub replace_all: bool,
+    /// Optional SHA-256 hex digest of the file bytes (from `read_file`) to guard against concurrent modifications.
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
 }
 
 /// Normalized result returned by a filesystem edit operation.
@@ -43,6 +53,15 @@ pub struct EditFileOutput {
     pub total_matches: usize,
     /// Number of bytes in the resulting text file.
     pub size: u64,
+    /// SHA-256 hex digest of the file bytes after the operation (or current bytes on failure).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Compact unified diff of the applied change, omitted when unchanged or failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+    /// Diagnostic explanation when the edit was rejected without modifying the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Typed hook for edit-file tool calls.
@@ -76,7 +95,7 @@ impl EditFileTool {
     {
         let workspaces = normalize_workspaces(workspaces);
         let description = format!(
-            "Replace exact text in one text file in the workspace directories ({}). old_string is matched literally, with no regex or whitespace normalization, and every match is replaced unless limit is set. Zero matches is not an error: the file is left unchanged and total_matches is 0, so check it. The file keeps its original text encoding and is rewritten atomically; binary files and results over 10 MiB are rejected.",
+            "Replace exact text in one text file in the workspace directories ({}). `old_string` is matched literally with no regex or whitespace normalization. By default `old_string` must match uniquely: zero matches or multiple matches fail with diagnostics (matched line numbers or nearest lines) without modifying the file; set `replace_all=true` or `limit` to edit multiple matches. Optionally pass `expected_sha256` from `read_file` to guard against stale edits. Returns a compact diff and the updated `sha256`. Binary files and results over 10 MiB are rejected.",
             format_workspaces(&workspaces)
         );
         Self {
@@ -139,6 +158,35 @@ impl Tool<BaseCtx> for EditFileTool {
 
             let data = target.read_bytes().await?;
             let original_size = data.len() as u64;
+            let original_sha256 = hex::encode(Sha256::digest(&data));
+            if let Some(expected) = args
+                .expected_sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !expected.eq_ignore_ascii_case(&original_sha256)
+            {
+                let error = format!(
+                    "Stale file version for {}: expected sha256 {expected}, actual {original_sha256}. Re-read the file before editing.",
+                    args.path
+                );
+                return Ok(ToolOutput {
+                    is_error: Some(true),
+                    model_output: Some(ToolPresentation {
+                        text: error.clone(),
+                        media: Vec::new(),
+                    }),
+                    ..ToolOutput::new(EditFileOutput {
+                        replacements: 0,
+                        total_matches: 0,
+                        size: original_size,
+                        sha256: Some(original_sha256),
+                        diff: None,
+                        error: Some(error),
+                    })
+                });
+            }
+
             let decoded = decode_file_text(data).map_err(|_| {
                 format!(
                     "Editing binary or unsupported-encoding files is not supported (workspace: {}, requested_path: {}, resolved_path: {})",
@@ -149,7 +197,81 @@ impl Tool<BaseCtx> for EditFileTool {
             })?;
             let encoding = decoded.encoding;
             let text = decoded.text;
-            let total_matches = text.match_indices(&args.old_string).count();
+            let match_offsets: Vec<usize> = text
+                .match_indices(&args.old_string)
+                .map(|(offset, _)| offset)
+                .collect();
+            let total_matches = match_offsets.len();
+
+            if total_matches == 0 {
+                let error = build_no_match_diagnostic(&args.path, &text, &args.old_string);
+                return Ok(ToolOutput {
+                    is_error: Some(true),
+                    model_output: Some(ToolPresentation {
+                        text: error.clone(),
+                        media: Vec::new(),
+                    }),
+                    ..ToolOutput::new(EditFileOutput {
+                        replacements: 0,
+                        total_matches: 0,
+                        size: original_size,
+                        sha256: Some(original_sha256),
+                        diff: None,
+                        error: Some(error),
+                    })
+                });
+            }
+
+            if args.old_string == args.new_string {
+                let error = format!(
+                    "old_string and new_string are identical in {}; no changes applied.",
+                    args.path
+                );
+                return Ok(ToolOutput {
+                    is_error: Some(true),
+                    model_output: Some(ToolPresentation {
+                        text: error.clone(),
+                        media: Vec::new(),
+                    }),
+                    ..ToolOutput::new(EditFileOutput {
+                        replacements: 0,
+                        total_matches,
+                        size: original_size,
+                        sha256: Some(original_sha256),
+                        diff: None,
+                        error: Some(error),
+                    })
+                });
+            }
+
+            if args.limit == 0 && !args.replace_all && total_matches > 1 {
+                let lines = match_offsets
+                    .iter()
+                    .take(20)
+                    .map(|&offset| (text[..offset].bytes().filter(|&b| b == b'\n').count() + 1).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let suffix = if total_matches > 20 { ", ..." } else { "" };
+                let error = format!(
+                    "old_string matched {total_matches} times in {} (lines {lines}{suffix}); provide more surrounding context to match uniquely, set replace_all=true to replace all occurrences, or set limit.",
+                    args.path
+                );
+                return Ok(ToolOutput {
+                    is_error: Some(true),
+                    model_output: Some(ToolPresentation {
+                        text: error.clone(),
+                        media: Vec::new(),
+                    }),
+                    ..ToolOutput::new(EditFileOutput {
+                        replacements: 0,
+                        total_matches,
+                        size: original_size,
+                        sha256: Some(original_sha256),
+                        diff: None,
+                        error: Some(error),
+                    })
+                });
+            }
 
             let replacements = if args.limit == 0 {
                 total_matches
@@ -157,66 +279,116 @@ impl Tool<BaseCtx> for EditFileTool {
                 total_matches.min(args.limit)
             };
 
-            let output = if total_matches == 0 || args.old_string == args.new_string {
-                EditFileOutput {
-                    replacements,
-                    total_matches,
-                    size: original_size,
-                }
-            } else {
-                // `old_string`, `new_string`, and `limit` are all model-supplied, so the
-                // replacement can expand the file without bound: 10 MiB of single-byte matches
-                // against an 8 KiB replacement is ~85 GiB, and an allocation failure aborts the
-                // whole process rather than failing this one call. The input cap bounds the
-                // input, so bound the output the same way and reject before allocating.
-                let projected_len = text
-                    .len()
-                    .saturating_sub(replacements.saturating_mul(args.old_string.len()))
-                    .saturating_add(replacements.saturating_mul(args.new_string.len()));
-                if projected_len as u64 > MAX_FILE_SIZE_BYTES {
-                    return Err(format!(
-                        "Edit result exceeds the maximum file size (workspace: {}, requested_path: {}, resolved_path: {}, projected_size: {projected_len}, max_size: {MAX_FILE_SIZE_BYTES}, replacements: {replacements})",
-                        workspace_display,
-                        args.path,
-                        resolved_path.display(),
-                    )
-                    .into());
-                }
+            // `old_string`, `new_string`, and `limit` are all model-supplied, so the
+            // replacement can expand the file without bound: 10 MiB of single-byte matches
+            // against an 8 KiB replacement is ~85 GiB, and an allocation failure aborts the
+            // whole process rather than failing this one call. The input cap bounds the
+            // input, so bound the output the same way and reject before allocating.
+            let projected_len = text
+                .len()
+                .saturating_sub(replacements.saturating_mul(args.old_string.len()))
+                .saturating_add(replacements.saturating_mul(args.new_string.len()));
+            if projected_len as u64 > MAX_FILE_SIZE_BYTES {
+                return Err(format!(
+                    "Edit result exceeds the maximum file size (workspace: {}, requested_path: {}, resolved_path: {}, projected_size: {projected_len}, max_size: {MAX_FILE_SIZE_BYTES}, replacements: {replacements})",
+                    workspace_display,
+                    args.path,
+                    resolved_path.display(),
+                )
+                .into());
+            }
 
-                let updated = if args.limit == 0 {
-                    text.replace(&args.old_string, &args.new_string)
-                } else {
-                    text.replacen(&args.old_string, &args.new_string, args.limit)
-                };
-                let updated_bytes = encode_file_text(&updated, &encoding).map_err(|err| match err {
-                    FileTextEncodeError::UnsupportedEncoding => format!(
-                        "Unsupported text encoding while editing file (workspace: {}, requested_path: {}, resolved_path: {}, encoding: {})",
-                        workspace_display,
-                        args.path,
-                        resolved_path.display(),
-                        encoding
-                    ),
-                    FileTextEncodeError::UnmappableCharacters => format!(
-                        "Failed to encode edited file (workspace: {}, requested_path: {}, resolved_path: {}, encoding: {}): {err}",
-                        workspace_display,
-                        args.path,
-                        resolved_path.display(),
-                        encoding
-                    ),
-                })?;
-                let size = updated_bytes.len() as u64;
-                target.write_atomic(&updated_bytes).await?;
-                EditFileOutput {
-                    replacements,
-                    total_matches,
-                    size,
-                }
+            let updated = if args.limit == 0 {
+                text.replace(&args.old_string, &args.new_string)
+            } else {
+                text.replacen(&args.old_string, &args.new_string, args.limit)
+            };
+            let updated_bytes = encode_file_text(&updated, &encoding).map_err(|err| match err {
+                FileTextEncodeError::UnsupportedEncoding => format!(
+                    "Unsupported text encoding while editing file (workspace: {}, requested_path: {}, resolved_path: {}, encoding: {})",
+                    workspace_display,
+                    args.path,
+                    resolved_path.display(),
+                    encoding
+                ),
+                FileTextEncodeError::UnmappableCharacters => format!(
+                    "Failed to encode edited file (workspace: {}, requested_path: {}, resolved_path: {}, encoding: {}): {err}",
+                    workspace_display,
+                    args.path,
+                    resolved_path.display(),
+                    encoding
+                ),
+            })?;
+            let size = updated_bytes.len() as u64;
+            let new_sha256 = hex::encode(Sha256::digest(&updated_bytes));
+            target.write_atomic(&updated_bytes).await?;
+
+            let raw_diff = compact_unified_diff(&args.path, None, &text, &updated, 2);
+            let diff_preview = preview_output(&raw_diff, MAX_EDIT_DIFF_BYTES).text;
+            let model_text = format!(
+                "Edited {} ({replacements} of {total_matches} match(es) replaced, {size} bytes, sha256: {new_sha256})\n{diff_preview}",
+                args.path
+            );
+            let output = EditFileOutput {
+                replacements,
+                total_matches,
+                size,
+                sha256: Some(new_sha256),
+                diff: Some(diff_preview),
+                error: None,
             };
 
-            Ok(ToolOutput::new(output))
+            Ok(ToolOutput {
+                model_output: Some(ToolPresentation {
+                    text: model_text,
+                    media: Vec::new(),
+                }),
+                ..ToolOutput::new(output)
+            })
         })
         .await
     }
+}
+
+fn build_no_match_diagnostic(path: &str, text: &str, old_string: &str) -> String {
+    let mut msg = format!("old_string was not found in {path}; file was left unchanged.");
+
+    // Check line-ending mismatch (CRLF vs LF).
+    let norm_text = text.replace("\r\n", "\n");
+    let norm_old = old_string.replace("\r\n", "\n");
+    if norm_text.contains(&norm_old) {
+        msg.push_str(" Hint: content matches after normalizing CRLF/LF line endings.");
+        return msg;
+    }
+
+    // Check trimmed first non-empty line for indentation / whitespace differences.
+    if let Some(needle) = old_string
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+    {
+        let mut near_lines = Vec::new();
+        for (idx, line) in text.lines().enumerate() {
+            if line.trim() == needle || (needle.len() >= 6 && line.contains(needle)) {
+                let preview = if line.len() > 120 {
+                    let cut = crate::grapheme_safe_cutoff(line, 120);
+                    format!("{}…", &line[..cut])
+                } else {
+                    line.to_string()
+                };
+                near_lines.push(format!("  L{}: {}", idx + 1, preview));
+                if near_lines.len() >= 3 {
+                    break;
+                }
+            }
+        }
+        if !near_lines.is_empty() {
+            msg.push_str("\nClosest matching line(s) in file:\n");
+            msg.push_str(&near_lines.join("\n"));
+        }
+    }
+
+    msg
 }
 
 #[cfg(test)]
@@ -309,7 +481,14 @@ mod tests {
         assert_eq!(definition.strict, Some(true));
         assert_eq!(
             definition.parameters["required"],
-            json!(["path", "old_string", "new_string", "limit"])
+            json!([
+                "path",
+                "old_string",
+                "new_string",
+                "limit",
+                "replace_all",
+                "expected_sha256"
+            ])
         );
 
         let unchanged = tool
@@ -319,14 +498,23 @@ mod tests {
                     path: "notes.txt".to_string(),
                     old_string: "alpha".to_string(),
                     new_string: "alpha".to_string(),
-                    limit: 0,
+                    ..Default::default()
                 },
                 Vec::new(),
             )
             .await
             .unwrap();
-        assert_eq!(unchanged.output.replacements, 2);
+        assert_eq!(unchanged.is_error, Some(true));
+        assert_eq!(unchanged.output.replacements, 0);
         assert_eq!(unchanged.output.total_matches, 2);
+        assert!(
+            unchanged
+                .output
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("identical")
+        );
         assert_eq!(
             tokio::fs::read_to_string(&target).await.unwrap(),
             "alpha alpha"
@@ -339,7 +527,7 @@ mod tests {
                     path: "missing.txt".to_string(),
                     old_string: "alpha".to_string(),
                     new_string: "beta".to_string(),
-                    limit: 0,
+                    ..Default::default()
                 },
                 Vec::new(),
             )
@@ -360,7 +548,7 @@ mod tests {
                     path: "ignored.txt".to_string(),
                     old_string: "ignored".to_string(),
                     new_string: "ignored".to_string(),
-                    limit: 0,
+                    ..Default::default()
                 },
                 Vec::new(),
             )
@@ -392,7 +580,8 @@ mod tests {
                     path: "notes.txt".to_string(),
                     old_string: "alpha".to_string(),
                     new_string: "omega".to_string(),
-                    limit: 0,
+                    replace_all: true,
+                    ..Default::default()
                 },
                 Vec::new(),
             )
@@ -407,7 +596,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replaces_all_occurrences_in_utf8_file() {
+    async fn replaces_all_occurrences_when_replace_all_is_true() {
         let temp_dir = TestTempDir::new().await;
         let workspace = temp_dir.path().join("workspace");
         let target = workspace.join("notes.txt");
@@ -423,22 +612,33 @@ mod tests {
                     path: "notes.txt".to_string(),
                     old_string: "alpha".to_string(),
                     new_string: "omega".to_string(),
-                    limit: 0,
+                    replace_all: true,
+                    ..Default::default()
                 },
                 Vec::new(),
             )
             .await
             .unwrap();
 
+        assert_eq!(result.is_error, None);
         assert_eq!(result.output.replacements, 3);
         assert_eq!(result.output.total_matches, 3);
         assert_eq!(result.output.size, 22);
+        assert!(result.output.sha256.is_some());
+        assert!(
+            result
+                .output
+                .diff
+                .as_deref()
+                .unwrap()
+                .contains("-alpha beta alpha")
+        );
         let written = tokio::fs::read_to_string(&target).await.unwrap();
         assert_eq!(written, "omega beta omega\nomega");
     }
 
     #[tokio::test]
-    async fn defaults_limit_to_replace_all_when_missing_from_raw_args() {
+    async fn rejects_ambiguous_multi_match_by_default_with_line_numbers() {
         let temp_dir = TestTempDir::new().await;
         let workspace = temp_dir.path().join("workspace");
         let target = workspace.join("notes.txt");
@@ -460,10 +660,14 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(result.output["replacements"], 3);
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(result.output["replacements"], 0);
         assert_eq!(result.output["total_matches"], 3);
+        let err = result.output["error"].as_str().unwrap();
+        assert!(err.contains("matched 3 times"));
+        assert!(err.contains("lines 1, 1, 2"));
         let written = tokio::fs::read_to_string(&target).await.unwrap();
-        assert_eq!(written, "omega beta omega\nomega");
+        assert_eq!(written, "alpha beta alpha\nalpha");
     }
 
     #[tokio::test]
@@ -484,6 +688,7 @@ mod tests {
                     old_string: "alpha".to_string(),
                     new_string: "x".to_string(),
                     limit: 1,
+                    ..Default::default()
                 },
                 Vec::new(),
             )
@@ -513,7 +718,7 @@ mod tests {
                     path: "notes.txt".to_string(),
                     old_string: String::new(),
                     new_string: "world".to_string(),
-                    limit: 0,
+                    ..Default::default()
                 },
                 Vec::new(),
             )
@@ -524,32 +729,103 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn returns_zero_matches_when_old_string_is_missing() {
+    async fn flags_error_with_diagnostics_when_old_string_is_missing() {
         let temp_dir = TestTempDir::new().await;
         let workspace = temp_dir.path().join("workspace");
         let target = workspace.join("notes.txt");
         tokio::fs::create_dir_all(&workspace).await.unwrap();
-        tokio::fs::write(&target, "hello").await.unwrap();
+        tokio::fs::write(&target, "  hello world\nsecond line\n")
+            .await
+            .unwrap();
 
         let result = edit_tool(&workspace)
             .call(
                 mock_ctx(),
                 EditFileArgs {
                     path: "notes.txt".to_string(),
-                    old_string: "missing".to_string(),
-                    new_string: "world".to_string(),
-                    limit: 0,
+                    old_string: "hello world".to_string(),
+                    new_string: "goodbye".to_string(),
+                    ..Default::default()
                 },
                 Vec::new(),
             )
             .await
             .unwrap();
 
-        assert_eq!(result.output.replacements, 0);
-        assert_eq!(result.output.total_matches, 0);
-        assert_eq!(result.output.size, 5);
-        let written = tokio::fs::read_to_string(&target).await.unwrap();
-        assert_eq!(written, "hello");
+        assert_eq!(result.is_error, None);
+        assert_eq!(result.output.replacements, 1);
+
+        let missing = edit_tool(&workspace)
+            .call(
+                mock_ctx(),
+                EditFileArgs {
+                    path: "notes.txt".to_string(),
+                    old_string: "    second line".to_string(),
+                    new_string: "third line".to_string(),
+                    ..Default::default()
+                },
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(missing.is_error, Some(true));
+        assert_eq!(missing.output.replacements, 0);
+        assert_eq!(missing.output.total_matches, 0);
+        let err = missing.output.error.as_deref().unwrap();
+        assert!(err.contains("not found"));
+        assert!(err.contains("L2: second line"));
+    }
+
+    #[tokio::test]
+    async fn enforces_expected_sha256_precondition() {
+        let temp_dir = TestTempDir::new().await;
+        let workspace = temp_dir.path().join("workspace");
+        let target = workspace.join("notes.txt");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        tokio::fs::write(&target, "hello").await.unwrap();
+
+        let stale = edit_tool(&workspace)
+            .call(
+                mock_ctx(),
+                EditFileArgs {
+                    path: "notes.txt".to_string(),
+                    old_string: "hello".to_string(),
+                    new_string: "world".to_string(),
+                    expected_sha256: Some("0000".to_string()),
+                    ..Default::default()
+                },
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale.is_error, Some(true));
+        assert!(
+            stale
+                .output
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("Stale file version")
+        );
+        let actual_sha = stale.output.sha256.clone().unwrap();
+
+        let ok = edit_tool(&workspace)
+            .call(
+                mock_ctx(),
+                EditFileArgs {
+                    path: "notes.txt".to_string(),
+                    old_string: "hello".to_string(),
+                    new_string: "world".to_string(),
+                    expected_sha256: Some(actual_sha),
+                    ..Default::default()
+                },
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.is_error, None);
+        assert_eq!(ok.output.replacements, 1);
     }
 
     #[tokio::test]
@@ -568,7 +844,7 @@ mod tests {
                     path: "payload.bin".to_string(),
                     old_string: "foo".to_string(),
                     new_string: "bar".to_string(),
-                    limit: 0,
+                    ..Default::default()
                 },
                 Vec::new(),
             )
@@ -602,7 +878,8 @@ mod tests {
                     path: "notes.txt".to_string(),
                     old_string: "before".to_string(),
                     new_string: "after".to_string(),
-                    limit: 0,
+                    replace_all: true,
+                    ..Default::default()
                 },
                 Vec::new(),
             )
@@ -642,7 +919,8 @@ mod tests {
                     path: "notes.txt".to_string(),
                     old_string: "hello".to_string(),
                     new_string: "world".to_string(),
-                    limit: 0,
+                    replace_all: true,
+                    ..Default::default()
                 },
                 Vec::new(),
             )
@@ -676,7 +954,7 @@ mod tests {
                     path: "alias.txt".to_string(),
                     old_string: "before".to_string(),
                     new_string: "after".to_string(),
-                    limit: 0,
+                    ..Default::default()
                 },
                 Vec::new(),
             )

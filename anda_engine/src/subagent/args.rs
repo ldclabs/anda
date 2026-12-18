@@ -3,8 +3,21 @@ use super::*;
 /// Arguments used to run a subagent.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct SubAgentArgs {
-    /// Task prompt passed to the subagent.
+    /// Task prompt passed to the subagent (or command argument when `action` is a session control action).
+    #[serde(
+        default,
+        deserialize_with = "crate::extension::deserialize_null_default"
+    )]
     pub prompt: String,
+
+    /// Optional structured session control action.
+    ///
+    /// Defaults to `"run"` (blocking task or session task/slash command). Setting this to
+    /// `"status"`, `"wait"`, `"message"`, `"steer"`, `"stop_task"`, `"stop"`, or `"cancel"`
+    /// dispatches the corresponding session control operation without requiring `/command`
+    /// syntax inside `prompt` (and requires a non-empty `session` ID).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
 
     /// Optional session ID for non-blocking session mode.
     ///
@@ -23,11 +36,17 @@ pub struct SubAgentArgs {
     /// Subagents that need asynchronous tools should use session mode so background tool results can
     /// be fed back into later steps. In normal mode, asynchronous tool results cannot be delivered
     /// back into the completed subagent run.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::extension::deserialize_null_default"
+    )]
     pub session: String,
 
     /// Optional model label for this subagent run. When empty, the subagent default is used.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::extension::deserialize_null_default"
+    )]
     pub model: String,
 
     /// Optional reasoning/thinking effort for this subagent run.
@@ -53,7 +72,10 @@ impl SubAgentArgs {
         match serde_json::from_str::<Json>(&prompt) {
             Ok(Json::Object(args))
                 if args.keys().all(|key| {
-                    matches!(key.as_str(), "prompt" | "session" | "model" | "effort")
+                    matches!(
+                        key.as_str(),
+                        "prompt" | "action" | "session" | "model" | "effort"
+                    )
                 }) =>
             {
                 serde_json::from_value(Json::Object(args))
@@ -71,26 +93,44 @@ impl SubAgentArgs {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SubAgentManagerArgs {
     /// Operation to perform. Defaults to creating or updating a subagent.
-    #[serde(default = "default_manager_operation")]
+    #[serde(
+        default = "default_manager_operation",
+        deserialize_with = "deserialize_null_manager_operation"
+    )]
     pub operation: String,
 
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::extension::deserialize_null_default"
+    )]
     /// Subagent name to create, update, remove, or inspect.
     pub name: String,
 
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::extension::deserialize_null_default"
+    )]
     /// Short capability summary for the subagent.
     pub description: String,
 
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::extension::deserialize_null_default"
+    )]
     /// System instructions stored on the subagent.
     pub instructions: String,
 
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::extension::deserialize_null_default"
+    )]
     /// Tool names allowed for the subagent.
     pub tools: Vec<String>,
 
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::extension::deserialize_null_default"
+    )]
     /// Resource tags the subagent can consume.
     pub tags: Vec<String>,
 
@@ -99,7 +139,10 @@ pub struct SubAgentManagerArgs {
     pub output_schema: Option<Json>,
 
     /// Optional default model label used to run this subagent.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::extension::deserialize_null_default"
+    )]
     pub model: String,
 
     /// Optional default reasoning/thinking effort used to run this subagent.
@@ -108,24 +151,43 @@ pub struct SubAgentManagerArgs {
 
     /// Optional idle timeout, in seconds, for this subagent's sessions. `0` keeps the engine
     /// default. See [`SubAgent::idle_timeout`].
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::extension::deserialize_null_default"
+    )]
     pub idle_timeout: u64,
 
     /// Optional task to run immediately after creating or updating the subagent.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::extension::deserialize_null_default"
+    )]
     pub task: String,
 
     /// Optional session ID passed to the subagent when `task` is provided.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::extension::deserialize_null_default"
+    )]
     pub session: String,
 
     /// Persist the subagent to storage so it remains available after restart.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::extension::deserialize_null_default"
+    )]
     pub persist: bool,
 }
 
 fn default_manager_operation() -> String {
     "upsert".to_string()
+}
+
+fn deserialize_null_manager_operation<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_else(default_manager_operation))
 }
 
 impl Default for SubAgentManagerArgs {

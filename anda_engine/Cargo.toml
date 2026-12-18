@@ -54,6 +54,7 @@ tokio = { workspace = true }
 log = { workspace = true }
 serde-saphyr = { workspace = true }
 glob = { workspace = true }
+regex = { workspace = true }
 rmcp = { workspace = true }
 sse-stream = { workspace = true }
 rmcp-sse-stream = { workspace = true }

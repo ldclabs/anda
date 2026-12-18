@@ -19,6 +19,7 @@ use crate::{
 const TODO_OP_READ: &str = "read";
 const TODO_OP_SET: &str = "set";
 const TODO_OP_UPDATE: &str = "update";
+const TODO_OP_DELETE: &str = "delete";
 const TODO_STATUS_PENDING: &str = "pending";
 const TODO_STATUS_IN_PROGRESS: &str = "in_progress";
 const TODO_STATUS_COMPLETED: &str = "completed";
@@ -57,6 +58,11 @@ impl TodoSession {
     /// Patches by ID atomically. New IDs require nonempty content.
     pub fn update(&self, items: Vec<TodoItemInput>) -> Result<Vec<TodoItem>, String> {
         self.inner.write().update(items)
+    }
+
+    /// Removes tasks by ID atomically, preserving the order of remaining items.
+    pub fn delete(&self, items: Vec<TodoItemInput>) -> Result<Vec<TodoItem>, String> {
+        self.inner.write().delete(items)
     }
 
     /// Returns the current ordered list.
@@ -130,6 +136,20 @@ impl TodoStore {
                 next.push(item);
             }
         }
+        self.commit(next)
+    }
+
+    /// Removes matching task IDs atomically while preserving existing order.
+    pub fn delete(&mut self, items: Vec<TodoItemInput>) -> Result<Vec<TodoItem>, String> {
+        let items = normalize_items(items)?;
+        let remove: std::collections::HashSet<String> =
+            items.into_iter().map(|item| item.id).collect();
+        let next = self
+            .items
+            .iter()
+            .filter(|item| !remove.contains(&item.id))
+            .cloned()
+            .collect();
         self.commit(next)
     }
 
@@ -210,11 +230,11 @@ impl TodoStore {
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TodoArgs {
-    /// read: return full list. set: replace list. update: patch changed IDs.
+    /// read: return full list. set: replace list. update: patch changed IDs. delete: remove IDs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("enum" = [TODO_OP_READ, TODO_OP_SET, TODO_OP_UPDATE, null], "default" = TODO_OP_READ))]
+    #[schemars(extend("enum" = [TODO_OP_READ, TODO_OP_SET, TODO_OP_UPDATE, TODO_OP_DELETE, null], "default" = TODO_OP_READ))]
     pub op: Option<String>,
-    /// Required for set/update; [] explicitly clears on set. New IDs need content.
+    /// Required for set/update/delete; [] explicitly clears on set. New IDs need content; delete needs only ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub items: Option<Vec<TodoItemInput>>,
     /// Optional reason for changing the plan, up to 2048 UTF-8 bytes.
@@ -367,7 +387,7 @@ impl TodoTool {
     pub const NAME: &'static str = "todo";
     /// Creates a task tool for complex work; simple tasks need no plan.
     pub fn new() -> Self {
-        Self { description: "Session task list for complex work. Use set to create/replace a plan, update with changed IDs, read to recover the full list. Writes return counts only. New tasks need content. Only set with items=[] clears the list. Explain scope changes; mark completed work promptly. Prefer one in_progress task per worker; shared sessions can have several. Skip plans for simple work.".into() }
+        Self { description: "Session task list for complex work. Use set to create/replace a plan, update with changed IDs, delete with IDs to remove items, read to recover the full list. Writes return counts only. New tasks need content. Only set with items=[] clears the list. Explain scope changes; mark completed work promptly. Prefer one in_progress task per worker; shared sessions can have several. Skip plans for simple work.".into() }
     }
     /// Overrides the model-facing description.
     pub fn with_description(mut self, description: String) -> Self {
@@ -410,16 +430,22 @@ impl Tool<BaseCtx> for TodoTool {
                 Err("explanation exceeds 2048 bytes".into())
             } else {
                 match op.as_str() {
-                    "" | TODO_OP_READ if args.items.is_none() && args.explanation.is_none() => {
+                    "" | TODO_OP_READ
+                        if args.items.as_deref().is_none_or(<[_]>::is_empty)
+                            && args.explanation.is_none() =>
+                    {
                         Ok((session.snapshot(), true))
                     }
-                    "" | TODO_OP_READ => Err("read does not accept items or explanation".into()),
-                    TODO_OP_SET | TODO_OP_UPDATE => match args.items {
+                    "" | TODO_OP_READ => {
+                        Err("read does not accept non-empty items or explanation".into())
+                    }
+                    TODO_OP_SET | TODO_OP_UPDATE | TODO_OP_DELETE => match args.items {
                         Some(items) => {
-                            let result = if op == TODO_OP_SET {
-                                session.set(items)
-                            } else {
-                                session.update(items)
+                            let result = match op.as_str() {
+                                TODO_OP_SET => session.set(items),
+                                TODO_OP_UPDATE => session.update(items),
+                                TODO_OP_DELETE => session.delete(items),
+                                _ => unreachable!(),
                             };
                             result.map(|items| (items, false))
                         }
@@ -427,7 +453,7 @@ impl Tool<BaseCtx> for TodoTool {
                             "items are required for {op}; use [] to explicitly clear with set"
                         )),
                     },
-                    _ => Err("unknown op; use read, set, or update".into()),
+                    _ => Err("unknown op; use read, set, update, or delete".into()),
                 }
             };
             let (items, include_items, error) = match result {

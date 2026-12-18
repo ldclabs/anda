@@ -2,7 +2,10 @@
 //! can register filesystem tools without granting command execution.
 
 use super::{
-    fs::{ApplyPatchTool, EditFileTool, ReadFileTool, SearchFileTool, WriteFileTool},
+    fs::{
+        ApplyPatchTool, EditFileTool, ReadFileTool, SearchContentTool, SearchFileTool,
+        WriteFileTool,
+    },
     shell::{CustomEnv, Executor, NativeRuntime, ShellCommandTool, ShellSessionTool},
 };
 use crate::context::BaseCtx;
@@ -27,11 +30,13 @@ pub fn coding_tools(
 pub fn readonly_file_tools(workspace: PathBuf) -> Result<ToolSet<BaseCtx>, BoxError> {
     let mut tools = ToolSet::new();
     tools.add(Arc::new(ReadFileTool::new(workspace.clone())))?;
-    tools.add(Arc::new(SearchFileTool::new(workspace)))?;
+    tools.add(Arc::new(SearchFileTool::new(workspace.clone())))?;
+    tools.add(Arc::new(SearchContentTool::new(workspace)))?;
     Ok(tools)
 }
 
-/// The legacy four-tool filesystem bundle for hosts without a shell.
+/// Filesystem tool bundle for hosts without a shell (`read_file`, `search_file`,
+/// `search_content`, `edit_file`, `write_file`).
 pub fn file_tools(workspace: PathBuf) -> Result<ToolSet<BaseCtx>, BoxError> {
     let mut tools = readonly_file_tools(workspace.clone())?;
     tools.add(Arc::new(EditFileTool::new(workspace.clone())))?;

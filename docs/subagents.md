@@ -44,7 +44,11 @@ carry cumulative worker usage. Nested forwarding computes deltas and forwards
 each visible result once: progress carries the output, the turn-completion
 notice adds only new artifacts, and closure does not repeat the final idle result.
 
-Existing `/status`, `/steer`, `/stop`, `/stop_task`, and `/cancel` controls remain.
+Existing `/status`, `/steer`, `/stop`, `/stop_task`, and `/cancel` controls remain,
+and callers can alternatively pass the structured `action` parameter (`"run"`,
+`"status"`, `"wait"`, `"message"`, `"steer"`, `"stop_task"`, `"stop"`, or
+`"cancel"`) alongside a non-empty `session` ID (with any command argument in
+`prompt`, which may be empty or null for `status`/`wait`).
 `/status` includes execution identity, work-turn count, event cursor, and queued
 notification count. A bounded terminal snapshot remains available after cleanup. A closed event makes
 the terminal result observable; an alias may briefly reject reuse until its final

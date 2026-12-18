@@ -5,24 +5,36 @@
 
 use anda_core::{
     BoxError, FunctionDefinition, Resource, StateFeatures, Tool, ToolGroupInfo, ToolOutput,
+    ToolPresentation,
 };
 use glob::{MatchOptions, glob_with};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::path::{Component, Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Component, Path, PathBuf},
+    time::SystemTime,
+};
 
 use super::{
     WorkspaceScope, ensure_path_in_workspace, ensure_path_in_workspace_namespace,
     format_workspaces, nearest_existing_ancestor, normalize_relative_path, normalize_workspaces,
-    path_contains_parent_reference, resolve_workspace_path, workspace_access_error,
+    path_contains_parent_reference, resolve_workspace_path,
+    walker::{
+        WalkOptions, collect_workspace_entries, compile_relative_globs, expand_braces,
+        load_gitignore_for_dir, matches_anchored_glob, pattern_mentions_dot_dir,
+    },
+    workspace_access_error,
 };
 use crate::{
     context::BaseCtx,
-    extension::{hooked_call, tool_definition},
+    extension::{deserialize_null_default, hooked_call, tool_definition},
     hook::DynToolHook,
 };
 
-const DEFAULT_LIMIT: usize = 1000;
+const DEFAULT_LIMIT: usize = 200;
+const MAX_LIMIT: usize = 1000;
+const MAX_SEARCH_OUTPUT_BYTES: usize = 32 * 1024;
 /// Hard cap on collected matches across all workspaces.
 const MAX_GLOB_MATCHES: usize = 10_000;
 /// Caps entries yielded by glob before containment filtering. Non-matching directory
@@ -32,11 +44,21 @@ const MAX_GLOB_SCANNED: usize = 200_000;
 /// Arguments for filesystem glob operations.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 pub struct SearchFileArgs {
-    /// Relative or absolute glob pattern. Relative patterns are expanded in all configured workspace namespaces; absolute patterns must be inside one configured workspace.
+    /// Relative or absolute glob pattern (supports `*`, `?`, `[...]`, `**`, and `{a,b}` brace alternatives). Relative patterns are expanded in all configured workspace namespaces; absolute patterns must be inside one configured workspace.
     pub pattern: String,
-    /// Maximum number of matches to return (default: 0, which applies the built-in limit of 1000)
-    #[serde(default)]
+    /// Maximum number of matches to return (default: 0, which applies the built-in default of 200; capped at 1000).
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub limit: usize,
+    /// Zero-based offset into the sorted match list for pagination (default: 0).
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub offset: usize,
+    /// Include paths ignored by `.gitignore` and `.git` (default: false).
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub include_ignored: bool,
+    /// Ordering of returned matches: `"path"` (alphabetical, default) or `"mtime"` (most recently modified first).
+    #[serde(default)]
+    #[schemars(extend("enum" = ["path", "mtime", null]))]
+    pub sort_by: Option<String>,
 }
 
 /// Normalized result returned by a filesystem glob operation.
@@ -44,8 +66,14 @@ pub struct SearchFileArgs {
 pub struct SearchFileOutput {
     /// Matching paths relative to the workspace root.
     pub paths: Vec<String>,
-    /// Total matches before applying `limit`.
+    /// Total matches before applying `offset` and `limit`.
     pub total_matches: usize,
+    /// True when more matches exist beyond this page (`next_offset` is set) or output hit the byte cap.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    /// Zero-based offset for the next page when more matches remain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
     /// True when scanning stopped early at the internal match cap; `total_matches`
     /// is a lower bound. Narrow the pattern to see the rest.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -83,7 +111,7 @@ impl SearchFileTool {
     {
         let workspaces = normalize_workspaces(workspaces);
         let description = format!(
-            "Find paths that match a glob pattern (`*`, `?`, `[...]`, and `**` for any depth) in the workspace directories ({}). It matches paths only and does not search file contents. Returns workspace-relative paths up to limit (default 1000); total_matches counts every match, and scan_truncated marks it as a lower bound when the scan hit its internal cap.",
+            "Find paths that match a glob pattern (`*`, `?`, `[...]`, `**`, and `{{a,b}}` brace alternatives) in the workspace directories ({}). Matches paths only (use `search_content` to search inside file contents). Respects `.gitignore` and skips `.git` by default (set `include_ignored=true` to include them). Supports sorting by `path` or `mtime` and pagination with `offset` and `limit` (default 200, capped at 1000 and 32 KiB inline output).",
             format_workspaces(&workspaces)
         );
         Self {
@@ -127,15 +155,28 @@ impl Tool<BaseCtx> for SearchFileTool {
     ) -> Result<ToolOutput<Self::Output>, BoxError> {
         let ctx = &ctx;
         hooked_call(ctx, args, |args| async move {
+            let sort_by = args
+                .sort_by
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "path".to_string());
+            if !matches!(sort_by.as_str(), "path" | "mtime") {
+                return Err(format!("Unsupported sort_by {:?}; use \"path\" or \"mtime\"", sort_by).into());
+            }
+
             let scope = WorkspaceScope::for_call(ctx.meta(), &self.workspaces).await;
+            let expanded_patterns = expand_braces(&args.pattern);
             let mut searches = Vec::new();
             let mut errors = Vec::new();
             for workspace in scope.roots() {
-                match resolve_glob_pattern(workspace, &args.pattern).await {
-                    Ok((resolved, pattern, restrict)) => {
-                        searches.push((workspace.clone(), resolved, pattern, restrict));
+                for expanded in &expanded_patterns {
+                    match resolve_glob_pattern(workspace, expanded).await {
+                        Ok((resolved, pattern, restrict)) => {
+                            searches.push((workspace.clone(), resolved, pattern, restrict));
+                        }
+                        Err(err) => errors.push(format!("{}: {err}", workspace.display())),
                     }
-                    Err(err) => errors.push(format!("{}: {err}", workspace.display())),
                 }
             }
             if searches.is_empty() {
@@ -143,17 +184,113 @@ impl Tool<BaseCtx> for SearchFileTool {
                     "Glob pattern", "requested_pattern", &args.pattern, scope.roots(), errors,
                 ));
             }
+            let include_ignored = args.include_ignored || pattern_mentions_dot_dir(&args.pattern);
+            let limit = if args.limit == 0 {
+                DEFAULT_LIMIT
+            } else {
+                args.limit.min(MAX_LIMIT)
+            };
+            let offset = args.offset;
             let cancellation = ctx.cancellation_token().child_token();
             let _cancel_on_drop = cancellation.clone().drop_guard();
             let cancellation_token = cancellation.clone();
             let worker = tokio::task::spawn_blocking(move || {
-                let mut paths = Vec::new();
+                let mut entries: BTreeMap<String, (bool, Option<SystemTime>)> = BTreeMap::new();
                 let mut scan_truncated = false;
                 let mut scanned = 0usize;
                 'workspaces: for (workspace, resolved_workspace, pattern, restrict_to_workspace_targets)
                     in searches
                 {
                     let workspace_display = workspace.display().to_string();
+                    if !restrict_to_workspace_targets
+                        && let Some(rel_pattern) =
+                            workspace_relative_glob_pattern(&pattern, &workspace, &resolved_workspace)
+                    {
+                        let dir_only = rel_pattern.ends_with('/');
+                        let trimmed_pattern = rel_pattern.trim_end_matches('/');
+                        let compiled = compile_relative_globs(trimmed_pattern).map_err(|err| {
+                            format!(
+                                "Invalid glob pattern (workspace: {}, requested_pattern: {}, expanded_pattern: {}): {err}",
+                                workspace_display, args.pattern, pattern
+                            )
+                        })?;
+                        let prefix_dir = literal_relative_dir_prefix(trimmed_pattern);
+                        let start_dir = if prefix_dir.is_empty() {
+                            resolved_workspace.clone()
+                        } else {
+                            let candidate = resolved_workspace.join(&prefix_dir);
+                            match std::fs::canonicalize(&candidate) {
+                                Ok(canon)
+                                    if canon.is_dir()
+                                        && ensure_path_in_workspace(&resolved_workspace, &canon)
+                                            .is_ok() =>
+                                {
+                                    if !include_ignored
+                                        && load_gitignore_for_dir(&resolved_workspace, &canon)
+                                            .is_path_or_ancestor_ignored(&prefix_dir, true)
+                                    {
+                                        continue;
+                                    }
+                                    canon
+                                }
+                                _ => continue,
+                            }
+                        };
+                        let max_dir_slashes = (!trimmed_pattern.contains("**"))
+                            .then(|| trimmed_pattern.matches('/').count());
+                        let remaining_scan = MAX_GLOB_SCANNED.saturating_sub(scanned);
+                        if remaining_scan == 0 {
+                            scan_truncated = true;
+                            break 'workspaces;
+                        }
+                        let mut local_scanned = 0usize;
+                        let hit_scan_cap = collect_workspace_entries(
+                            &resolved_workspace,
+                            &start_dir,
+                            WalkOptions {
+                                start_rel_override: (!prefix_dir.is_empty())
+                                    .then_some(prefix_dir.as_str()),
+                                include_ignored,
+                                max_dir_slashes,
+                                max_scanned: remaining_scan,
+                            },
+                            &cancellation_token,
+                            |entry| {
+                                local_scanned += 1;
+                                if dir_only && !entry.is_dir {
+                                    return Ok(true);
+                                }
+                                if !matches_anchored_glob(&compiled, &entry.rel_path) {
+                                    return Ok(true);
+                                }
+                                if !entries.contains_key(&entry.rel_path)
+                                    && entries.len() >= MAX_GLOB_MATCHES
+                                {
+                                    scan_truncated = true;
+                                    return Ok(false);
+                                }
+                                let mtime = entry
+                                    .resolved_path
+                                    .as_ref()
+                                    .and_then(|p| std::fs::metadata(p).ok())
+                                    .and_then(|m| m.modified().ok());
+                                entries
+                                    .entry(entry.rel_path)
+                                    .or_insert((entry.is_dir, mtime));
+                                Ok(true)
+                            },
+                        )
+                        .map_err(|err| -> BoxError { err.into() })?;
+                        scanned = scanned.saturating_add(local_scanned);
+                        if hit_scan_cap || scan_truncated {
+                            scan_truncated = true;
+                            break 'workspaces;
+                        }
+                        continue;
+                    }
+
+                    let gitignore = (!include_ignored)
+                        .then(|| load_gitignore_for_dir(&resolved_workspace, &resolved_workspace));
                     for entry in glob_with(&pattern, glob_match_options())
                         .map_err(|err| {
                             format!(
@@ -208,8 +345,8 @@ impl Tool<BaseCtx> for SearchFileTool {
                         let relative = match relative_match_path(&path, &workspace, &resolved_workspace) {
                             Some(relative) => relative,
                             None => {
-                                let resolved = match resolved_path {
-                                    Some(resolved) => resolved,
+                                let resolved = match resolved_path.as_ref() {
+                                    Some(resolved) => resolved.clone(),
                                     None => match std::fs::canonicalize(&path) {
                                         Ok(resolved) => resolved,
                                         Err(_) => continue,
@@ -222,30 +359,77 @@ impl Tool<BaseCtx> for SearchFileTool {
                             }
                         };
 
-                        if paths.len() >= MAX_GLOB_MATCHES {
+                        let meta = resolved_path
+                            .as_ref()
+                            .and_then(|p| std::fs::metadata(p).ok());
+                        let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+                        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+
+                        if let Some(gitignore) = &gitignore {
+                            let canonical_rel = resolved_path
+                                .as_ref()
+                                .and_then(|p| p.strip_prefix(&resolved_workspace).ok())
+                                .map(normalize_relative_path)
+                                .unwrap_or_else(|| relative.clone());
+                            if gitignore.is_path_or_ancestor_ignored(&canonical_rel, is_dir) {
+                                continue;
+                            }
+                        }
+
+                        if !entries.contains_key(&relative) && entries.len() >= MAX_GLOB_MATCHES {
                             scan_truncated = true;
                             break 'workspaces;
                         }
-                        paths.push(relative);
+                        entries.entry(relative).or_insert((is_dir, mtime));
                     }
                 }
-                paths.sort();
-                paths.dedup();
 
-                let total_matches = paths.len();
-                paths.truncate(if args.limit == 0 {
-                    DEFAULT_LIMIT
-                } else {
-                    args.limit
-                });
+                let mut ordered: Vec<(String, bool, Option<SystemTime>)> = entries
+                    .into_iter()
+                    .map(|(path, (is_dir, mtime))| (path, is_dir, mtime))
+                    .collect();
+                if sort_by == "mtime" {
+                    ordered.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+                }
 
+                let total_matches = ordered.len();
+                let mut paths = Vec::new();
+                let mut display_lines = Vec::new();
+                let mut approx_bytes = 0usize;
+                let mut hit_byte_cap = false;
+
+                for (path, is_dir, _) in ordered.into_iter().skip(offset).take(limit) {
+                    let display = if is_dir {
+                        format!("{path}/")
+                    } else {
+                        path.clone()
+                    };
+                    let entry_bytes = display.len() + 2;
+                    if !paths.is_empty() && approx_bytes.saturating_add(entry_bytes) > MAX_SEARCH_OUTPUT_BYTES {
+                        hit_byte_cap = true;
+                        break;
+                    }
+                    approx_bytes = approx_bytes.saturating_add(entry_bytes);
+                    paths.push(path);
+                    display_lines.push(display);
+                }
+
+                let next_offset = offset.saturating_add(paths.len());
+                let has_more = next_offset < total_matches;
+                let truncated = has_more || hit_byte_cap;
                 let output = SearchFileOutput {
                     paths,
                     total_matches,
+                    truncated,
+                    next_offset: has_more.then_some(next_offset),
                     scan_truncated,
                 };
+                let presentation = format_search_file_presentation(&display_lines, &output);
 
-                Ok(ToolOutput::new(output))
+                Ok(ToolOutput {
+                    model_output: Some(presentation),
+                    ..ToolOutput::new(output)
+                })
             });
             tokio::select! {
                 biased;
@@ -360,6 +544,85 @@ fn relative_match_path(path: &Path, workspace: &Path, resolved_workspace: &Path)
         .map(normalize_relative_path)
 }
 
+fn workspace_relative_glob_pattern(
+    pattern: &str,
+    workspace: &Path,
+    resolved_workspace: &Path,
+) -> Option<String> {
+    let path = Path::new(pattern);
+    let raw_rel = path
+        .strip_prefix(workspace)
+        .or_else(|_| path.strip_prefix(resolved_workspace))
+        .ok()?;
+    let rel = normalize_relative_path(raw_rel);
+    let rel = rel.strip_prefix("./").unwrap_or(&rel);
+    if rel.is_empty() || rel == "." {
+        return None;
+    }
+    let trailing_slash = pattern.ends_with('/') || pattern.ends_with('\\');
+    if trailing_slash && !rel.ends_with('/') {
+        Some(format!("{rel}/"))
+    } else {
+        Some(rel.to_string())
+    }
+}
+
+/// Returns the longest literal directory prefix before the final segment or first glob metacharacter.
+fn literal_relative_dir_prefix(rel_pattern: &str) -> String {
+    let parts: Vec<&str> = rel_pattern.split('/').collect();
+    if parts.len() <= 1 {
+        return String::new();
+    }
+    let mut prefix = Vec::new();
+    for segment in &parts[..parts.len() - 1] {
+        if segment.is_empty()
+            || *segment == "."
+            || *segment == ".."
+            || has_glob_metacharacters(std::ffi::OsStr::new(segment))
+        {
+            break;
+        }
+        prefix.push(*segment);
+    }
+    prefix.join("/")
+}
+
+fn format_search_file_presentation(
+    display_lines: &[String],
+    output: &SearchFileOutput,
+) -> ToolPresentation {
+    if display_lines.is_empty() {
+        let mut text = "No matching paths found.".to_string();
+        if output.scan_truncated {
+            text.push_str(" (scan cap reached; narrow the pattern)");
+        }
+        return ToolPresentation {
+            text,
+            media: Vec::new(),
+        };
+    }
+
+    let mut text = display_lines.join("\n");
+    let mut footer = format!(
+        "\n[showing {} of {} matches",
+        display_lines.len(),
+        output.total_matches
+    );
+    if output.scan_truncated {
+        footer.push_str("+, scan cap reached");
+    }
+    if let Some(next_offset) = output.next_offset {
+        footer.push_str(&format!("; pass offset={next_offset} for next page"));
+    }
+    footer.push(']');
+    text.push_str(&footer);
+
+    ToolPresentation {
+        text,
+        media: Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,7 +726,7 @@ mod tests {
         assert_eq!(definition.strict, Some(true));
         assert_eq!(
             definition.parameters["required"],
-            json!(["pattern", "limit"])
+            json!(["pattern", "limit", "offset", "include_ignored", "sort_by"])
         );
 
         let empty_err = tool
@@ -471,7 +734,7 @@ mod tests {
                 mock_ctx(),
                 SearchFileArgs {
                     pattern: "   ".to_string(),
-                    limit: 0,
+                    ..Default::default()
                 },
                 Vec::new(),
             )
@@ -488,7 +751,7 @@ mod tests {
                 mock_ctx(),
                 SearchFileArgs {
                     pattern: "src/../src/*.rs".to_string(),
-                    limit: 0,
+                    ..Default::default()
                 },
                 Vec::new(),
             )
@@ -508,6 +771,7 @@ mod tests {
                 SearchFileArgs {
                     pattern: "ignored/*.txt".to_string(),
                     limit: 100,
+                    ..Default::default()
                 },
                 Vec::new(),
             )
@@ -515,6 +779,124 @@ mod tests {
             .unwrap();
         assert_eq!(hooked.output.total_matches, 2);
         assert_eq!(hooked.output.paths, ["src/a.rs", "hook-added.rs"]);
+    }
+
+    #[tokio::test]
+    async fn supports_brace_expansion_gitignore_and_pagination() {
+        let temp_dir = TestTempDir::new().await;
+        let workspace = temp_dir.path().join("workspace");
+        tokio::fs::create_dir_all(workspace.join("src"))
+            .await
+            .unwrap();
+        tokio::fs::create_dir_all(workspace.join("target"))
+            .await
+            .unwrap();
+        tokio::fs::write(workspace.join(".gitignore"), "target/\n")
+            .await
+            .unwrap();
+        tokio::fs::write(workspace.join("src/a.rs"), "a")
+            .await
+            .unwrap();
+        tokio::fs::write(workspace.join("src/b.toml"), "b")
+            .await
+            .unwrap();
+        tokio::fs::write(workspace.join("src/c.txt"), "c")
+            .await
+            .unwrap();
+        tokio::fs::write(workspace.join("target/ignored.rs"), "x")
+            .await
+            .unwrap();
+
+        let res = glob_tool(&workspace)
+            .call(
+                mock_ctx(),
+                SearchFileArgs {
+                    pattern: "**/*.{rs,toml}".to_string(),
+                    ..Default::default()
+                },
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.output.paths, ["src/a.rs", "src/b.toml"]);
+        assert_eq!(res.output.total_matches, 2);
+        assert!(!res.output.truncated);
+
+        // Ignored entries appear when explicitly requested.
+        let all = glob_tool(&workspace)
+            .call(
+                mock_ctx(),
+                SearchFileArgs {
+                    pattern: "**/*.rs".to_string(),
+                    include_ignored: true,
+                    ..Default::default()
+                },
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(all.output.paths, ["src/a.rs", "target/ignored.rs"]);
+
+        // Pagination via offset + limit.
+        let page1 = glob_tool(&workspace)
+            .call(
+                mock_ctx(),
+                SearchFileArgs {
+                    pattern: "src/*".to_string(),
+                    limit: 2,
+                    offset: 0,
+                    ..Default::default()
+                },
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page1.output.paths, ["src/a.rs", "src/b.toml"]);
+        assert!(page1.output.truncated);
+        assert_eq!(page1.output.next_offset, Some(2));
+
+        let page2 = glob_tool(&workspace)
+            .call(
+                mock_ctx(),
+                SearchFileArgs {
+                    pattern: "src/*".to_string(),
+                    limit: 2,
+                    offset: 2,
+                    ..Default::default()
+                },
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page2.output.paths, ["src/c.txt"]);
+        assert!(!page2.output.truncated);
+        assert_eq!(page2.output.next_offset, None);
+
+        // Nested `.gitignore` rules and `/**/` zero-subdirectory expansion both work.
+        tokio::fs::create_dir_all(workspace.join("pkg/dist"))
+            .await
+            .unwrap();
+        tokio::fs::write(workspace.join("pkg/.gitignore"), "dist/\n")
+            .await
+            .unwrap();
+        tokio::fs::write(workspace.join("pkg/index.ts"), "export {};")
+            .await
+            .unwrap();
+        tokio::fs::write(workspace.join("pkg/dist/bundle.ts"), "ignored")
+            .await
+            .unwrap();
+        let ts = glob_tool(&workspace)
+            .call(
+                mock_ctx(),
+                SearchFileArgs {
+                    pattern: "pkg/**/*.{ts,tsx}".to_string(),
+                    ..Default::default()
+                },
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ts.output.paths, ["pkg/index.ts"]);
     }
 
     #[tokio::test]
@@ -554,7 +936,7 @@ mod tests {
                 mock_ctx_with_workspaces(&runtime_workspace, &[&extra_workspace]),
                 SearchFileArgs {
                     pattern: "src/*.rs".to_string(),
-                    limit: 0,
+                    ..Default::default()
                 },
                 Vec::new(),
             )
@@ -570,7 +952,7 @@ mod tests {
                 mock_ctx_with_workspaces(&nested_workspace, &[]),
                 SearchFileArgs {
                     pattern: "src/*.rs".to_string(),
-                    limit: 0,
+                    ..Default::default()
                 },
                 Vec::new(),
             )
@@ -602,7 +984,7 @@ mod tests {
                 mock_ctx(),
                 SearchFileArgs {
                     pattern: "src/*.rs".to_string(),
-                    limit: 0,
+                    ..Default::default()
                 },
                 Vec::new(),
             )
@@ -636,6 +1018,7 @@ mod tests {
                 SearchFileArgs {
                     pattern: "logs/*.txt".to_string(),
                     limit: 2,
+                    ..Default::default()
                 },
                 Vec::new(),
             )
@@ -665,7 +1048,7 @@ mod tests {
                 mock_ctx(),
                 SearchFileArgs {
                     pattern: "*.txt".to_string(),
-                    limit: 0,
+                    ..Default::default()
                 },
                 Vec::new(),
             )
@@ -693,7 +1076,7 @@ mod tests {
                 mock_ctx(),
                 SearchFileArgs {
                     pattern: "*.txt".to_string(),
-                    limit: 0,
+                    ..Default::default()
                 },
                 Vec::new(),
             )
@@ -725,7 +1108,7 @@ mod tests {
                 mock_ctx(),
                 SearchFileArgs {
                     pattern: "escape/*.txt".to_string(),
-                    limit: 0,
+                    ..Default::default()
                 },
                 Vec::new(),
             )
@@ -763,7 +1146,7 @@ mod tests {
                 mock_ctx(),
                 SearchFileArgs {
                     pattern: "*.txt".to_string(),
-                    limit: 0,
+                    ..Default::default()
                 },
                 Vec::new(),
             )
@@ -778,7 +1161,7 @@ mod tests {
                 mock_ctx(),
                 SearchFileArgs {
                     pattern: "sub/../*.txt".to_string(),
-                    limit: 0,
+                    ..Default::default()
                 },
                 Vec::new(),
             )
@@ -803,7 +1186,7 @@ mod tests {
                 mock_ctx(),
                 SearchFileArgs {
                     pattern: external.join("*.txt").to_string_lossy().into_owned(),
-                    limit: 0,
+                    ..Default::default()
                 },
                 Vec::new(),
             )
@@ -832,7 +1215,7 @@ mod tests {
                 mock_ctx(),
                 SearchFileArgs {
                     pattern: "../external/*.txt".to_string(),
-                    limit: 0,
+                    ..Default::default()
                 },
                 Vec::new(),
             )

@@ -1,7 +1,7 @@
 //! Bounded discovery and package reads, exposed as ordinary local tools.
 
 use super::catalog::{digest, truncate};
-use super::discovery::{MAX_RESOURCE_BYTES, read_text, validate_resource};
+use super::discovery::{MAX_RESOURCE_BYTES, list_package_resources, read_text, validate_resource};
 use super::{SkillExecution, SkillManager};
 use crate::{
     context::BaseCtx,
@@ -78,16 +78,36 @@ impl SkillsListTool {
         let snapshot = self.manager.catalog();
         let query = args.query.unwrap_or_default().trim().to_string();
         let lowered = query.to_lowercase();
+        let terms: Vec<&str> = lowered.split_whitespace().collect();
         let items = snapshot
             .skills
             .iter()
             .filter(|skill| {
                 let exact = query == skill.name || query == skill.id;
-                exact
-                    || (skill.metadata.policy.allow_implicit_invocation
-                        && (query.is_empty()
-                            || skill.name.to_lowercase().contains(&lowered)
-                            || skill.description.to_lowercase().contains(&lowered)))
+                if exact {
+                    return true;
+                }
+                if !skill.metadata.policy.allow_implicit_invocation {
+                    return false;
+                }
+                if terms.is_empty() {
+                    return true;
+                }
+                let name_lower = skill.name.to_lowercase();
+                let desc_lower = skill.description.to_lowercase();
+                let short_desc_lower = skill
+                    .metadata
+                    .interface
+                    .short_description
+                    .as_deref()
+                    .map(str::to_lowercase);
+                terms.iter().all(|term| {
+                    name_lower.contains(term)
+                        || desc_lower.contains(term)
+                        || short_desc_lower
+                            .as_deref()
+                            .is_some_and(|short| short.contains(term))
+                })
             })
             .map(|skill| SkillListing {
                 id: skill.id.clone(),
@@ -213,6 +233,13 @@ pub struct SkillsReadOutput {
     pub resource: String,
     /// Content fingerprint used by the continuation, not an authorization token.
     pub fingerprint: String,
+    /// Total UTF-8 byte length of the full resource being read.
+    #[serde(default)]
+    pub total_bytes: usize,
+    /// Bounded list of bundled package-relative resource paths discovered alongside `SKILL.md`
+    /// (populated on page 0 when reading `SKILL.md`, omitted when empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<String>,
     /// Current page of decoded text; follow next_cursor until EOF before acting on instructions.
     pub content: String,
     /// Next page, or null when the entire document has been read.
@@ -258,6 +285,15 @@ impl SkillsReadTool {
         if !content.is_char_boundary(start) {
             return Err("Invalid skill cursor character boundary".into());
         }
+        let resources = if resource == "SKILL.md" && start == 0 {
+            if let Ok(base_rel) = entry.skill.base_dir.strip_prefix(&entry.root) {
+                list_package_resources(&entry.canonical_root, base_rel).await
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
         let mut output = SkillsReadOutput {
             skill_id: summary.id,
             name: summary.name,
@@ -266,11 +302,28 @@ impl SkillsReadTool {
             base_dir: summary.base_dir.display().to_string(),
             resource,
             fingerprint,
+            total_bytes: content.len(),
+            resources,
             content: content[start..].into(),
             next_cursor: None,
         };
         if serde_json::to_vec(&output)?.len() <= self.manager.limits.response_bytes {
             return Ok(output);
+        }
+        // Keep metadata overhead bounded so bundled resource listings never starve `content`.
+        if !output.resources.is_empty() {
+            let saved_content = std::mem::take(&mut output.content);
+            output.next_cursor = Some(cursor(&output.fingerprint, content.len()));
+            let max_overhead = self.manager.limits.response_bytes / 2;
+            while !output.resources.is_empty() && serde_json::to_vec(&output)?.len() > max_overhead
+            {
+                output.resources.pop();
+            }
+            output.content = saved_content;
+            output.next_cursor = None;
+            if serde_json::to_vec(&output)?.len() <= self.manager.limits.response_bytes {
+                return Ok(output);
+            }
         }
         let mut low = start;
         let mut high = content.len();

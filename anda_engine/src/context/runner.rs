@@ -28,9 +28,45 @@ use super::compaction::{
     SelfCompaction, TurnInput,
 };
 use super::dispatch::{RequestToolCatalog, callable_allowed};
-use super::tool::DiscoveredTools;
+use super::tool::{DiscoveredTools, observes_discovery};
 use crate::context::{AgentCtx, CallableDispatch};
 use crate::{extension::note::NoteTool, model::Model, rfc3339_datetime, unix_ms};
+
+/// Default runner-level upper bound (in bytes) on a single tool output sent to the model.
+///
+/// Built-in tools generally enforce tighter budgets themselves; this acts as a backstop for
+/// arbitrary custom tools and external providers. Full outputs remain intact in `ToolCall.result`.
+pub const DEFAULT_MAX_TOOL_OUTPUT_BYTES: usize = 128 * 1024;
+
+/// Configuration for micro-compacting oversized, stale tool outputs in accumulated model history
+/// before a full context handoff is required.
+///
+/// Enable via [`CompletionRunner::set_stale_tool_output_pruning`] or
+/// [`CompletionRunner::with_stale_tool_output_pruning`]. Preserves the full host-visible
+/// `chat_history` and all tool-call/result pairings while folding old, large payloads in
+/// `req.raw_history` and `req.chat_history` into compact placeholders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleToolOutputPruning {
+    /// Number of most recent tool-output entries kept verbatim. Defaults to `4`.
+    pub keep_recent_tool_outputs: usize,
+    /// Minimum serialized byte size of a tool output before it is eligible for folding.
+    /// Defaults to `4096` (4 KiB).
+    pub min_output_bytes: usize,
+    /// Context-window usage threshold (percent, `0..=100`) at or above which pruning runs.
+    /// `0` prunes whenever stale oversized outputs exist. Defaults to `60` to avoid disturbing
+    /// prompt-prefix caches during short or medium sessions.
+    pub trigger_percent: u8,
+}
+
+impl Default for StaleToolOutputPruning {
+    fn default() -> Self {
+        Self {
+            keep_recent_tool_outputs: 4,
+            min_output_bytes: 4 * 1024,
+            trigger_percent: 60,
+        }
+    }
+}
 
 pub static COMPACTION_PROMPT: &str = r#"
 Compress the current conversation into a concise continuation handoff. This is not a final answer to the user. Its purpose is to let the next model continue the same task without hidden context or drift.
@@ -90,6 +126,12 @@ pub struct CompletionRunner {
     transient_inline_data: bool,
     /// Agent-initiated compaction; see [`Self::set_self_compaction`].
     self_compaction: Option<CompactionState>,
+    /// Runner-level byte cap applied to model-facing tool outputs; see
+    /// [`Self::set_max_tool_output_bytes`].
+    max_tool_output_bytes: Option<usize>,
+    /// Micro-compaction for stale oversized tool outputs; see
+    /// [`Self::set_stale_tool_output_pruning`].
+    stale_tool_output_pruning: Option<StaleToolOutputPruning>,
     /// Tools the request that last extended `req.raw_history` declared. A tool missing from them
     /// joins the conversation with the next request; see [`CompletionRequest::tool_additions`].
     history_tools: Option<BTreeSet<String>>,
@@ -134,6 +176,8 @@ impl CompletionRunner {
             unbound: false,
             transient_inline_data: false,
             self_compaction: None,
+            max_tool_output_bytes: Some(DEFAULT_MAX_TOOL_OUTPUT_BYTES),
+            stale_tool_output_pruning: None,
             history_tools: None,
             turns: 0,
         };
@@ -418,6 +462,94 @@ impl CompletionRunner {
     /// Returns the agent-initiated compaction settings, when enabled.
     pub fn self_compaction(&self) -> Option<&SelfCompaction> {
         self.self_compaction.as_ref().map(|state| &state.config)
+    }
+
+    /// Sets the runner-level byte cap on each individual tool output sent to the model.
+    ///
+    /// Defaults to `Some(DEFAULT_MAX_TOOL_OUTPUT_BYTES)` (128 KiB). Pass `None` to disable the
+    /// guard. Full results remain untouched in `ToolCall.result`; inline media blocks in
+    /// [`ToolPresentation`](anda_core::ToolPresentation) are preserved and excluded from the text
+    /// byte budget. Inherited across [`Self::handoff`].
+    pub fn set_max_tool_output_bytes(&mut self, max_bytes: Option<usize>) {
+        self.max_tool_output_bytes = max_bytes;
+    }
+
+    /// Builder variant of [`Self::set_max_tool_output_bytes`].
+    pub fn with_max_tool_output_bytes(mut self, max_bytes: Option<usize>) -> Self {
+        self.set_max_tool_output_bytes(max_bytes);
+        self
+    }
+
+    /// Returns the current runner-level model tool output byte cap, if enabled.
+    pub fn max_tool_output_bytes(&self) -> Option<usize> {
+        self.max_tool_output_bytes
+    }
+
+    /// Configures automatic micro-compaction of stale, oversized tool outputs in model request
+    /// history before a full context handoff is required. `None` (the default) disables it.
+    /// Inherited across [`Self::handoff`].
+    pub fn set_stale_tool_output_pruning(&mut self, pruning: Option<StaleToolOutputPruning>) {
+        self.stale_tool_output_pruning = pruning.map(|mut cfg| {
+            cfg.trigger_percent = cfg.trigger_percent.min(100);
+            cfg
+        });
+    }
+
+    /// Builder variant of [`Self::set_stale_tool_output_pruning`].
+    pub fn with_stale_tool_output_pruning(
+        mut self,
+        pruning: Option<StaleToolOutputPruning>,
+    ) -> Self {
+        self.set_stale_tool_output_pruning(pruning);
+        self
+    }
+
+    /// Returns the stale tool output micro-compaction settings, when enabled.
+    pub fn stale_tool_output_pruning(&self) -> Option<&StaleToolOutputPruning> {
+        self.stale_tool_output_pruning.as_ref()
+    }
+
+    /// Explicitly folds oversized tool outputs older than the `keep_recent` most recent ones in
+    /// the request's provider raw history and neutral request history into compact placeholders.
+    /// `raw_history` holds the newer in-process turns, so its tool-output count consumes from
+    /// `keep_recent` before older `chat_history` outputs are retained. Returns the number of
+    /// tool outputs folded.
+    pub fn prune_stale_tool_outputs(&mut self, keep_recent: usize, min_bytes: usize) -> usize {
+        let mut folded = 0;
+        let raw_tool_outputs = crate::model::raw::count_tool_outputs(&self.req.raw_history);
+        if !self.req.raw_history.is_empty() {
+            folded += self.model.prune_stale_tool_outputs(
+                &mut self.req.raw_history,
+                keep_recent,
+                min_bytes,
+            );
+        }
+        if !self.req.chat_history.is_empty() {
+            let chat_keep = keep_recent.saturating_sub(raw_tool_outputs);
+            folded += prune_stale_chat_history_tool_outputs(
+                &mut self.req.chat_history,
+                chat_keep,
+                min_bytes,
+            );
+        }
+        folded
+    }
+
+    fn maybe_prune_stale_tool_outputs(&mut self) {
+        let Some(cfg) = self.stale_tool_output_pruning.clone() else {
+            return;
+        };
+        if self.req.raw_history.is_empty() && self.req.chat_history.is_empty() {
+            return;
+        }
+        if cfg.trigger_percent > 0 {
+            let window = self.context_window().unwrap_or(125_000).max(1);
+            let used_percent = self.current_usage.input_tokens.saturating_mul(100) / window;
+            if used_percent < cfg.trigger_percent as u64 {
+                return;
+            }
+        }
+        self.prune_stale_tool_outputs(cfg.keep_recent_tool_outputs, cfg.min_output_bytes);
     }
 
     /// Returns whether the runner may execute the lowercased callable `name`.
@@ -1039,6 +1171,8 @@ impl CompletionRunner {
             .reserve_chat_history(restored_history);
         runner.set_unbound(self.unbound);
         runner.transient_inline_data = self.transient_inline_data;
+        runner.max_tool_output_bytes = self.max_tool_output_bytes;
+        runner.stale_tool_output_pruning = self.stale_tool_output_pruning.clone();
         // `self` is finalized above, so its remaining state moves into the replacement runner.
         runner.resources = std::mem::take(&mut self.resources);
         runner.scoped_offers.append(&mut self.scoped_offers);
@@ -1237,13 +1371,20 @@ impl CompletionRunner {
 
             // Every call needs an output, even a failed one.
             // GPT-5: An assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id'.
+            let raw_model_output = res
+                .model_output
+                .clone()
+                .map(anda_core::ToolPresentation::into_output)
+                .unwrap_or_else(|| res.output.clone());
+            let guarded_output = match self.max_tool_output_bytes {
+                Some(limit) if !observes_discovery(&target_name) => {
+                    guard_tool_output_for_model(raw_model_output, limit)
+                }
+                _ => raw_model_output,
+            };
             self.req.content.push(ContentPart::ToolOutput {
                 name: tool.name.clone(),
-                output: res
-                    .model_output
-                    .clone()
-                    .map(anda_core::ToolPresentation::into_output)
-                    .unwrap_or_else(|| res.output.clone()),
+                output: guarded_output,
                 is_error: res.is_error,
                 call_id: tool.call_id.clone(),
                 remote_id: tool.remote_id,
@@ -1445,6 +1586,7 @@ impl CompletionRunner {
         let tool_round = tool_round || self.req.role.as_deref() == Some("tool");
 
         self.sync_model_for_next_turn();
+        self.maybe_prune_stale_tool_outputs();
         if !tool_round {
             self.load_note_context().await?;
         }
@@ -1605,6 +1747,94 @@ fn tool_error(message: String) -> ToolOutput<Json> {
         is_error: Some(true),
         ..Default::default()
     }
+}
+
+const RUNNER_OUTPUT_GUARD_NOTICE: &str =
+    "\n[tool output truncated by runner guard; full result retained by host]";
+
+fn guard_tool_output_for_model(output: Json, max_bytes: usize) -> Json {
+    if max_bytes == 0 {
+        return output;
+    }
+    if let Some(mut pres) = anda_core::ToolPresentation::from_output(&output) {
+        if pres.text.len() <= max_bytes {
+            return output;
+        }
+        if max_bytes > RUNNER_OUTPUT_GUARD_NOTICE.len() {
+            let budget = max_bytes - RUNNER_OUTPUT_GUARD_NOTICE.len();
+            let preview = crate::extension::shell::preview_output(&pres.text, budget).text;
+            pres.text = format!("{preview}{RUNNER_OUTPUT_GUARD_NOTICE}");
+        } else {
+            pres.text = crate::extension::shell::preview_output(&pres.text, max_bytes).text;
+        }
+        return pres.into_output();
+    }
+
+    let truncate_text = |text: &str| {
+        if max_bytes > RUNNER_OUTPUT_GUARD_NOTICE.len() {
+            let budget = max_bytes - RUNNER_OUTPUT_GUARD_NOTICE.len();
+            let preview = crate::extension::shell::preview_output(text, budget).text;
+            format!("{preview}{RUNNER_OUTPUT_GUARD_NOTICE}")
+        } else {
+            crate::extension::shell::preview_output(text, max_bytes).text
+        }
+    };
+
+    match &output {
+        Json::String(s) if s.len() <= max_bytes => output,
+        Json::String(s) => Json::String(truncate_text(s)),
+        _ => {
+            let serialized = serde_json::to_string(&output).unwrap_or_default();
+            if serialized.len() <= max_bytes {
+                output
+            } else {
+                Json::String(truncate_text(&serialized))
+            }
+        }
+    }
+}
+
+fn prune_stale_chat_history_tool_outputs(
+    messages: &mut [Message],
+    keep_recent: usize,
+    min_bytes: usize,
+) -> usize {
+    if messages.is_empty() || min_bytes == 0 {
+        return 0;
+    }
+    let total = messages
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter(|part| matches!(part, ContentPart::ToolOutput { .. }))
+        .count();
+    let fold_count = total.saturating_sub(keep_recent);
+    if fold_count == 0 {
+        return 0;
+    }
+    let mut seen = 0usize;
+    let mut folded = 0usize;
+    for msg in messages {
+        for part in &mut msg.content {
+            if seen >= fold_count {
+                return folded;
+            }
+            if let ContentPart::ToolOutput { output, .. } = part {
+                seen += 1;
+                let size = match &*output {
+                    Json::String(s) => s.len(),
+                    other => serde_json::to_vec(other).map_or(0, |v| v.len()),
+                };
+                let already_folded = output
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("[earlier tool output omitted to save context"));
+                if size >= min_bytes && !already_folded {
+                    *output = Json::String(crate::model::raw::stale_tool_output_placeholder(size));
+                    folded += 1;
+                }
+            }
+        }
+    }
+    folded
 }
 
 /// Drops inline payloads (`InlineData` parts and `FileData` parts with a `data:` URI) from
@@ -5120,5 +5350,185 @@ mod tests {
         runner.follow_up("next".to_string());
         runner.next().await.unwrap().unwrap();
         assert!(has_implicit_context(completer.requests().last().unwrap()));
+    }
+
+    struct HugeOutputTool;
+
+    impl Tool<BaseCtx> for HugeOutputTool {
+        type Args = Json;
+        type Output = Json;
+
+        fn name(&self) -> String {
+            "huge_tool".to_string()
+        }
+
+        fn description(&self) -> String {
+            "Returns a large text output".to_string()
+        }
+
+        fn definition(&self) -> FunctionDefinition {
+            FunctionDefinition {
+                name: self.name(),
+                description: self.description(),
+                parameters: json!({"type": "object", "properties": {}}),
+                strict: None,
+            }
+        }
+
+        async fn call(
+            &self,
+            _ctx: BaseCtx,
+            _args: Self::Args,
+            _resources: Vec<Resource>,
+        ) -> Result<ToolOutput<Self::Output>, BoxError> {
+            let body = format!("HEAD_MARKER\n{}\nTAIL_MARKER", "payload-line\n".repeat(300));
+            Ok(ToolOutput::new(json!({ "data": body })))
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn runner_tool_output_guard_truncates_model_view_while_keeping_host_output_intact() {
+        let completer = ScriptedCompleter::new("guard_test")
+            .push_output(AgentOutput {
+                tool_calls: vec![ToolCall {
+                    name: "huge_tool".to_string(),
+                    args: json!({}),
+                    call_id: Some("c1".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .push_output(AgentOutput {
+                content: "done".to_string(),
+                ..Default::default()
+            })
+            .into_arc();
+        let ctx = EngineBuilder::new()
+            .with_model(Model::with_completer(completer.clone()))
+            .register_tool(Arc::new(HugeOutputTool))
+            .unwrap()
+            .mock_ctx();
+        let mut runner = ctx
+            .completion_iter(
+                CompletionRequest {
+                    prompt: "run huge tool".to_string(),
+                    ..Default::default()
+                },
+                Vec::new(),
+            )
+            .with_max_tool_output_bytes(Some(512));
+
+        runner.next().await.unwrap().unwrap();
+        let final_out = runner.next().await.unwrap().unwrap();
+
+        // Host tool call record keeps the full unclipped output.
+        let host_data = final_out.tool_calls[0].result.as_ref().unwrap().output["data"]
+            .as_str()
+            .unwrap();
+        assert!(host_data.len() > 3000);
+
+        // Model request received a bounded head+tail preview within the 512-byte guard.
+        let requests = completer.requests();
+        let second_req = &requests[1];
+        let Some(ContentPart::ToolOutput { output, .. }) = second_req.content.first() else {
+            panic!("expected tool output part");
+        };
+        let model_text = output.as_str().unwrap();
+        assert!(model_text.len() <= 512);
+        assert!(model_text.contains("HEAD_MARKER"));
+        assert!(model_text.contains("TAIL_MARKER"));
+        assert!(model_text.contains("runner guard"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn runner_stale_tool_output_pruning_folds_old_raw_history_entries() {
+        let big = "old-tool-line\n".repeat(400);
+        let completer = ScriptedCompleter::new("prune_test")
+            .push_output(AgentOutput {
+                raw_history: vec![
+                    json!({"role": "tool", "tool_call_id": "old_1", "content": big}),
+                    json!({"role": "tool", "tool_call_id": "recent_2", "content": big}),
+                ],
+                content: "step1".to_string(),
+                usage: Usage {
+                    input_tokens: 60_000,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .push_output(AgentOutput {
+                content: "step2".to_string(),
+                ..Default::default()
+            })
+            .into_arc();
+        let ctx = EngineBuilder::new()
+            .with_model(Model::with_completer(completer.clone()))
+            .mock_ctx();
+        let mut runner = ctx
+            .clone()
+            .completion_iter(
+                CompletionRequest {
+                    prompt: "first".to_string(),
+                    ..Default::default()
+                },
+                Vec::new(),
+            )
+            .unbound()
+            .with_stale_tool_output_pruning(Some(super::StaleToolOutputPruning {
+                keep_recent_tool_outputs: 1,
+                min_output_bytes: 1024,
+                trigger_percent: 40,
+            }));
+
+        runner.next().await.unwrap().unwrap();
+        runner.follow_up("second".to_string());
+        runner.next().await.unwrap().unwrap();
+
+        let requests = completer.requests();
+        assert_eq!(requests.len(), 2);
+        let raw = &requests[1].raw_history;
+        assert!(
+            raw[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("earlier tool output omitted")
+        );
+        assert_eq!(raw[1]["content"], json!(big));
+
+        // Unified recency across chat_history + raw_history: when raw_history already holds
+        // `keep_recent` outputs, older large tool outputs in chat_history are also folded.
+        let mut runner_mixed = ctx
+            .completion_iter(
+                CompletionRequest {
+                    prompt: "mixed".to_string(),
+                    chat_history: vec![Message {
+                        role: "tool".to_string(),
+                        content: vec![ContentPart::ToolOutput {
+                            name: "read_file".to_string(),
+                            output: Json::String(big.clone()),
+                            is_error: None,
+                            call_id: Some("hist_1".to_string()),
+                            remote_id: None,
+                        }],
+                        ..Default::default()
+                    }],
+                    raw_history: vec![
+                        json!({"role": "tool", "tool_call_id": "raw_recent", "content": big}),
+                    ],
+                    ..Default::default()
+                },
+                Vec::new(),
+            )
+            .unbound();
+        let folded = runner_mixed.prune_stale_tool_outputs(1, 1024);
+        assert_eq!(folded, 1);
+        assert!(matches!(
+            &runner_mixed.req.chat_history[0].content[0],
+            ContentPart::ToolOutput {
+                output: Json::String(s),
+                ..
+            } if s.contains("earlier tool output omitted")
+        ));
+        assert_eq!(runner_mixed.req.raw_history[0]["content"], json!(big));
     }
 }

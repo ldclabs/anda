@@ -1,18 +1,19 @@
 //! Project remote results without sending application metadata or base64 as prose.
 
 use super::McpLimits;
+use crate::extension::shell::preview_output;
 use anda_core::{ByteBufB64, Json, ToolMedia, ToolPresentation};
 use std::str::FromStr;
+
+const TRUNCATION_MARKER: &str = "\n[tool output truncated; full result retained by host]";
 
 pub(super) fn present_result(result: &Json, limits: &McpLimits) -> ToolPresentation {
     let mut view = ToolPresentation::default();
     let mut media_bytes = 0usize;
-    let mut truncated = false;
-    // Reserve space for an unambiguous truncation marker.
-    let budget = limits.output_text_bytes.saturating_sub(64);
+    let mut parts: Vec<String> = Vec::new();
     let structured = result.get("structured_content").filter(|v| !v.is_null());
     if let Some(value) = structured {
-        append_text(&mut view.text, &value.to_string(), budget, &mut truncated);
+        parts.push(value.to_string());
     }
     for content in result
         .get("content")
@@ -25,7 +26,7 @@ pub(super) fn present_result(result: &Json, limits: &McpLimits) -> ToolPresentat
                 if let Some(text) = content.get("text").and_then(Json::as_str)
                     && !repeats_structured(text, structured)
                 {
-                    append_text(&mut view.text, text, budget, &mut truncated);
+                    parts.push(text.to_string());
                 }
             }
             Some("image" | "audio") => {
@@ -55,49 +56,39 @@ pub(super) fn present_result(result: &Json, limits: &McpLimits) -> ToolPresentat
                         data,
                     });
                 } else {
-                    append_text(
-                        &mut view.text,
-                        "[tool media omitted: invalid encoding, type, or media budget exceeded]",
-                        budget,
-                        &mut truncated,
+                    parts.push(
+                        "[tool media omitted: invalid encoding, type, or media budget exceeded]"
+                            .to_string(),
                     );
                 }
             }
             Some("resource") => {
                 if let Some(resource) = content.get("resource") {
                     if let Some(text) = resource.get("text").and_then(Json::as_str) {
-                        append_text(&mut view.text, text, budget, &mut truncated);
+                        parts.push(text.to_string());
                     } else if let Some(uri) = resource.get("uri").and_then(Json::as_str) {
-                        append_text(
-                            &mut view.text,
-                            &format!("Resource: {uri}"),
-                            budget,
-                            &mut truncated,
-                        );
+                        parts.push(format!("Resource: {uri}"));
                     }
                 }
             }
             Some("resource_link") => {
                 if let Some(uri) = content.get("uri").and_then(Json::as_str) {
-                    append_text(
-                        &mut view.text,
-                        &format!("Resource: {uri}"),
-                        budget,
-                        &mut truncated,
-                    );
+                    parts.push(format!("Resource: {uri}"));
                 }
             }
-            _ => append_text(
-                &mut view.text,
-                "[unsupported MCP content retained in raw result]",
-                budget,
-                &mut truncated,
-            ),
+            _ => parts.push("[unsupported MCP content retained in raw result]".to_string()),
         }
     }
-    if truncated {
-        view.text
-            .push_str("\n[tool output truncated; full result retained by host]");
+
+    let combined = parts.join("\n");
+    if combined.len() <= limits.output_text_bytes {
+        view.text = combined;
+    } else if limits.output_text_bytes > TRUNCATION_MARKER.len() {
+        let budget = limits.output_text_bytes - TRUNCATION_MARKER.len();
+        let preview = preview_output(&combined, budget).text;
+        view.text = format!("{preview}{TRUNCATION_MARKER}");
+    } else {
+        view.text = preview_output(&combined, limits.output_text_bytes).text;
     }
     view
 }
@@ -110,16 +101,4 @@ fn repeats_structured(text: &str, structured: Option<&Json>) -> bool {
         text.starts_with(['{', '['])
             && serde_json::from_str::<Json>(text).is_ok_and(|value| &value == structured)
     })
-}
-
-fn append_text(output: &mut String, text: &str, limit: usize, truncated: &mut bool) {
-    if !output.is_empty() && output.len() < limit {
-        output.push('\n');
-    }
-    let mut end = text.len().min(limit.saturating_sub(output.len()));
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    output.push_str(&text[..end]);
-    *truncated |= end < text.len();
 }

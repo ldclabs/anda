@@ -64,16 +64,7 @@ pub(super) fn parse(text: &str) -> Result<Vec<Patch>, BoxError> {
             while index + 1 < lines.len() && lines[index].starts_with("@@") {
                 let header = lines[index];
                 index += 1;
-                let context = if header == "@@" {
-                    None
-                } else {
-                    Some(
-                        header
-                            .strip_prefix("@@ ")
-                            .ok_or("Invalid patch context header")?
-                            .to_owned(),
-                    )
-                };
+                let context = parse_hunk_context_header(header)?;
                 let mut chunk = Chunk {
                     context,
                     old: Vec::new(),
@@ -144,10 +135,10 @@ pub(super) fn parse(text: &str) -> Result<Vec<Patch>, BoxError> {
 }
 
 /// Match exact line content, ignoring only line terminators. Ambiguity is an error.
-pub(super) fn update(text: &str, chunks: &[Chunk]) -> Result<String, BoxError> {
+pub(super) fn update(file_path: &str, text: &str, chunks: &[Chunk]) -> Result<String, BoxError> {
     let raw = text.split_inclusive('\n').take(200_001).collect::<Vec<_>>();
     if raw.len() > 200_000 {
-        return Err("Patch file exceeds the 200000-line budget".into());
+        return Err(format!("{file_path}: patch file exceeds the 200000-line budget").into());
     }
     let lines = raw
         .iter()
@@ -161,13 +152,38 @@ pub(super) fn update(text: &str, chunks: &[Chunk]) -> Result<String, BoxError> {
     let mut replacements = Vec::new();
     let mut cursor = 0;
     let mut projected = text.len();
-    for chunk in chunks {
+    for (hunk_idx, chunk) in chunks.iter().enumerate() {
+        let hunk_no = hunk_idx + 1;
         if let Some(context) = &chunk.context {
-            let found = (cursor..lines.len())
+            let mut found = (cursor..lines.len())
                 .filter(|&i| lines[i] == context)
                 .collect::<Vec<_>>();
-            if found.len() != 1 {
-                return Err("Patch context is missing or ambiguous".into());
+            // Fall back to trimmed-line matching when exact indentation differs,
+            // still requiring a unique anchor.
+            if found.is_empty() {
+                let trimmed_ctx = context.trim();
+                found = (cursor..lines.len())
+                    .filter(|&i| lines[i].trim() == trimmed_ctx)
+                    .collect::<Vec<_>>();
+            }
+            if found.is_empty() {
+                return Err(format!(
+                    "{file_path}, hunk #{hunk_no}: context header {context:?} not found after line {}",
+                    cursor + 1
+                )
+                .into());
+            }
+            if found.len() > 1 {
+                let matched = found
+                    .iter()
+                    .take(10)
+                    .map(|i| (i + 1).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "{file_path}, hunk #{hunk_no}: context header {context:?} is ambiguous (matched lines {matched}); include a more specific anchor or surrounding lines"
+                )
+                .into());
             }
             cursor = found[0] + 1;
         }
@@ -175,7 +191,12 @@ pub(super) fn update(text: &str, chunks: &[Chunk]) -> Result<String, BoxError> {
             lines.len()
         } else {
             if chunk.old.len() > lines.len() {
-                return Err("Patch context was not found".into());
+                return Err(format!(
+                    "{file_path}, hunk #{hunk_no}: patch context was not found (hunk has {} lines, file has {})",
+                    chunk.old.len(),
+                    lines.len()
+                )
+                .into());
             }
             let found = (cursor..=lines.len() - chunk.old.len())
                 .filter(|&start| {
@@ -185,13 +206,26 @@ pub(super) fn update(text: &str, chunks: &[Chunk]) -> Result<String, BoxError> {
                             .zip(&chunk.old)
                             .all(|(a, b)| *a == b)
                 })
-                .take(2)
+                .take(10)
                 .collect::<Vec<_>>();
-            if found.len() != 1 {
-                return Err(
-                    "Patch context is missing or ambiguous; include more exact surrounding lines"
-                        .into(),
-                );
+            if found.is_empty() {
+                let hint = nearest_hunk_hint(&lines[cursor..], cursor, &chunk.old);
+                return Err(format!(
+                    "{file_path}, hunk #{hunk_no}: patch context was not found after line {}{hint}",
+                    cursor + 1
+                )
+                .into());
+            }
+            if found.len() > 1 {
+                let matched = found
+                    .iter()
+                    .map(|i| (i + 1).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "{file_path}, hunk #{hunk_no}: patch context is ambiguous (matched lines {matched}); include more exact surrounding lines"
+                )
+                .into());
             }
             found[0]
         };
@@ -219,7 +253,7 @@ pub(super) fn update(text: &str, chunks: &[Chunk]) -> Result<String, BoxError> {
             .saturating_sub(removed)
             .saturating_add(replacement.len());
         if projected as u64 > super::MAX_FILE_SIZE_BYTES {
-            return Err("Patch result exceeds maximum file size".into());
+            return Err(format!("{file_path}: patch result exceeds maximum file size").into());
         }
         replacements.push((index, chunk.old.len(), replacement));
         cursor = index + chunk.old.len();
@@ -239,6 +273,71 @@ pub(super) fn update(text: &str, chunks: &[Chunk]) -> Result<String, BoxError> {
     Ok(out)
 }
 
+/// Parses an `@@` hunk header, tolerating standard unified-diff `@@ -a,b +c,d @@ [anchor]`
+/// headers that models frequently emit alongside the `apply_patch` `@@ [anchor]` syntax.
+fn parse_hunk_context_header(header: &str) -> Result<Option<String>, BoxError> {
+    if header == "@@" {
+        return Ok(None);
+    }
+    let rest = header
+        .strip_prefix("@@ ")
+        .ok_or("Invalid patch context header")?;
+    if rest.trim().is_empty() {
+        return Ok(None);
+    }
+    if let Some((range, trailing)) = rest.split_once(" @@")
+        && is_unified_diff_range(range)
+    {
+        let anchor = trailing.trim();
+        return Ok((!anchor.is_empty()).then(|| anchor.to_owned()));
+    }
+    Ok(Some(rest.to_owned()))
+}
+
+fn is_unified_diff_range(range: &str) -> bool {
+    let mut parts = range.split_whitespace();
+    let (Some(old_part), Some(new_part), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let valid_span = |part: &str, prefix: char| {
+        part.strip_prefix(prefix).is_some_and(|span| {
+            let mut nums = span.split(',');
+            let first = nums
+                .next()
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            let second = match nums.next() {
+                Some(n) => !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()),
+                None => true,
+            };
+            first && second && nums.next().is_none()
+        })
+    };
+    valid_span(old_part, '-') && valid_span(new_part, '+')
+}
+
+fn nearest_hunk_hint(lines: &[&str], cursor: usize, old: &[String]) -> String {
+    let Some(needle) = old.iter().map(|s| s.trim()).find(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    let mut hints = Vec::new();
+    for (offset, line) in lines.iter().enumerate() {
+        if line.trim() == needle {
+            hints.push(format!("L{}: {}", cursor + offset + 1, line));
+            if hints.len() >= 3 {
+                break;
+            }
+        }
+    }
+    if hints.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; nearest trimmed match(es): [{}] (check exact indentation/context)",
+            hints.join(" | ")
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,28 +355,59 @@ mod tests {
     #[test]
     fn updates_preserve_missing_newline_and_match_eof_exactly() {
         assert_eq!(
-            update("before", &chunks("@@\n-before\n+after")).unwrap(),
+            update("file", "before", &chunks("@@\n-before\n+after")).unwrap(),
             "after"
         );
         assert_eq!(
             update(
+                "file",
                 "same\nother\nsame\n",
                 &chunks("@@\n-same\n+last\n*** End of File")
             )
             .unwrap(),
             "same\nother\nlast\n"
         );
-        assert!(update("    indented\n", &chunks("@@\n-indented\n+wrong")).is_err());
+        let err = update("file", "    indented\n", &chunks("@@\n-indented\n+wrong")).unwrap_err();
+        assert!(err.to_string().contains("file, hunk #1"));
+        assert!(err.to_string().contains("L1:"));
         assert_eq!(
-            update("a\r\nb\r\n", &chunks("@@\n a\n-b\n+c")).unwrap(),
+            update("file", "a\r\nb\r\n", &chunks("@@\n a\n-b\n+c")).unwrap(),
             "a\r\nc\r\n"
+        );
+    }
+
+    #[test]
+    fn tolerates_unified_diff_hunk_headers_and_trimmed_context_anchors() {
+        let src = "fn keep() {}\n    fn target() {\n        old();\n    }\n";
+        assert_eq!(
+            update(
+                "src/lib.rs",
+                src,
+                &chunks("@@ -2,3 +2,3 @@ fn target() {\n-        old();\n+        new();")
+            )
+            .unwrap(),
+            "fn keep() {}\n    fn target() {\n        new();\n    }\n"
+        );
+        assert_eq!(
+            update(
+                "src/lib.rs",
+                src,
+                &chunks("@@ -2,3 +2,3 @@\n-        old();\n+        new();")
+            )
+            .unwrap(),
+            "fn keep() {}\n    fn target() {\n        new();\n    }\n"
+        );
+        // Trailing whitespace after `@@` is treated as an empty header, not a blank-line anchor.
+        assert_eq!(
+            update("src/lib.rs", "a\n\n\nb\n", &chunks("@@   \n-b\n+c")).unwrap(),
+            "a\n\n\nc\n"
         );
     }
 
     #[test]
     fn blank_context_lines_and_envelope_whitespace_are_accepted() {
         assert_eq!(
-            update("a\n\nb\n", &chunks("@@\n a\n\n-b\n+c")).unwrap(),
+            update("file", "a\n\nb\n", &chunks("@@\n a\n\n-b\n+c")).unwrap(),
             "a\n\nc\n"
         );
         assert!(parse("\n*** Begin Patch\n*** Delete File: file\n*** End Patch\n\n").is_ok());

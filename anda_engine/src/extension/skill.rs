@@ -96,15 +96,19 @@ pub struct SkillManager {
     epoch: AtomicU64,
     limits: SkillLimits,
     description: String,
+    embed_catalog: bool,
     default_skill_tools: Vec<String>,
 }
 
 static DEFAULT_SKILL_TOOLS: &[&str] = &[
     "shell",
+    "shell_session",
     "read_file",
     "search_file",
+    "search_content",
     "write_file",
     "edit_file",
+    "apply_patch",
     "todo",
     "tools_select",
     crate::context::TOOLS_CALL_NAME,
@@ -160,6 +164,7 @@ impl SkillManager {
             refresh: tokio::sync::Mutex::new(()),
             epoch: AtomicU64::new(1),
             limits: SkillLimits::default(),
+            embed_catalog: true,
             default_skill_tools: DEFAULT_SKILL_TOOLS.iter().map(|s| s.to_string()).collect(),
             description,
         }
@@ -173,9 +178,17 @@ impl SkillManager {
     pub fn skills_dirs(&self) -> &[PathBuf] {
         &self.skills_dirs
     }
-    /// Override the tool's introductory description; the bounded catalog is still appended.
+    /// Override the tool's introductory description; the bounded catalog is still appended
+    /// unless disabled via [`Self::with_embed_catalog_in_description`].
     pub fn with_description(mut self, description: String) -> Self {
         self.description = description;
+        self
+    }
+    /// Controls whether the loaded skills catalog is embedded into `skills_manager`'s tool
+    /// description (default: `true`). Disabling it keeps the tool definition static across
+    /// skill reloads for prompt-prefix cache stability while `skills_list` remains available.
+    pub fn with_embed_catalog_in_description(mut self, embed: bool) -> Self {
+        self.embed_catalog = embed;
         self
     }
     /// Default tools for delegated skills that omit `allowed-tools`. An explicitly empty list
@@ -639,7 +652,11 @@ impl Tool<BaseCtx> for SkillManager {
         Self::NAME.into()
     }
     fn description(&self) -> String {
-        format!("{}{}", self.description, self.skills_catalog())
+        if self.embed_catalog {
+            format!("{}{}", self.description, self.skills_catalog())
+        } else {
+            self.description.clone()
+        }
     }
     fn definition(&self) -> FunctionDefinition {
         let mut definition = tool_definition::<Self::Args>(self.name(), self.description());

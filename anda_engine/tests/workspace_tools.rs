@@ -1253,3 +1253,90 @@ async fn workspace_runtimes_share_sessions_with_their_base() {
         .unwrap();
     assert!(log.text.contains("done"), "{}", log.text);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_session_read_log_tail_and_forward_query_pagination() {
+    let dir = Directory::new();
+    let runtime = NativeRuntime::new(dir.0.clone());
+    let ctx = context();
+    let output = runtime
+        .execute_session(
+            ctx.clone(),
+            CommandArgs {
+                command: "i=1; while [ $i -le 40 ]; do printf 'ERR-%02d payload-xxxxxxxxxxxxxxxxxxxx\\n' $i; i=$((i+1)); done".into(),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let output = finish(&runtime, &ctx, output).await;
+    assert_eq!(output.state, CommandState::Exited);
+    let task_id = output.task_id;
+
+    // `tail: true` + `query` must return the NEWEST matching lines within `max_output_bytes`.
+    let tail_chunk = runtime
+        .interact_session(
+            ctx.clone(),
+            SessionArgs {
+                task_id: Some(task_id.clone()),
+                action: SessionAction::ReadLog,
+                tail: true,
+                query: Some("err-".into()),
+                max_output_bytes: Some(160),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .log
+        .unwrap();
+    assert!(tail_chunk.text.contains("ERR-40"), "{}", tail_chunk.text);
+    assert!(!tail_chunk.text.contains("ERR-01"), "{}", tail_chunk.text);
+    assert!(tail_chunk.total_bytes > 0);
+
+    // Forward `query` pagination must advance `next_offset` to the exact byte after the last
+    // returned match rather than jumping to EOF and dropping intermediate matches.
+    let page1 = runtime
+        .interact_session(
+            ctx.clone(),
+            SessionArgs {
+                task_id: Some(task_id.clone()),
+                action: SessionAction::ReadLog,
+                offset: 0,
+                query: Some("err-".into()),
+                max_output_bytes: Some(160),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .log
+        .unwrap();
+    assert!(page1.text.contains("ERR-01"), "{}", page1.text);
+    assert!(!page1.eof, "page1 must not jump straight to EOF");
+    assert!(page1.next_offset < page1.total_bytes);
+
+    let page2 = runtime
+        .interact_session(
+            ctx,
+            SessionArgs {
+                task_id: Some(task_id),
+                action: SessionAction::ReadLog,
+                offset: page1.next_offset,
+                query: Some("err-".into()),
+                max_output_bytes: Some(160),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .log
+        .unwrap();
+    assert!(!page2.text.is_empty());
+    assert!(
+        !page2.text.contains("ERR-01"),
+        "page2 must advance past page1"
+    );
+}

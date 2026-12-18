@@ -1104,8 +1104,7 @@ async fn subagent_session_persists_conversation_and_reports_status_id() {
         serde_json::to_string(&SubAgentArgs {
             prompt: "session seed".to_string(),
             session: "AuditJob".to_string(),
-            model: String::new(),
-            effort: None,
+            ..Default::default()
         })
         .unwrap(),
         Vec::new(),
@@ -1121,8 +1120,7 @@ async fn subagent_session_persists_conversation_and_reports_status_id() {
         serde_json::to_string(&SubAgentArgs {
             prompt: "/status".to_string(),
             session: "AuditJob".to_string(),
-            model: String::new(),
-            effort: None,
+            ..Default::default()
         })
         .unwrap(),
         Vec::new(),
@@ -1139,8 +1137,7 @@ async fn subagent_session_persists_conversation_and_reports_status_id() {
         serde_json::to_string(&SubAgentArgs {
             prompt: "/cancel audit complete".to_string(),
             session: "AuditJob".to_string(),
-            model: String::new(),
-            effort: None,
+            ..Default::default()
         })
         .unwrap(),
         Vec::new(),
@@ -2550,6 +2547,7 @@ async fn subagent_run_allows_model_and_effort_selection() {
                 session: String::new(),
                 model: "analysis".to_string(),
                 effort: Some(ModelEffort::High),
+                ..Default::default()
             })
             .unwrap(),
             Vec::new(),
@@ -2621,8 +2619,7 @@ async fn subagent_run_accepts_plain_prompts_and_structured_session_args() {
             serde_json::to_string(&SubAgentArgs {
                 prompt: "session task".to_string(),
                 session: "ThreadA".to_string(),
-                model: String::new(),
-                effort: None,
+                ..Default::default()
             })
             .unwrap(),
             Vec::new(),
@@ -2653,8 +2650,7 @@ async fn subagent_session_does_not_emit_start_hook_when_ack_hook_fails() {
             serde_json::to_string(&SubAgentArgs {
                 prompt: "session task".to_string(),
                 session: "ThreadA".to_string(),
-                model: String::new(),
-                effort: None,
+                ..Default::default()
             })
             .unwrap(),
             Vec::new(),
@@ -3088,8 +3084,7 @@ async fn stop_task_command_stops_single_background_task_by_id() {
         serde_json::to_string(&SubAgentArgs {
             prompt: prompt.to_string(),
             session: "job".to_string(),
-            model: String::new(),
-            effort: None,
+            ..Default::default()
         })
         .unwrap()
     };
@@ -3145,8 +3140,7 @@ async fn stop_task_command_reports_inactive_session() {
         serde_json::to_string(&SubAgentArgs {
             prompt: "/stop_task fetch:task-1".to_string(),
             session: "ghost".to_string(),
-            model: String::new(),
-            effort: None,
+            ..Default::default()
         })
         .unwrap(),
         vec![],
@@ -3299,8 +3293,7 @@ async fn subagent_control_commands_report_inactive_sessions() {
                 serde_json::to_string(&SubAgentArgs {
                     prompt: prompt.to_string(),
                     session: "Ghost".to_string(),
-                    model: String::new(),
-                    effort: None,
+                    ..Default::default()
                 })
                 .unwrap(),
                 Vec::new(),
@@ -3455,8 +3448,7 @@ async fn subagent_status_command_reports_live_session_snapshot() {
             serde_json::to_string(&SubAgentArgs {
                 prompt: "/status".to_string(),
                 session: "Job-1".to_string(),
-                model: String::new(),
-                effort: None,
+                ..Default::default()
             })
             .unwrap(),
             Vec::new(),
@@ -3518,8 +3510,7 @@ async fn subagent_status_command_reports_live_session_snapshot() {
                 // Case-insensitive session ID and trailing argument are tolerated.
                 prompt: "/status please".to_string(),
                 session: "JOB-1".to_string(),
-                model: String::new(),
-                effort: None,
+                ..Default::default()
             })
             .unwrap(),
             Vec::new(),
@@ -3628,6 +3619,80 @@ async fn subagents_manager_status_reports_session_details_and_filters_by_name() 
     assert_eq!(session["turns"], json!(1));
     assert_eq!(session["usage"]["input_tokens"], json!(10));
     assert_eq!(session["last_progress"], json!("in progress"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn subagent_structured_action_controls_sessions_and_schemas_pass_anthropic_strict() {
+    let mut manager_schema = SubAgentManager::new().definition().parameters;
+    crate::model::anthropic::normalize_output_schema(&mut manager_schema).unwrap();
+
+    let worker = SubAgent {
+        name: "worker".to_string(),
+        description: "Test worker".to_string(),
+        instructions: "Help.".to_string(),
+        ..Default::default()
+    };
+    let mut worker_schema = worker.definition().parameters;
+    crate::model::anthropic::normalize_output_schema(&mut worker_schema).unwrap();
+
+    let ctx = EngineBuilder::new().mock_ctx();
+    // Control action without a session ID returns a clear error.
+    let err = worker
+        .run(
+            ctx.clone(),
+            json!({"action": "status", "prompt": "", "session": ""}).to_string(),
+            Vec::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("requires a non-empty `session` ID")
+    );
+
+    // Structured action: "status" queries session status without slash prefix in prompt.
+    let status = worker
+        .run(
+            ctx.clone(),
+            json!({"action": "status", "prompt": null, "session": "job-structured"}).to_string(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let payload: Json = serde_json::from_str(&status.content).unwrap();
+    assert_eq!(payload["session"], json!("job-structured"));
+    assert_eq!(payload["active"], json!(false));
+
+    // SubAgentManagerArgs accepts null for optional upsert fields when listing.
+    let list_args = SubAgentManagerArgs::from_prompt(
+        json!({
+            "operation": "list",
+            "name": null,
+            "description": null,
+            "instructions": null,
+            "tools": null,
+            "tags": null,
+            "output_schema": null,
+            "model": null,
+            "effort": null,
+            "idle_timeout": null,
+            "task": null,
+            "session": null,
+            "persist": null
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(list_args.operation, "list");
+    assert_eq!(list_args.idle_timeout, 0);
+
+    // Null operation also defaults cleanly to `"upsert"`.
+    let null_op = SubAgentManagerArgs::from_prompt(
+        json!({"operation": null, "name": "helper", "instructions": "do work"}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(null_op.operation, "upsert");
+    assert_eq!(null_op.name, "helper");
 }
 
 #[path = "runtime_tests.rs"]

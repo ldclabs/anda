@@ -17,7 +17,7 @@ use anda_cognitive_nexus::{
 };
 use anda_core::{
     BoxError, ContentPart, Document, Documents, FunctionDefinition, Message, Resource, ResourceRef,
-    StateFeatures, Tool, ToolGroupInfo, ToolOutput, Usage, Xid,
+    StateFeatures, Tool, ToolGroupInfo, ToolOutput, ToolPresentation, Usage, Xid,
 };
 use anda_db::{
     collection::{Collection, CollectionConfig},
@@ -50,11 +50,16 @@ use std::{
 use crate::{
     context::BaseCtx,
     extension::{
-        fetch::{FetchWebResourcesTool, validate_public_url},
-        hooked_call, tool_definition,
+        deserialize_null_default, fetch::FetchWebResourcesTool, hooked_call,
+        inline_media_presentation, is_supported_inline_media_mime, shell::preview_output,
+        tool_definition,
     },
     rfc3339_datetime, unix_ms,
 };
+
+const MAX_MEMORY_MODEL_OUTPUT_BYTES: usize = 32 * 1024;
+const MAX_KIP_MODEL_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_CONVERSATION_EXCERPT_BYTES: usize = 200;
 
 /// Stable id of the persistent memory capability group.
 pub const MEMORY_TOOL_GROUP_ID: &str = "memory";
@@ -1607,9 +1612,23 @@ impl Tool<BaseCtx> for MemoryManagement {
 /// Anything short of `succeeded` is flagged as an error, `partial` included: a
 /// batch where one operation failed is not a clean result, and the per-operation
 /// detail the model needs to tell which is already in the payload.
+///
+/// Oversized KIP responses retain their full payload in `output` for hosts and
+/// hooks while exposing a bounded head+tail presentation in `model_output`.
 fn kip_output(res: Response) -> ToolOutput<Response> {
+    let model_output = serde_json::to_string(&res).ok().and_then(|serialized| {
+        if serialized.len() > MAX_KIP_MODEL_OUTPUT_BYTES {
+            Some(bounded_text_presentation(
+                serialized,
+                MAX_KIP_MODEL_OUTPUT_BYTES,
+                "[KIP response truncated; narrow your query with LIMIT or specific fields]",
+            ))
+        } else {
+            None
+        }
+    });
     ToolOutput {
-        model_output: None,
+        model_output,
         is_error: if res.status == TopLevelStatus::Succeeded {
             None
         } else {
@@ -1620,6 +1639,192 @@ fn kip_output(res: Response) -> ToolOutput<Response> {
         usage: Usage::default(),
         tools_usage: HashMap::new(),
     }
+}
+
+fn bounded_text_presentation(text: String, max_bytes: usize, hint: &str) -> ToolPresentation {
+    if text.len() <= max_bytes {
+        return ToolPresentation {
+            text,
+            media: Vec::new(),
+        };
+    }
+    let footer = format!("\n{hint}");
+    let budget = max_bytes.saturating_sub(footer.len());
+    let preview = preview_output(&text, budget.max(64)).text;
+    ToolPresentation {
+        text: format!("{preview}{footer}"),
+        media: Vec::new(),
+    }
+}
+
+fn message_text_excerpt(msg: &Json) -> Option<Json> {
+    let role = msg.get("role").and_then(Json::as_str).unwrap_or("unknown");
+    let mut text = String::new();
+    match msg.get("content") {
+        Some(Json::String(s)) => text.push_str(s.trim()),
+        Some(Json::Array(parts)) => {
+            for part in parts {
+                if let Some(s) = part.get("text").and_then(Json::as_str) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        if !text.is_empty() {
+                            text.push(' ');
+                        }
+                        text.push_str(trimmed);
+                        if text.len() >= MAX_CONVERSATION_EXCERPT_BYTES {
+                            break;
+                        }
+                    }
+                } else if let Some(name) = part.get("name").and_then(Json::as_str)
+                    && text.is_empty()
+                {
+                    text.push_str(&format!("[tool:{name}]"));
+                }
+            }
+        }
+        _ => {}
+    }
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let excerpt = if normalized.len() > MAX_CONVERSATION_EXCERPT_BYTES {
+        let mut end = MAX_CONVERSATION_EXCERPT_BYTES;
+        while end > 0 && !normalized.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &normalized[..end])
+    } else {
+        normalized
+    };
+    Some(json!({
+        "role": role,
+        "excerpt": excerpt,
+    }))
+}
+
+fn present_conversation_summaries(
+    conversations: &[Conversation],
+    next_cursor: Option<&str>,
+) -> ToolPresentation {
+    let summaries: Vec<Json> = conversations
+        .iter()
+        .map(|conv| {
+            let mut obj = Map::new();
+            obj.insert("_id".to_string(), json!(conv._id));
+            obj.insert("status".to_string(), json!(conv.status));
+            if let Some(label) = &conv.label {
+                obj.insert("label".to_string(), json!(label));
+            }
+            obj.insert("created_at".to_string(), json!(conv.created_at));
+            obj.insert("updated_at".to_string(), json!(conv.updated_at));
+            obj.insert("messages_count".to_string(), json!(conv.messages.len()));
+            if !conv.resources.is_empty() {
+                obj.insert("resources_count".to_string(), json!(conv.resources.len()));
+            }
+            if !conv.artifacts.is_empty() {
+                obj.insert("artifacts_count".to_string(), json!(conv.artifacts.len()));
+            }
+            if let Some(first) = conv.messages.first().and_then(message_text_excerpt) {
+                obj.insert("first_message".to_string(), first);
+            }
+            if conv.messages.len() > 1
+                && let Some(last) = conv.messages.last().and_then(message_text_excerpt)
+            {
+                obj.insert("last_message".to_string(), last);
+            }
+            Json::Object(obj)
+        })
+        .collect();
+    let mut payload = Map::new();
+    payload.insert("conversations".to_string(), Json::Array(summaries));
+    if let Some(cursor) = next_cursor {
+        payload.insert("next_cursor".to_string(), json!(cursor));
+    }
+    let serialized = serde_json::to_string(&Json::Object(payload)).unwrap_or_default();
+    bounded_text_presentation(
+        serialized,
+        MAX_MEMORY_MODEL_OUTPUT_BYTES,
+        "Use memory_api GetConversation or GetConversationDelta to inspect a specific conversation.",
+    )
+}
+
+fn present_conversation_payload(payload: &Json) -> ToolPresentation {
+    let serialized = serde_json::to_string(payload).unwrap_or_default();
+    bounded_text_presentation(
+        serialized,
+        MAX_MEMORY_MODEL_OUTPUT_BYTES,
+        "Use memory_api GetConversationDelta with messages_offset/artifacts_offset to page through large conversations.",
+    )
+}
+
+fn present_conversation_ack(conv: &Conversation, action: &str) -> ToolPresentation {
+    let payload = json!({
+        "action": action,
+        "_id": conv._id,
+        "status": conv.status,
+        "updated_at": conv.updated_at,
+        "steering_queued": conv.steering_messages.as_ref().map_or(0, Vec::len),
+        "follow_up_queued": conv.follow_up_messages.as_ref().map_or(0, Vec::len),
+    });
+    ToolPresentation {
+        text: payload.to_string(),
+        media: Vec::new(),
+    }
+}
+
+fn present_resource(res: &Resource, fetched_text: Option<&str>) -> ToolPresentation {
+    if let Some(blob) = &res.blob {
+        let detected_mime = res
+            .mime_type
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| infer2::get(&blob.0).map(|kind| kind.mime_type()));
+        if let Some(mime) = detected_mime
+            && is_supported_inline_media_mime(mime)
+            && let Some(view) = inline_media_presentation(
+                format!(
+                    "Resource #{} ({}, {}, {} bytes)",
+                    res._id,
+                    res.name,
+                    mime,
+                    blob.0.len()
+                ),
+                mime,
+                blob.0.clone(),
+            )
+        {
+            return view;
+        }
+        if let Ok(text) = std::str::from_utf8(&blob.0)
+            && !text.contains('\0')
+        {
+            return bounded_text_presentation(
+                text.to_string(),
+                MAX_MEMORY_MODEL_OUTPUT_BYTES,
+                "[resource text truncated; full content retained in host output]",
+            );
+        }
+        return ToolPresentation {
+            text: format!(
+                "Binary resource #{} (name: {}, mime: {}, {} bytes). Raw binary payload omitted from model context.",
+                res._id,
+                res.name,
+                detected_mime.unwrap_or("application/octet-stream"),
+                blob.0.len()
+            ),
+            media: Vec::new(),
+        };
+    }
+    if let Some(text) = fetched_text {
+        return bounded_text_presentation(
+            text.to_string(),
+            MAX_MEMORY_MODEL_OUTPUT_BYTES,
+            "[fetched resource text truncated; full content retained in host output]",
+        );
+    }
+    bounded_text_presentation(
+        serde_json::to_string(res).unwrap_or_default(),
+        MAX_MEMORY_MODEL_OUTPUT_BYTES,
+        "[resource metadata truncated; full payload retained in host output]",
+    )
 }
 
 /// A read-only version of the KIP tool for memory management, which does not allow any modifications to the memory and is safe to use for retrieval operations.
@@ -1747,27 +1952,41 @@ impl Tool<BaseCtx> for GetResourceContentTool {
     ) -> Result<ToolOutput<Self::Output>, BoxError> {
         let ctx = &ctx;
         hooked_call(ctx, args, |args| async move {
-            let res = self
+            let mut res = self
                 .memory
                 .get_resource_for(ctx.caller(), args.conversation, args._id)
                 .await?;
-            let text = match res.blob {
-                Some(blob) => match String::from_utf8(blob.0) {
-                    Ok(s) => s,
-                    Err(e) => ByteBufB64(e.into_bytes()).to_string(),
-                },
-                None => match res.uri {
+            if res.blob.is_none() {
+                match res.uri.clone() {
                     // Resource URIs are caller-supplied, so apply the same public-address
-                    // guard as the fetch tool before the engine reaches out on their behalf.
+                    // guard (including redirect checks) as the fetch tool before reading bytes.
                     Some(uri) => {
-                        validate_public_url(&uri).await?;
-                        FetchWebResourcesTool::fetch_as_text(ctx, &uri).await?
+                        let (headers, fetched) =
+                            FetchWebResourcesTool::fetch_public_bytes(ctx, &uri).await?;
+                        if res.mime_type.as_deref().is_none_or(|m| m.trim().is_empty())
+                            && let Some(content_type) = headers
+                                .get(http::header::CONTENT_TYPE)
+                                .and_then(|v| v.to_str().ok())
+                                .map(|v| v.split(';').next().unwrap_or(v).trim().to_string())
+                                .filter(|v| !v.is_empty())
+                        {
+                            res.mime_type = Some(content_type);
+                        }
+                        res.blob = Some(fetched);
                     }
                     None => Err(format!("Invalid resource {}, no blob or uri", args._id))?,
-                },
+                }
+            }
+            let presentation = present_resource(&res, None);
+            let blob = res.blob.unwrap_or_default();
+            let text = match String::from_utf8(blob.0) {
+                Ok(s) => s,
+                Err(e) => ByteBufB64(e.into_bytes()).to_string(),
             };
 
-            Ok(ToolOutput::new(Response::ok(text.into())))
+            let mut out = ToolOutput::new(Response::ok(text.into()));
+            out.model_output = Some(presentation);
+            Ok(out)
         })
         .await
     }
@@ -1777,10 +1996,10 @@ impl Tool<BaseCtx> for GetResourceContentTool {
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 pub struct ListConversationsArgs {
     /// The cursor for pagination, returned from the previous call. Use an empty string for the first page.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub cursor: String,
     /// The maximum number of conversations to return, clamped to 1-100 (default: 0, which applies the built-in default of 10)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub limit: usize,
 }
 
@@ -1851,11 +2070,15 @@ impl Tool<BaseCtx> for ListConversationsTool {
                     },
                 )
                 .await?;
+            let presentation =
+                present_conversation_summaries(&conversations, next_cursor.as_deref());
             let docs: Vec<Document> = conversations.into_iter().map(Document::from).collect();
-            Ok(ToolOutput::new(kip_page(
+            let mut out = ToolOutput::new(kip_page(
                 Documents::from(docs).to_string().into(),
                 next_cursor,
-            )))
+            ));
+            out.model_output = Some(presentation);
+            Ok(out)
         })
         .await
     }
@@ -1867,7 +2090,7 @@ pub struct SearchConversationsArgs {
     /// The query string to search for in the conversation history.
     pub query: String,
     /// The maximum number of conversations to return, clamped to 1-100 (default: 0, which applies the built-in default of 10)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub limit: usize,
 }
 
@@ -1935,11 +2158,11 @@ impl Tool<BaseCtx> for SearchConversationsTool {
                 )
                 .await?;
 
+            let presentation = present_conversation_summaries(&conversations, None);
             let docs: Vec<Document> = conversations.into_iter().map(Document::from).collect();
-            Ok(ToolOutput::new(kip_page(
-                Documents::from(docs).to_string().into(),
-                None,
-            )))
+            let mut out = ToolOutput::new(kip_page(Documents::from(docs).to_string().into(), None));
+            out.model_output = Some(presentation);
+            Ok(out)
         })
         .await
     }
@@ -2140,16 +2363,29 @@ impl Tool<BaseCtx> for MemoryTool {
                         .memory
                         .get_resource_for(ctx.caller(), conversation, _id)
                         .await?;
-                    // Caller-supplied URIs get the fetch tool's public-address guard; a
-                    // rejected URI is treated like any other failed fetch (no blob).
+                    // Caller-supplied URIs get the fetch tool's public-address guard (including
+                    // redirect validation); a rejected URI is treated like any other failed fetch.
                     if res.blob.is_none()
-                        && let Some(uri) = &res.uri
-                        && validate_public_url(uri).await.is_ok()
+                        && let Some(uri) = res.uri.clone()
+                        && let Ok((headers, fetched)) =
+                            FetchWebResourcesTool::fetch_public_bytes(ctx, &uri).await
                     {
-                        res.blob = FetchWebResourcesTool::fetch_as_bytes(ctx, uri).await.ok();
+                        if res.mime_type.as_deref().is_none_or(|m| m.trim().is_empty())
+                            && let Some(content_type) = headers
+                                .get(http::header::CONTENT_TYPE)
+                                .and_then(|v| v.to_str().ok())
+                                .map(|v| v.split(';').next().unwrap_or(v).trim().to_string())
+                                .filter(|v| !v.is_empty())
+                        {
+                            res.mime_type = Some(content_type);
+                        }
+                        res.blob = Some(fetched);
                     }
 
-                    Ok(ToolOutput::new(kip_page(json!(res), None)))
+                    let presentation = present_resource(&res, None);
+                    let mut out = ToolOutput::new(kip_page(json!(res), None));
+                    out.model_output = Some(presentation);
+                    Ok(out)
                 }
                 MemoryToolArgs::GetConversation { _id } => {
                     let conversation = self.memory.get_conversation(_id).await?;
@@ -2157,7 +2393,11 @@ impl Tool<BaseCtx> for MemoryTool {
                         return Err("permission denied".into());
                     }
 
-                    Ok(ToolOutput::new(kip_page(json!(conversation), None)))
+                    let payload = json!(conversation);
+                    let presentation = present_conversation_payload(&payload);
+                    let mut out = ToolOutput::new(kip_page(payload, None));
+                    out.model_output = Some(presentation);
+                    Ok(out)
                 }
                 MemoryToolArgs::GetConversationDelta {
                     _id,
@@ -2169,10 +2409,11 @@ impl Tool<BaseCtx> for MemoryTool {
                         return Err("permission denied".into());
                     }
 
-                    Ok(ToolOutput::new(kip_page(
-                        json!(conversation.into_delta(messages_offset, artifacts_offset)),
-                        None,
-                    )))
+                    let payload = json!(conversation.into_delta(messages_offset, artifacts_offset));
+                    let presentation = present_conversation_payload(&payload);
+                    let mut out = ToolOutput::new(kip_page(payload, None));
+                    out.model_output = Some(presentation);
+                    Ok(out)
                 }
                 MemoryToolArgs::StopConversation { _id } => {
                     let mut conversation = self.memory.get_conversation(_id).await?;
@@ -2195,7 +2436,10 @@ impl Tool<BaseCtx> for MemoryTool {
                         self.memory.update_conversation(_id, changes).await?;
                     }
 
-                    Ok(ToolOutput::new(kip_page(json!(conversation), None)))
+                    let presentation = present_conversation_ack(&conversation, "stopped");
+                    let mut out = ToolOutput::new(kip_page(json!(conversation), None));
+                    out.model_output = Some(presentation);
+                    Ok(out)
                 }
                 MemoryToolArgs::SteerConversation { _id, message } => {
                     if message.trim().is_empty() {
@@ -2223,7 +2467,10 @@ impl Tool<BaseCtx> for MemoryTool {
                     ]);
                     self.memory.update_conversation(_id, changes).await?;
 
-                    Ok(ToolOutput::new(kip_page(json!(conversation), None)))
+                    let presentation = present_conversation_ack(&conversation, "steered");
+                    let mut out = ToolOutput::new(kip_page(json!(conversation), None));
+                    out.model_output = Some(presentation);
+                    Ok(out)
                 }
                 MemoryToolArgs::FollowUpConversation { _id, message } => {
                     if message.trim().is_empty() {
@@ -2251,7 +2498,10 @@ impl Tool<BaseCtx> for MemoryTool {
                     ]);
                     self.memory.update_conversation(_id, changes).await?;
 
-                    Ok(ToolOutput::new(kip_page(json!(conversation), None)))
+                    let presentation = present_conversation_ack(&conversation, "follow_up_queued");
+                    let mut out = ToolOutput::new(kip_page(json!(conversation), None));
+                    out.model_output = Some(presentation);
+                    Ok(out)
                 }
                 MemoryToolArgs::DeleteConversation { _id } => {
                     let conversation = self.memory.get_conversation(_id).await?;
@@ -2273,7 +2523,11 @@ impl Tool<BaseCtx> for MemoryTool {
                         .list_conversations_by_user(ctx.caller(), cursor, limit)
                         .await?;
 
-                    Ok(ToolOutput::new(kip_page(json!(conversations), next_cursor)))
+                    let presentation =
+                        present_conversation_summaries(&conversations, next_cursor.as_deref());
+                    let mut out = ToolOutput::new(kip_page(json!(conversations), next_cursor));
+                    out.model_output = Some(presentation);
+                    Ok(out)
                 }
                 MemoryToolArgs::SearchConversations { query, limit } => {
                     let conversations = self
@@ -2281,7 +2535,10 @@ impl Tool<BaseCtx> for MemoryTool {
                         .search_conversations(ctx.caller(), query, limit)
                         .await?;
 
-                    Ok(ToolOutput::new(kip_page(json!(conversations), None)))
+                    let presentation = present_conversation_summaries(&conversations, None);
+                    let mut out = ToolOutput::new(kip_page(json!(conversations), None));
+                    out.model_output = Some(presentation);
+                    Ok(out)
                 }
             }
         })
@@ -3825,5 +4082,129 @@ mod tests {
                 KipErrorCode::InvalidRequestEnvelope.name()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn memory_tools_emit_compact_and_multimodal_model_presentations() {
+        let memory = test_memory().await;
+        let user = principal(9);
+        let ctx = test_ctx(user);
+
+        // PNG image resource and huge conversation.
+        let png_bytes = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+        ];
+        let png_res = Resource {
+            name: "chart.png".to_string(),
+            mime_type: Some("image/png".to_string()),
+            blob: Some(ByteBufB64(png_bytes.clone())),
+            size: Some(png_bytes.len() as u64),
+            ..Default::default()
+        };
+        let png_id = memory
+            .add_resource(ResourceRef::from(&png_res))
+            .await
+            .unwrap();
+        let bin_res = Resource {
+            name: "archive.bin".to_string(),
+            mime_type: Some("application/octet-stream".to_string()),
+            blob: Some(ByteBufB64(vec![0x00, 0x01, 0x02, 0xFF, 0xFE])),
+            size: Some(5),
+            ..Default::default()
+        };
+        let bin_id = memory
+            .add_resource(ResourceRef::from(&bin_res))
+            .await
+            .unwrap();
+
+        let mut conv = conversation(user, &"large payload ".repeat(500), 1);
+        conv.resources = vec![
+            Resource {
+                _id: png_id,
+                ..png_res
+            },
+            Resource {
+                _id: bin_id,
+                ..bin_res
+            },
+        ];
+        let conv_id = memory
+            .add_conversation(ConversationRef::from(&conv))
+            .await
+            .unwrap();
+
+        // 1. GetResourceContentTool attaches inline media for PNG and omits raw binary prose.
+        let get_content = GetResourceContentTool::new(memory.clone());
+        let png_out = get_content
+            .call(
+                ctx.clone(),
+                GetResourceContentArgs {
+                    _id: png_id,
+                    conversation: conv_id,
+                },
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let png_view = png_out.model_output.expect("png presentation");
+        assert_eq!(png_view.media.len(), 1);
+        assert_eq!(png_view.media[0].mime_type, "image/png");
+        assert_eq!(png_view.media[0].data.0, png_bytes);
+
+        let bin_out = get_content
+            .call(
+                ctx.clone(),
+                GetResourceContentArgs {
+                    _id: bin_id,
+                    conversation: conv_id,
+                },
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let bin_view = bin_out.model_output.expect("binary presentation");
+        assert!(bin_view.media.is_empty());
+        assert!(bin_view.text.contains("Binary resource"));
+        assert!(!bin_view.text.contains("b64:"));
+
+        // 2. ListPrevConversations and SteerConversation produce compact summaries/acks.
+        let memory_tool = MemoryTool::new(memory.clone());
+        let listed = memory_tool
+            .call(
+                ctx.clone(),
+                MemoryToolArgs::ListPrevConversations {
+                    cursor: None,
+                    limit: Some(5),
+                },
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let list_view = listed.model_output.expect("list summary presentation");
+        assert!(list_view.text.len() < 1024);
+        assert!(list_view.text.contains("\"messages_count\":2"));
+
+        let steered = memory_tool
+            .call(
+                ctx.clone(),
+                MemoryToolArgs::SteerConversation {
+                    _id: conv_id,
+                    message: "focus on summary".to_string(),
+                },
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let steer_view = steered.model_output.expect("steer ack presentation");
+        assert!(steer_view.text.contains("\"action\":\"steered\""));
+        assert!(steer_view.text.len() < 512);
+
+        // 3. Oversized KIP responses get bounded in model_output while keeping output intact.
+        let huge_kip = kip_output(Response::ok(json!(
+            "x".repeat(MAX_KIP_MODEL_OUTPUT_BYTES + 4096)
+        )));
+        let kip_view = huge_kip.model_output.expect("truncated KIP presentation");
+        assert!(kip_view.text.len() <= MAX_KIP_MODEL_OUTPUT_BYTES + 128);
+        assert!(kip_view.text.contains("KIP response truncated"));
     }
 }

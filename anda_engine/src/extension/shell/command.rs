@@ -2,14 +2,16 @@
 
 use super::{
     CustomEnv, DEFAULT_OUTPUT_BYTES, ExecArgs, ExecOutput, Executor, MAX_OUTPUT_BYTES, ShellTool,
-    ShellToolHook,
+    ShellToolHook, sanitize_terminal_output,
 };
 use crate::{
     context::BaseCtx,
-    extension::{hooked_call, tool_definition},
+    extension::{deserialize_null_default, hooked_call, tool_definition},
     hook::{DynToolHook, ToolHook},
 };
-use anda_core::{BoxError, FunctionDefinition, Resource, Tool, ToolGroupInfo, ToolOutput};
+use anda_core::{
+    BoxError, FunctionDefinition, Resource, Tool, ToolGroupInfo, ToolOutput, ToolPresentation,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
@@ -43,6 +45,8 @@ pub struct SessionLimits {
     pub max_output_bytes: usize,
     /// Maximum bytes written to each session's combined raw log.
     pub max_log_bytes: usize,
+    /// Maximum foreground yield/poll wait duration honored per call (default 60s, max 300s).
+    pub max_yield_time: Duration,
     /// Retention after completion; cleanup occurs on the next session operation.
     pub retention: Duration,
     /// Whether commands may keep stdin open for later interaction.
@@ -58,6 +62,7 @@ impl Default for SessionLimits {
             max_runtime: Duration::from_secs(600),
             max_output_bytes: MAX_OUTPUT_BYTES,
             max_log_bytes: 32 * 1024 * 1024,
+            max_yield_time: Duration::from_secs(60),
             retention: Duration::from_secs(300),
             allow_stdin: false,
             allow_pty: false,
@@ -71,15 +76,15 @@ pub struct CommandArgs {
     /// Shell command to execute.
     pub command: String,
     /// Configured environment keys to forward; values never appear in the schema.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub env_keys: Vec<String>,
     /// Relative or absolute working directory. Must resolve inside the configured root.
     #[serde(default)]
     pub cwd: Option<String>,
     /// Return immediately with a session ID.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub background: bool,
-    /// Foreground wait in milliseconds; default 10000, maximum 30000. This is not a runtime timeout.
+    /// Foreground wait in milliseconds; default 20000, capped by host limits (default max 60000). This is not a runtime timeout.
     #[serde(default)]
     pub yield_time_ms: Option<u64>,
     /// Combined stdout/stderr preview budget in bytes; minimum 128, default 32768, capped by host limits.
@@ -89,10 +94,10 @@ pub struct CommandArgs {
     #[serde(default)]
     pub timeout_ms: Option<u64>,
     /// Keep stdin open for shell_session write/close_stdin actions; requires host permission.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub stdin: bool,
     /// Allocate a PTY; requires host permission. PTY output combines stdout and stderr.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tty: bool,
 }
 
@@ -135,13 +140,20 @@ pub struct CommandOutput {
     /// Current process lifecycle state.
     pub state: CommandState,
     /// Numeric exit code, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     /// Unix termination signal, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<i32>,
     /// Bytes omitted from this response because of capture or preview limits.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub omitted_bytes: usize,
     /// Whether the raw log has captured all process output observed so far.
     pub log_complete: bool,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 /// Operations on an existing shell session.
@@ -175,24 +187,42 @@ pub struct SessionArgs {
     /// Text to write; accepted only for write, at most 65536 bytes.
     #[serde(default)]
     pub input: Option<String>,
-    /// Wait for new output, at most 30000 milliseconds; default 1000.
+    /// Wait for new output in milliseconds (default 5000 for poll, 1000 for write/stop; capped by host limits, default max 60000).
     #[serde(default)]
     pub yield_time_ms: Option<u64>,
     /// Combined preview budget; minimum 128, capped by the host.
     #[serde(default)]
     pub max_output_bytes: Option<usize>,
-    /// Byte offset in the raw log, used only for read_log.
-    #[serde(default)]
+    /// Byte offset in the raw log, used only for read_log when `tail` is false.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub offset: u64,
+    /// For read_log: read the newest bytes from the end of the log instead of starting at `offset`.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub tail: bool,
+    /// For read_log: optional case-insensitive substring filter applied to log lines.
+    #[serde(default)]
+    pub query: Option<String>,
 }
 
-/// Lightweight session listing entry; command text and environment are not disclosed.
+/// Lightweight session listing entry; environment values are never disclosed.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SessionInfo {
     /// Session identifier.
     pub task_id: String,
     /// Current process state.
     pub state: CommandState,
+    /// Bounded single-line preview of the command being supervised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_preview: Option<String>,
+    /// Working directory where the process runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Elapsed runtime in milliseconds since the session started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    /// Numeric exit code when the process has exited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
 }
 
 /// Decoded preview of a byte range in the raw combined stdout/stderr log.
@@ -202,6 +232,9 @@ pub struct LogChunk {
     pub text: String,
     /// Next byte offset, independent of text character count.
     pub next_offset: u64,
+    /// Total bytes retained in the session log so far.
+    #[serde(default)]
+    pub total_bytes: u64,
     /// The current end of the retained log was reached (a running process may append).
     pub eof: bool,
     /// False if the log quota or an I/O error caused output loss.
@@ -235,10 +268,10 @@ pub struct ExecutorCapabilities {
     pub sandboxed: bool,
 }
 
-fn group() -> ToolGroupInfo {
+pub(super) fn shell_group() -> ToolGroupInfo {
     ToolGroupInfo { id: "shell_workspace".into(), title: "Shell execution".into(),
         description: "Execute commands and supervise their sessions.".into(),
-        instructions: Some("Use shell for reading, searching, building and testing. Use the registered dedicated editing tool for file changes. If shell returns a running task_id, use shell_session to poll, stop or interact with it. A working directory is not a filesystem sandbox.".into()) }
+        instructions: Some("Use shell for reading, searching, building and testing. Use the registered dedicated editing tool for file changes. If shell returns a running task_id, use shell_session to poll, stop, read logs (including tail/query), or interact with it. A working directory is not a filesystem sandbox.".into()) }
 }
 
 /// Typed hook for [`ShellCommandTool`] calls.
@@ -284,7 +317,7 @@ impl Tool<BaseCtx> for ShellCommandTool {
         )
     }
     fn group(&self) -> Option<ToolGroupInfo> {
-        Some(group())
+        Some(shell_group())
     }
     fn definition(&self) -> FunctionDefinition {
         let mut definition = tool_definition::<CommandArgs>(self.name(), self.description());
@@ -293,8 +326,12 @@ impl Tool<BaseCtx> for ShellCommandTool {
         let caps = self.shell.runtime.capabilities();
         for (name, enabled) in [("stdin", caps.stdin), ("tty", caps.tty)] {
             if !enabled {
-                definition.parameters["properties"][name]["description"] =
-                    "Disabled by this executor; leave false.".into();
+                if let Some(props) = definition.parameters["properties"].as_object_mut() {
+                    props.remove(name);
+                }
+                if let Some(req) = definition.parameters["required"].as_array_mut() {
+                    req.retain(|v| v.as_str() != Some(name));
+                }
             }
         }
         definition
@@ -321,8 +358,10 @@ impl Tool<BaseCtx> for ShellCommandTool {
                 .execute_session(ctx.clone(), args, env)
                 .await?;
             let is_error = matches!(output.state, CommandState::Failed | CommandState::TimedOut);
+            let model_output = Some(format_command_presentation(&output));
             let output = ToolOutput {
                 is_error: is_error.then_some(true),
+                model_output,
                 ..ToolOutput::new(output)
             };
             match &legacy {
@@ -382,13 +421,22 @@ impl Tool<BaseCtx> for ShellSessionTool {
         "shell_session".into()
     }
     fn description(&self) -> String {
-        "Poll, list, stop, read logs, or send input to shell sessions owned by this conversation. Input and PTYs require host permission; polling does not extend a process deadline.".into()
+        "Poll, list, stop, read logs (with offset, tail, or substring query), or send input to shell sessions owned by this conversation. Input and PTYs require host permission; polling does not extend a process deadline.".into()
     }
     fn group(&self) -> Option<ToolGroupInfo> {
-        Some(group())
+        Some(shell_group())
     }
     fn definition(&self) -> FunctionDefinition {
-        tool_definition::<SessionArgs>(self.name(), self.description())
+        let mut definition = tool_definition::<SessionArgs>(self.name(), self.description());
+        if !self.runtime.capabilities().stdin {
+            if let Some(props) = definition.parameters["properties"].as_object_mut() {
+                props.remove("input");
+            }
+            if let Some(req) = definition.parameters["required"].as_array_mut() {
+                req.retain(|v| v.as_str() != Some("input"));
+            }
+        }
+        definition
     }
     async fn call(
         &self,
@@ -401,12 +449,113 @@ impl Tool<BaseCtx> for ShellSessionTool {
             let is_error = output.command.as_ref().is_some_and(|output| {
                 matches!(output.state, CommandState::Failed | CommandState::TimedOut)
             });
+            let model_output = Some(format_session_presentation(&output));
             Ok(ToolOutput {
                 is_error: is_error.then_some(true),
+                model_output,
                 ..ToolOutput::new(output)
             })
         })
         .await
+    }
+}
+
+fn format_command_presentation(output: &CommandOutput) -> ToolPresentation {
+    let mut header = vec![format!("state={:?}", output.state).to_ascii_lowercase()];
+    if let Some(code) = output.exit_code {
+        header.push(format!("exit_code={code}"));
+    } else if let Some(signal) = output.signal {
+        header.push(format!("signal={signal}"));
+    }
+    header.push(format!("task_id={}", output.task_id));
+    if output.omitted_bytes > 0 {
+        header.push(format!("omitted_bytes={}", output.omitted_bytes));
+    }
+
+    let mut sections = vec![format!("[{}]", header.join(" | "))];
+    if let Some(stdout) = &output.output.stdout {
+        let cleaned = sanitize_terminal_output(stdout);
+        if !cleaned.is_empty() {
+            sections.push(cleaned);
+        }
+    }
+    if let Some(stderr) = &output.output.stderr {
+        let cleaned = sanitize_terminal_output(stderr);
+        if !cleaned.is_empty() {
+            sections.push(format!("[stderr]\n{cleaned}"));
+        }
+    }
+    if output.state == CommandState::Running {
+        sections.push(format!(
+            "[still running; poll with shell_session(action=\"poll\", task_id=\"{}\") or read_log]",
+            output.task_id
+        ));
+    } else if output.omitted_bytes > 0 {
+        sections.push(format!(
+            "[output truncated; inspect full log with shell_session(action=\"read_log\", task_id=\"{}\", tail=true)]",
+            output.task_id
+        ));
+    }
+    ToolPresentation {
+        text: sections.join("\n"),
+        media: Vec::new(),
+    }
+}
+
+fn format_session_presentation(output: &SessionOutput) -> ToolPresentation {
+    if let Some(cmd) = &output.command {
+        return format_command_presentation(cmd);
+    }
+    if let Some(log) = &output.log {
+        let cleaned = sanitize_terminal_output(&log.text);
+        let mut footer = format!(
+            "[next_offset={} | total_bytes={} | eof={} | complete={}]",
+            log.next_offset, log.total_bytes, log.eof, log.complete
+        );
+        if cleaned.is_empty() {
+            footer.insert_str(0, "(no matching log output)\n");
+            return ToolPresentation {
+                text: footer,
+                media: Vec::new(),
+            };
+        }
+        return ToolPresentation {
+            text: format!("{cleaned}\n{footer}"),
+            media: Vec::new(),
+        };
+    }
+    if output.sessions.is_empty() {
+        return ToolPresentation {
+            text: "No active or retained shell sessions.".to_string(),
+            media: Vec::new(),
+        };
+    }
+    let lines: Vec<String> = output
+        .sessions
+        .iter()
+        .map(|s| {
+            let mut parts = vec![
+                s.task_id.clone(),
+                format!("state={:?}", s.state).to_ascii_lowercase(),
+            ];
+            if let Some(code) = s.exit_code {
+                parts.push(format!("exit={code}"));
+            }
+            if let Some(ms) = s.elapsed_ms {
+                parts.push(format!("elapsed={}ms", ms));
+            }
+            if let Some(cwd) = &s.cwd {
+                parts.push(format!("cwd={cwd}"));
+            }
+            if let Some(cmd) = &s.command_preview {
+                parts.push(format!("cmd={cmd:?}"));
+            }
+            format!("- {}", parts.join(" | "))
+        })
+        .collect();
+    ToolPresentation {
+        text: lines.join("\n"),
+        media: Vec::new(),
     }
 }
 

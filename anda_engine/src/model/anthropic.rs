@@ -510,27 +510,27 @@ const MAX_UNION_PARAMETERS: usize = 16;
 /// `required`, and subschemas with `anyOf` or a type array. Every nested schema
 /// is counted, which can only overestimate the API's count.
 #[derive(Clone, Copy, Default)]
-struct StrictCost {
+pub(crate) struct StrictCost {
     optional: usize,
     unions: usize,
 }
 
 impl StrictCost {
-    fn plus(self, other: Self) -> Self {
+    pub(crate) fn plus(self, other: Self) -> Self {
         Self {
             optional: self.optional + other.optional,
             unions: self.unions + other.unions,
         }
     }
 
-    fn within_caps(self) -> bool {
+    pub(crate) fn within_caps(self) -> bool {
         self.optional <= MAX_OPTIONAL_PARAMETERS && self.unions <= MAX_UNION_PARAMETERS
     }
 }
 
 /// Close object schemas without making optional properties required. Reject
 /// common unsupported constraints rather than silently weakening the schema.
-fn normalize_output_schema(schema: &mut Value) -> Result<StrictCost, BoxError> {
+pub(crate) fn normalize_output_schema(schema: &mut Value) -> Result<StrictCost, BoxError> {
     let mut cost = StrictCost::default();
     normalize_schema_node(schema, &mut cost)?;
     Ok(cost)

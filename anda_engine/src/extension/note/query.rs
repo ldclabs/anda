@@ -77,7 +77,7 @@ impl NoteTool {
             .iter()
             .filter(|item| {
                 ids.as_ref().is_none_or(|ids| ids.contains(&item.id))
-                    && query.is_none_or(|q| item.content.contains(q))
+                    && query.is_none_or(|q| note_matches_query(item, q))
             })
             .collect();
         // Bind continuations to both the scope/query and exact contents, including old stores
@@ -140,9 +140,7 @@ impl NoteTool {
                     break;
                 }
             } else {
-                let match_offset = query
-                    .and_then(|q| item.content.find(q))
-                    .map(|byte| item.content[..byte].chars().count());
+                let match_offset = query.and_then(|q| find_note_match_char_offset(item, q));
                 let start = match_offset.unwrap_or(0).saturating_sub(40);
                 let preview: String = item.content.chars().skip(start).take(160).collect();
                 let preview = &preview[..preview.floor_char_boundary(preview.len().min(512))];
@@ -169,6 +167,81 @@ impl NoteTool {
         }
         Ok(output)
     }
+}
+
+fn note_matches_query(item: &NoteItem, query: &str) -> bool {
+    if item.content.contains(query) || item.id.contains(query) {
+        return true;
+    }
+    let lowered_id = item.id.to_lowercase();
+    let lowered_content = item.content.to_lowercase();
+    let lowered_query = query.trim().to_lowercase();
+    if lowered_content.contains(&lowered_query) || lowered_id.contains(&lowered_query) {
+        return true;
+    }
+    let terms: Vec<&str> = lowered_query.split_whitespace().collect();
+    terms.len() > 1
+        && terms
+            .iter()
+            .all(|term| lowered_content.contains(term) || lowered_id.contains(term))
+}
+
+/// Finds the first matching character offset in `item.content` (or `Some(0)` if
+/// the query matched only `item.id`), preferring an exact case-sensitive match
+/// and falling back to case-insensitive and multi-term matching.
+fn find_note_match_char_offset(item: &NoteItem, query: &str) -> Option<usize> {
+    if let Some(byte) = item.content.find(query) {
+        return Some(item.content[..byte].chars().count());
+    }
+    let lowered_query = query.trim().to_lowercase();
+    if let Some(offset) = find_case_insensitive_char_offset(&item.content, &lowered_query) {
+        return Some(offset);
+    }
+    for term in lowered_query.split_whitespace() {
+        if let Some(offset) = find_case_insensitive_char_offset(&item.content, term) {
+            return Some(offset);
+        }
+    }
+    if item.id.to_lowercase().contains(&lowered_query)
+        || lowered_query
+            .split_whitespace()
+            .any(|term| item.id.to_lowercase().contains(term))
+    {
+        return Some(0);
+    }
+    None
+}
+
+fn find_case_insensitive_char_offset(haystack: &str, lowered_needle: &str) -> Option<usize> {
+    if lowered_needle.is_empty() {
+        return None;
+    }
+    let needle_chars: Vec<char> = lowered_needle.chars().collect();
+    let hay_chars: Vec<char> = haystack.chars().flat_map(|c| c.to_lowercase()).collect();
+    // Map each char in the original string to its lowered sequence when lengths match;
+    // otherwise fall back to scanning lowered char windows directly.
+    if haystack.chars().count() == hay_chars.len() {
+        return hay_chars
+            .windows(needle_chars.len())
+            .position(|window| window == needle_chars.as_slice());
+    }
+    // Unicode case-folding changed char count (e.g. 'İ'): find matching original char index.
+    let orig: Vec<char> = haystack.chars().collect();
+    for start in 0..orig.len() {
+        let mut folded = String::new();
+        for &ch in &orig[start..] {
+            for lc in ch.to_lowercase() {
+                folded.push(lc);
+            }
+            if folded.len() >= lowered_needle.len() {
+                if folded.starts_with(lowered_needle) {
+                    return Some(start);
+                }
+                break;
+            }
+        }
+    }
+    None
 }
 
 fn encoded_len(output: &NoteOutput) -> Result<usize, String> {

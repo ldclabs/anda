@@ -13,7 +13,9 @@
 
 #[cfg(target_os = "windows")]
 use anda_core::windows_code_page_encoding;
-use anda_core::{BoxError, FunctionDefinition, Resource, Tool, ToolOutput};
+use anda_core::{
+    BoxError, FunctionDefinition, Resource, Tool, ToolGroupInfo, ToolOutput, ToolPresentation,
+};
 use async_trait::async_trait;
 use encoding_rs::{Encoding, UTF_8};
 use schemars::JsonSchema;
@@ -34,12 +36,12 @@ mod sandbox;
 
 pub use command::*;
 pub use native::{NativeRuntime, NativeShell};
-pub use output::{DEFAULT_OUTPUT_BYTES, OutputPreview, preview_output};
+pub use output::{DEFAULT_OUTPUT_BYTES, OutputPreview, preview_output, sanitize_terminal_output};
 pub use sandbox::{SandboxNetwork, SandboxPolicy};
 
 use crate::{
     context::BaseCtx,
-    extension::{hooked_call, tool_definition},
+    extension::{deserialize_null_default, hooked_call, tool_definition},
     hook::DynToolHook,
 };
 
@@ -151,14 +153,14 @@ pub struct ExecArgs {
     /// Values are taken from [`CustomEnv`] entries configured on [`ShellTool`].
     /// Variables marked [`CustomEnv::default`] are injected automatically and
     /// do not need to be listed here.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub env_keys: Vec<String>,
 
     /// Whether to start in background immediately.
     ///
     /// Native foreground commands that are still running after
     /// [`SHELL_AUTO_BACKGROUND_SECS`] are moved to background automatically.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub background: bool,
 }
 
@@ -166,16 +168,22 @@ pub struct ExecArgs {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ExecOutput {
     /// The working directory the command was executed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
     /// Process identifier, if provided by the runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_id: Option<u32>,
     /// The status (exit code) of the process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_status: Option<String>,
     /// The data that the process wrote to stdout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stdout: Option<String>,
     /// The data that the process wrote to stderr.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stderr: Option<String>,
     /// Path to the raw-output file when stdout or stderr exceeded the inline limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_output_path: Option<String>,
 }
 
@@ -336,13 +344,13 @@ impl ShellTool {
     }
 
     fn env_keys_parameter_description(&self) -> String {
-        let Some(custom_envs) = format_custom_env_description(&self.envs) else {
-            return "Additional configured environment variable keys to set for the command"
+        let Some(optional_envs) = format_optional_custom_env_description(&self.envs) else {
+            return "Additional configured environment variable keys to set for the command. Auto-injected keys are already included."
                 .to_string();
         };
 
         format!(
-            "Optional custom environment variable keys to set for the command. Auto-injected keys are already included. Unknown or invalid keys are ignored. Available custom environment variables:\n{custom_envs}"
+            "Optional custom environment variable keys to set for the command (auto-injected keys are already included; unknown or invalid keys are ignored):\n{optional_envs}"
         )
     }
 
@@ -394,6 +402,10 @@ impl Tool<BaseCtx> for ShellTool {
         self.description.clone()
     }
 
+    fn group(&self) -> Option<ToolGroupInfo> {
+        Some(command::shell_group())
+    }
+
     fn definition(&self) -> FunctionDefinition {
         let mut definition = tool_definition::<Self::Args>(self.name(), self.description());
         definition.parameters["properties"]["env_keys"]["description"] =
@@ -438,25 +450,41 @@ impl Tool<BaseCtx> for ShellTool {
             .await;
 
             let rt = match result {
-                Ok(Ok(output)) => ToolOutput::new(output),
-                Ok(Err(err)) => ToolOutput {
-                    is_error: Some(true),
-                    ..ToolOutput::new(ExecOutput {
+                Ok(Ok(output)) => {
+                    let model_output = Some(format_exec_presentation(&output));
+                    ToolOutput {
+                        model_output,
+                        ..ToolOutput::new(output)
+                    }
+                }
+                Ok(Err(err)) => {
+                    let out = ExecOutput {
                         stderr: Some(format!(
                             "Failed to execute command: {command}, error: {err}"
                         )),
                         ..Default::default()
-                    })
-                },
-                Err(_) => ToolOutput {
-                    is_error: Some(true),
-                    ..ToolOutput::new(ExecOutput {
+                    };
+                    let model_output = Some(format_exec_presentation(&out));
+                    ToolOutput {
+                        is_error: Some(true),
+                        model_output,
+                        ..ToolOutput::new(out)
+                    }
+                }
+                Err(_) => {
+                    let out = ExecOutput {
                         stderr: Some(format!(
                             "Failed to execute command: {command}, error: timed out after {SHELL_TIMEOUT_SECS}s and was killed"
                         )),
                         ..Default::default()
-                    })
-                },
+                    };
+                    let model_output = Some(format_exec_presentation(&out));
+                    ToolOutput {
+                        is_error: Some(true),
+                        model_output,
+                        ..ToolOutput::new(out)
+                    }
+                }
             };
 
             Ok(rt)
@@ -504,38 +532,107 @@ fn default_tool_description(runtime: &dyn Executor, envs: &[CustomEnv]) -> Strin
 }
 
 fn append_custom_env_description(mut description: String, envs: &[CustomEnv]) -> String {
-    if let Some(custom_envs) = format_custom_env_description(envs) {
-        description.push_str(
-            "\n\nCustom environment variables are listed by key only; values are never exposed. Auto-injected variables are included in every command, and optional variables can be requested with env_keys.\n",
-        );
-        description.push_str(&custom_envs);
+    if envs.is_empty() {
+        return description;
+    }
+
+    let auto_lines: Vec<String> = envs
+        .iter()
+        .filter(|env| env.default)
+        .map(|env| {
+            if env.description.is_empty() {
+                format!("- {} (auto-injected)", env.key)
+            } else {
+                format!("- {} (auto-injected): {}", env.key, env.description)
+            }
+        })
+        .collect();
+    let optional_keys: Vec<&str> = envs
+        .iter()
+        .filter(|env| !env.default)
+        .map(|env| env.key.as_str())
+        .collect();
+
+    description.push_str(
+        "\n\nCustom environment variables are listed by key only; values are never exposed.",
+    );
+    if !auto_lines.is_empty() {
+        description.push_str("\nAuto-injected variables:\n");
+        description.push_str(&auto_lines.join("\n"));
+    }
+    if !optional_keys.is_empty() {
+        description.push_str(&format!(
+            "\nOptional keys (see `env_keys` for details): {}",
+            optional_keys.join(", ")
+        ));
     }
 
     description
 }
 
-fn format_custom_env_description(envs: &[CustomEnv]) -> Option<String> {
-    if envs.is_empty() {
+fn format_optional_custom_env_description(envs: &[CustomEnv]) -> Option<String> {
+    let optional: Vec<String> = envs
+        .iter()
+        .filter(|env| !env.default)
+        .map(|env| {
+            if env.description.is_empty() {
+                format!("- {}", env.key)
+            } else {
+                format!("- {}: {}", env.key, env.description)
+            }
+        })
+        .collect();
+    if optional.is_empty() {
         return None;
     }
+    Some(optional.join("\n"))
+}
 
-    Some(
-        envs.iter()
-            .map(|env| {
-                let mode = if env.default {
-                    "auto-injected"
-                } else {
-                    "available via env_keys"
-                };
-                if env.description.is_empty() {
-                    format!("- {} ({mode})", env.key)
-                } else {
-                    format!("- {} ({mode}): {}", env.key, env.description)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
+pub(crate) fn format_exec_presentation(output: &ExecOutput) -> ToolPresentation {
+    let mut header_parts = Vec::new();
+    if let Some(status) = &output.exit_status {
+        header_parts.push(status.clone());
+    }
+    if let Some(pid) = output.process_id {
+        header_parts.push(format!("pid={pid}"));
+    }
+    if let Some(ws) = &output.workspace {
+        header_parts.push(format!("cwd={ws}"));
+    }
+    if let Some(path) = &output.raw_output_path {
+        header_parts.push(format!("raw_output={path}"));
+    }
+
+    let mut sections = Vec::new();
+    if !header_parts.is_empty() {
+        sections.push(format!("[{}]", header_parts.join(" | ")));
+    }
+    if let Some(stdout) = &output.stdout {
+        let cleaned = sanitize_terminal_output(stdout);
+        if !cleaned.is_empty() {
+            sections.push(cleaned);
+        }
+    }
+    if let Some(stderr) = &output.stderr {
+        let cleaned = sanitize_terminal_output(stderr);
+        if !cleaned.is_empty() {
+            sections.push(format!("[stderr]\n{cleaned}"));
+        }
+    }
+    if sections.is_empty() {
+        sections.push("(no output)".to_string());
+    }
+    let joined = sections.join("\n");
+    let text = if joined.len() <= DEFAULT_OUTPUT_BYTES {
+        joined
+    } else {
+        let preview = preview_output(&joined, DEFAULT_OUTPUT_BYTES);
+        preview.text
+    };
+    ToolPresentation {
+        text,
+        media: Vec::new(),
+    }
 }
 
 fn is_valid_env_var_name(name: &str) -> bool {
@@ -1209,8 +1306,8 @@ mod tests {
         assert!(description.contains("Always available"));
         assert!(description.contains("auto-injected"));
         assert!(description.contains("ANDA_OPTIONAL_ENV"));
-        assert!(description.contains("Request this for optional operations"));
-        assert!(description.contains("available via env_keys"));
+        // Optional descriptions live on `env_keys` to avoid duplicating the full list twice.
+        assert!(!description.contains("Request this for optional operations"));
         assert!(!description.contains("auto-secret"));
         assert!(!description.contains("optional-secret"));
         assert!(!description.contains("INVALID-NAME"));
@@ -1221,6 +1318,7 @@ mod tests {
             .unwrap();
         assert!(env_keys_description.contains("ANDA_OPTIONAL_ENV"));
         assert!(env_keys_description.contains("Request this for optional operations"));
+        assert!(!env_keys_description.contains("ANDA_AUTO_ENV"));
         assert!(!env_keys_description.contains("optional-secret"));
     }
 
@@ -1241,7 +1339,6 @@ mod tests {
         let description = <ShellTool as Tool<BaseCtx>>::description(&tool);
         assert!(description.starts_with("Run shell commands for tests"));
         assert!(description.contains("ANDA_OPTIONAL_ENV"));
-        assert!(description.contains("Request this for optional operations"));
         assert!(!description.contains("optional-secret"));
     }
 }
