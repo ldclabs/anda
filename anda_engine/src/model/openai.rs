@@ -1680,7 +1680,7 @@ impl WireFormat for CompletionModel {
     type Request = ChatCompletionRequest;
     type Response = CompletionResponse;
     type StreamItem = ChatCompletionStreamChunk;
-    fn observe(item: &Self::StreamItem, sink: &super::TextObserver) {
+    fn observe(item: &Self::StreamItem, sink: &mut impl FnMut(super::CompletionText<'_>)) {
         use super::CompletionText::*;
         for choice in item.choices.iter().filter(|choice| choice.index == 0) {
             let delta = &choice.delta;
@@ -1694,15 +1694,17 @@ impl WireFormat for CompletionModel {
                 continue;
             }
             match &delta.content {
-                Some(ChatCompletionStreamContent::Text(s)) => sink(Delta(s)),
+                Some(ChatCompletionStreamContent::Text(s)) if !s.is_empty() => sink(Delta(s)),
                 Some(ChatCompletionStreamContent::Parts(parts)) => {
                     for part in parts {
-                        if let ChatCompletionContentPart::Text { text } = part {
+                        if let ChatCompletionContentPart::Text { text } = part
+                            && !text.is_empty()
+                        {
                             sink(Delta(text));
                         }
                     }
                 }
-                None => {}
+                _ => {}
             }
         }
     }
@@ -1958,19 +1960,25 @@ impl WireFormat for CompletionModelV2 {
     type Request = types::CompletionRequest;
     type Response = types::CompletionResponse;
     type StreamItem = types::StreamEvent;
-    fn observe(item: &Self::StreamItem, sink: &super::TextObserver) {
+    fn observe(item: &Self::StreamItem, sink: &mut impl FnMut(super::CompletionText<'_>)) {
         use super::CompletionText::*;
         match item {
-            types::StreamEvent::ResponseOutputTextDelta { delta, .. } => sink(Delta(delta)),
-            types::StreamEvent::ResponseOutputItemAdded {
-                item:
+            types::StreamEvent::ResponseOutputTextDelta { delta, .. } if !delta.is_empty() => {
+                sink(Delta(delta))
+            }
+            types::StreamEvent::ResponseOutputItemAdded { item, .. }
+            | types::StreamEvent::ResponseOutputItemDone { item, .. }
+                if matches!(
+                    item,
                     types::MessageItem::FunctionCall { .. }
-                    | types::MessageItem::Message {
-                        phase: Some(types::MessagePhase::Commentary),
-                        ..
-                    },
-                ..
-            } => sink(Suppress),
+                        | types::MessageItem::Message {
+                            phase: Some(types::MessagePhase::Commentary),
+                            ..
+                        }
+                ) =>
+            {
+                sink(Suppress)
+            }
             _ => {}
         }
     }

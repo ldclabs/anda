@@ -818,7 +818,7 @@ impl WireFormat for CompletionModel {
     type Request = types::CreateMessageParams;
     type Response = types::CreateMessageResponse;
     type StreamItem = types::StreamEvent;
-    fn observe(item: &Self::StreamItem, sink: &super::TextObserver) {
+    fn observe(item: &Self::StreamItem, sink: &mut impl FnMut(super::CompletionText<'_>)) {
         use super::CompletionText::*;
         match item {
             types::StreamEvent::ContentBlockStart {
@@ -828,7 +828,7 @@ impl WireFormat for CompletionModel {
             | types::StreamEvent::ContentBlockDelta {
                 delta: types::ContentBlockDelta::TextDelta { text },
                 ..
-            } => sink(Delta(text)),
+            } if !text.is_empty() => sink(Delta(text)),
             types::StreamEvent::ContentBlockStart {
                 content_block:
                     types::ContentBlock::ToolUse { .. } | types::ContentBlock::ServerToolUse { .. },

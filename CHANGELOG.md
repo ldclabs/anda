@@ -4,6 +4,17 @@ All notable changes to the Anda project will be documented in this file.
 
 ## [Unreleased]
 
+## [anda_engine 0.21.1] — 2026-12-21
+
+- `CompletionRunner::set_text_observer` lets hosts install a single-use
+  `model::TextObserver` for provisional assistant text (`model::CompletionText`)
+  during the next foreground streaming inference. Built-in streaming adapters
+  (OpenAI Chat, OpenAI Responses, Anthropic, and Gemini) emit non-empty text
+  deltas as complete SSE events arrive while excluding structured reasoning and
+  tool arguments, signal retries with a new `Start`, and latch `Suppress` once a
+  tool call or intermediate commentary is detected. Compaction and tool
+  execution are excluded, and custom adapters can emit events with
+  `model::observe_completion_text`.
 - `anda_engine` now requires `rmcp` 3.16 and explicitly enables `skill-digest`
   so MCP skill resource verification builds with default features disabled.
 - Both MCP OAuth flows accept an optional `expected_issuer`. Existing serialized

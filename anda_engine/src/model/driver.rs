@@ -57,7 +57,7 @@ pub(crate) trait WireFormat {
     /// One deserialized item of the provider's SSE stream.
     type StreamItem: DeserializeOwned + Send;
 
-    fn observe(item: &Self::StreamItem, sink: &super::TextObserver);
+    fn observe(item: &Self::StreamItem, sink: &mut impl FnMut(super::CompletionText<'_>));
 
     /// Applies non-empty system instructions.
     ///
@@ -230,12 +230,25 @@ pub(crate) async fn drive_completion<W: WireFormat>(
         |response| async {
             if stream {
                 let observer = super::TEXT_OBSERVER.try_with(Clone::clone).ok();
+                let mut suppressed = false;
                 if let Some(sink) = &observer {
                     sink(super::CompletionText::Start);
                 }
                 let (items, done) = read_observed_stream(response, &model, |item| {
-                    if let Some(sink) = &observer {
-                        W::observe(item, sink);
+                    if let Some(sink) = &observer
+                        && !suppressed
+                    {
+                        W::observe(item, &mut |event| {
+                            if suppressed {
+                                return;
+                            }
+                            match event {
+                                super::CompletionText::Delta("") => return,
+                                super::CompletionText::Suppress => suppressed = true,
+                                _ => {}
+                            }
+                            sink(event);
+                        });
                     }
                 })
                 .await?;

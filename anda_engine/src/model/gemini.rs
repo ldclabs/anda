@@ -308,7 +308,7 @@ impl WireFormat for CompletionModel {
     type Request = types::GenerateContentRequest;
     type Response = types::GenerateContentResponse;
     type StreamItem = types::GenerateContentResponse;
-    fn observe(item: &Self::StreamItem, sink: &super::TextObserver) {
+    fn observe(item: &Self::StreamItem, sink: &mut impl FnMut(super::CompletionText<'_>)) {
         use super::CompletionText::*;
         if let Some(candidate) = item
             .candidates
@@ -317,7 +317,9 @@ impl WireFormat for CompletionModel {
         {
             for part in &candidate.content.parts {
                 match &part.data {
-                    types::PartKind::Text(s) if part.thought != Some(true) => sink(Delta(s)),
+                    types::PartKind::Text(s) if part.thought != Some(true) && !s.is_empty() => {
+                        sink(Delta(s))
+                    }
                     types::PartKind::FunctionCall { .. } => sink(Suppress),
                     _ => {}
                 }

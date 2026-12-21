@@ -52,7 +52,9 @@ tokio::task_local! {
 /// Emit a provisional event from a custom provider in the current inference.
 /// Calls outside an observed runner request are ignored.
 pub fn observe_completion_text(event: CompletionText<'_>) {
-    let _ = TEXT_OBSERVER.try_with(|sink| sink(event));
+    if !matches!(event, CompletionText::Delta("")) {
+        let _ = TEXT_OBSERVER.try_with(|sink| sink(event));
+    }
 }
 
 pub mod anthropic;
@@ -1331,7 +1333,12 @@ where
         if !sse {
             events = parse_streaming_json_events(&body, model)?;
         } else {
-            handle_sse_text_line(std::str::from_utf8(tail)?, &mut data, &mut events, model)?;
+            let line = std::str::from_utf8(tail).map_err(|err| {
+                format!(
+                    "Invalid UTF-8 in streaming completion response, model: {model}, error: {err}"
+                )
+            })?;
+            handle_sse_text_line(line, &mut data, &mut events, model)?;
         }
     }
     flush_sse_data(&mut data, &mut events, model)?;
@@ -2085,30 +2092,179 @@ mod tests {
     #[test]
     fn previews_only_include_primary_visible_text() {
         use super::driver::WireFormat;
-        let output = Arc::new(std::sync::Mutex::new(String::new()));
-        let seen = output.clone();
-        let sink: TextObserver = Arc::new(move |event| match event {
-            CompletionText::Delta(s) => seen.lock().unwrap().push_str(s),
-            CompletionText::Suppress => seen.lock().unwrap().push('!'),
-            _ => {}
-        });
+        let mut output = String::new();
+        let mut sink = |event: CompletionText<'_>| match event {
+            CompletionText::Delta(s) => output.push_str(s),
+            CompletionText::Suppress => output.push('!'),
+            CompletionText::Start => {}
+        };
         openai::CompletionModel::observe(
             &serde_json::from_value(serde_json::json!({"choices":[
+                {"index":0,"delta":{"role":"assistant","content":""}},
                 {"index":0,"delta":{"reasoning_content":"hidden","content":"visible"}},
                 {"index":1,"delta":{"content":"other"}},
                 {"index":0,"delta":{"function_call":{"arguments":"private"}}}
             ]}))
             .unwrap(),
-            &sink,
+            &mut sink,
         );
+        for item in [
+            serde_json::json!({"type":"response.output_text.delta","item_id":"m1","output_index":0,"content_index":0,"delta":""}),
+            serde_json::json!({"type":"response.output_text.delta","item_id":"m1","output_index":0,"content_index":0,"delta":"resp"}),
+            serde_json::json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant","phase":"commentary","content":[]}}),
+            serde_json::json!({"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","call_id":"c1","name":"lookup","arguments":"{}"}}),
+        ] {
+            openai::CompletionModelV2::observe(&serde_json::from_value(item).unwrap(), &mut sink);
+        }
+        for item in [
+            serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hidden"}}),
+            serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"anth"}}),
+            serde_json::json!({"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"srv_1","name":"search","input":{}}}),
+            serde_json::json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}),
+        ] {
+            anthropic::CompletionModel::observe(&serde_json::from_value(item).unwrap(), &mut sink);
+        }
         gemini::CompletionModel::observe(
             &serde_json::from_value(serde_json::json!({"candidates":[{"content":{"parts":[
-                {"text":"secret","thought":true},{"text":"ok"}
+                {"text":"secret","thought":true},
+                {"text":""},
+                {"text":"ok"},
+                {"functionCall":{"name":"lookup","args":{}}}
             ]}}]}))
             .unwrap(),
-            &sink,
+            &mut sink,
         );
-        assert_eq!(&*output.lock().unwrap(), "visible!ok");
+        assert_eq!(output, "visible!resp!!anth!ok!");
+    }
+
+    #[tokio::test]
+    async fn observed_stream_latches_suppress_skips_empty_deltas_and_restarts_on_retry() {
+        let base_response = |status: &str| {
+            serde_json::json!({
+                "id": "resp_1",
+                "created_at": 1741569957,
+                "model": "gpt-5.4",
+                "output": [],
+                "status": status,
+                "usage": {"input_tokens": 2, "output_tokens": 1, "total_tokens": 3}
+            })
+        };
+        let to_sse = |items: Vec<Json>| -> Vec<u8> {
+            items
+                .into_iter()
+                .map(|event| format!("data: {event}\n\n"))
+                .collect::<String>()
+                .into_bytes()
+        };
+
+        // Attempt 1 emits commentary + text deltas + tool call, then truncates before completion.
+        let attempt_1 = to_sse(vec![
+            serde_json::json!({"type": "response.created", "response": base_response("in_progress")}),
+            serde_json::json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {"type": "message", "role": "assistant", "phase": "commentary", "content": []}
+            }),
+            serde_json::json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg_0",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "checking files..."
+            }),
+            serde_json::json!({
+                "type": "response.output_item.added",
+                "output_index": 1,
+                "item": {"type": "function_call", "call_id": "c1", "name": "lookup", "arguments": ""}
+            }),
+        ]);
+
+        // Attempt 2 starts fresh, skips empty delta, and completes with visible text.
+        let attempt_2 = to_sse(vec![
+            serde_json::json!({"type": "response.created", "response": base_response("in_progress")}),
+            serde_json::json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg_1",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": ""
+            }),
+            serde_json::json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg_1",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "final"
+            }),
+            serde_json::json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "type": "message",
+                    "id": "msg_1",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "final"}]
+                }
+            }),
+            serde_json::json!({"type": "response.completed", "response": base_response("completed")}),
+        ]);
+
+        let (endpoint, state) = test_support::spawn_retry_mock_server(vec![
+            test_support::MockResponse {
+                status: StatusCode::OK,
+                headers: test_support::sse_headers(),
+                body: attempt_1,
+            },
+            test_support::MockResponse {
+                status: StatusCode::OK,
+                headers: test_support::sse_headers(),
+                body: attempt_2,
+            },
+        ])
+        .await;
+
+        let model = openai::Client::new("test-key", Some(endpoint))
+            .with_client(test_support::no_proxy_client())
+            .completion_model_v2("gpt-5.4");
+        let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = events.clone();
+        let observer: TextObserver = Arc::new(move |event| match event {
+            CompletionText::Start => seen.lock().unwrap().push("start".to_string()),
+            CompletionText::Delta(s) => seen.lock().unwrap().push(format!("delta:{s}")),
+            CompletionText::Suppress => seen.lock().unwrap().push("suppress".to_string()),
+        });
+
+        let output = TEXT_OBSERVER
+            .scope(
+                observer,
+                model.completion(CompletionRequest {
+                    prompt: "hello".into(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.content, "final");
+        assert_eq!(state.lock().unwrap().1, 2);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["start", "suppress", "start", "delta:final"]
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_reader_preserves_model_in_invalid_utf8_tail_error() {
+        let response = reqwest::Response::from(http::Response::new(
+            b"data: {\"a\":1}\n\ndata: \xff".to_vec(),
+        ));
+        let err = read_completion_stream::<Json>(response, "test-model")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Invalid UTF-8 in streaming completion response"));
+        assert!(err.contains("model: test-model"));
     }
 
     #[tokio::test]

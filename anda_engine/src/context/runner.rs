@@ -207,8 +207,8 @@ impl CompletionRunner {
         Ok(output)
     }
 
-    /// Preview only the next foreground model request. Does not observe
-    /// compaction, tool execution, or calls in spawned tasks.
+    /// Preview only the next [`Self::next`] foreground model request. Does not
+    /// observe compaction, tool execution, or calls in spawned tasks.
     pub fn set_text_observer(&mut self, observer: Option<crate::model::TextObserver>) {
         self.text_observer = observer;
     }
@@ -1027,6 +1027,7 @@ impl CompletionRunner {
     ///   later call returns `Ok(None)` until new input is queued.
     ///
     pub async fn next(&mut self) -> Result<Option<AgentOutput>, BoxError> {
+        let observer = self.text_observer.take();
         if self.done {
             return Ok(None);
         }
@@ -1043,7 +1044,7 @@ impl CompletionRunner {
             biased;
             _ = token.cancelled() => "operation cancelled",
             _ = deadline => "subagent root deadline exceeded",
-            res = self.inner_next() => return res,
+            res = self.inner_next(observer) => return res,
         };
         // Interrupted tool calls need paired error outputs before history can be replayed.
         self.discard_in_flight_request_with_interrupted_tool_outputs(
@@ -1554,7 +1555,10 @@ impl CompletionRunner {
         }
     }
 
-    async fn inner_next(&mut self) -> Result<Option<AgentOutput>, BoxError> {
+    async fn inner_next(
+        &mut self,
+        observer: Option<crate::model::TextObserver>,
+    ) -> Result<Option<AgentOutput>, BoxError> {
         let mut tool_round = false;
         if !self.pending_tool_calls.is_empty()
             && let Some(content) = self.drain_steering_message()
@@ -1640,7 +1644,6 @@ impl CompletionRunner {
             _ => Vec::new(),
         };
 
-        let observer = self.text_observer.take();
         let request = self.model_request(req);
         let mut output = match observer {
             Some(observer) => crate::model::TEXT_OBSERVER.scope(observer, request).await?,
@@ -1732,6 +1735,7 @@ impl CompletionRunner {
 
     fn final_output(&mut self, mut output: AgentOutput) -> AgentOutput {
         self.done = true;
+        self.text_observer = None;
         self.last_output = None;
         self.chat_history.append(&mut output.chat_history);
         output.chat_history = std::mem::take(&mut self.chat_history);
@@ -5632,5 +5636,188 @@ mod tests {
                 .unwrap()
                 .contains("earlier tool output omitted")
         );
+    }
+
+    #[tokio::test]
+    async fn runner_text_observer_is_single_use_excludes_tools_and_compaction_and_drops_on_idle() {
+        struct ObservingCompleter {
+            outputs: Mutex<std::collections::VecDeque<AgentOutput>>,
+        }
+
+        impl CompletionFeaturesDyn for ObservingCompleter {
+            fn model_name(&self) -> String {
+                "observing".to_string()
+            }
+
+            fn completion(
+                &self,
+                _req: CompletionRequest,
+            ) -> anda_core::BoxPinFut<Result<AgentOutput, BoxError>> {
+                let output = self
+                    .outputs
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("scripted output should exist");
+                Box::pin(async move {
+                    crate::model::observe_completion_text(crate::model::CompletionText::Start);
+                    crate::model::observe_completion_text(crate::model::CompletionText::Delta(""));
+                    crate::model::observe_completion_text(crate::model::CompletionText::Delta(
+                        &output.content,
+                    ));
+                    Ok(output)
+                })
+            }
+        }
+
+        struct ProbingTool;
+
+        impl Tool<BaseCtx> for ProbingTool {
+            type Args = Json;
+            type Output = Json;
+
+            fn name(&self) -> String {
+                "probing_tool".to_string()
+            }
+
+            fn description(&self) -> String {
+                "Emits text observation during tool execution".to_string()
+            }
+
+            fn definition(&self) -> FunctionDefinition {
+                FunctionDefinition {
+                    name: self.name(),
+                    description: self.description(),
+                    parameters: json!({"type": "object", "properties": {}}),
+                    strict: None,
+                }
+            }
+
+            async fn call(
+                &self,
+                _ctx: BaseCtx,
+                _args: Self::Args,
+                _resources: Vec<Resource>,
+            ) -> Result<ToolOutput<Self::Output>, BoxError> {
+                crate::model::observe_completion_text(crate::model::CompletionText::Delta(
+                    "from_tool",
+                ));
+                Ok(ToolOutput::new(json!({ "ok": true })))
+            }
+        }
+
+        let completer = Arc::new(ObservingCompleter {
+            outputs: Mutex::new(std::collections::VecDeque::from([
+                AgentOutput {
+                    content: "step1".to_string(),
+                    tool_calls: vec![ToolCall {
+                        name: "probing_tool".to_string(),
+                        args: json!({}),
+                        call_id: Some("call_1".to_string()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                AgentOutput {
+                    content: "step2".to_string(),
+                    ..Default::default()
+                },
+                AgentOutput {
+                    content: "step3".to_string(),
+                    ..Default::default()
+                },
+                AgentOutput {
+                    content: "step4".to_string(),
+                    ..Default::default()
+                },
+                AgentOutput {
+                    content: "summary".to_string(),
+                    ..Default::default()
+                },
+            ])),
+        });
+
+        let ctx = EngineBuilder::new()
+            .with_model(Model::with_completer(completer))
+            .register_tool(Arc::new(ProbingTool))
+            .unwrap()
+            .mock_ctx();
+
+        let mut runner = ctx
+            .completion_iter(
+                CompletionRequest {
+                    prompt: "start".to_string(),
+                    ..Default::default()
+                },
+                Vec::new(),
+            )
+            .unbound();
+
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let make_observer = |seen: &Arc<Mutex<Vec<String>>>| -> crate::model::TextObserver {
+            let seen = seen.clone();
+            Arc::new(move |event| match event {
+                crate::model::CompletionText::Start => {
+                    seen.lock().unwrap().push("start".to_string())
+                }
+                crate::model::CompletionText::Delta(s) => {
+                    seen.lock().unwrap().push(format!("delta:{s}"))
+                }
+                crate::model::CompletionText::Suppress => {
+                    seen.lock().unwrap().push("suppress".to_string())
+                }
+            })
+        };
+
+        // Step 1 observes foreground inference once.
+        runner.set_text_observer(Some(make_observer(&seen)));
+        let step1 = runner.next().await.unwrap().unwrap();
+        assert_eq!(step1.content, "step1");
+        assert_eq!(*seen.lock().unwrap(), vec!["start", "delta:step1"]);
+
+        // Step 2 runs the pending tool before inference; tool execution must not trigger the observer.
+        seen.lock().unwrap().clear();
+        runner.set_text_observer(Some(make_observer(&seen)));
+        let step2 = runner.next().await.unwrap().unwrap();
+        assert_eq!(step2.content, "step2");
+        assert_eq!(*seen.lock().unwrap(), vec!["start", "delta:step2"]);
+
+        // Step 3 without re-installing an observer receives no events (single-use).
+        seen.lock().unwrap().clear();
+        runner.follow_up("third".to_string());
+        let step3 = runner.next().await.unwrap().unwrap();
+        assert_eq!(step3.content, "step3");
+        assert!(seen.lock().unwrap().is_empty());
+
+        // An idle `next()` consumes and drops the observer immediately instead of leaking it to a later turn.
+        let idle_guard = Arc::new(());
+        let idle_guard_clone = idle_guard.clone();
+        let leaked = Arc::new(Mutex::new(false));
+        let leaked_clone = leaked.clone();
+        runner.set_text_observer(Some(Arc::new(move |_| {
+            let _keep = &idle_guard_clone;
+            *leaked_clone.lock().unwrap() = true;
+        })));
+        assert!(runner.next().await.unwrap().is_none());
+        assert_eq!(Arc::strong_count(&idle_guard), 1);
+
+        runner.follow_up("fourth".to_string());
+        let step4 = runner.next().await.unwrap().unwrap();
+        assert_eq!(step4.content, "step4");
+        assert!(!*leaked.lock().unwrap());
+
+        // Compaction via `handoff` never invokes a pending observer and drops it on finalization.
+        let handoff_guard = Arc::new(());
+        let handoff_guard_clone = handoff_guard.clone();
+        let handoff_seen = Arc::new(Mutex::new(false));
+        let handoff_seen_clone = handoff_seen.clone();
+        runner.set_text_observer(Some(Arc::new(move |_| {
+            let _keep = &handoff_guard_clone;
+            *handoff_seen_clone.lock().unwrap() = true;
+        })));
+        let (_replacement, summary) = runner.handoff(None).await.unwrap();
+        assert_eq!(summary.content, "summary");
+        assert!(!*handoff_seen.lock().unwrap());
+        assert_eq!(Arc::strong_count(&handoff_guard), 1);
     }
 }
