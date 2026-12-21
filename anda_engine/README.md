@@ -175,6 +175,15 @@ Built-in provider adapters include:
 
 Custom providers can implement `CompletionFeaturesDyn` and be wrapped with `Model::with_completer`.
 
+For a provisional text preview, call `runner.set_text_observer(Some(callback))`
+before the next foreground inference. The callback runs inline and must stay
+non-blocking. Each streaming attempt emits `CompletionText::Start`, including
+retries. Buffer `Delta` text only until `Suppress` or the next `Start`. Treat
+previews as disposable. Use the validated `AgentOutput` for history, usage,
+actions and completion. The callback excludes compaction and tool execution.
+Custom adapters can emit events with `model::observe_completion_text` inside
+the observed request.
+
 Completion adapter behavior:
 
 - Chat Completions sends `max_completion_tokens` for an explicit output budget.

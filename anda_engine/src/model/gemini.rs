@@ -308,6 +308,22 @@ impl WireFormat for CompletionModel {
     type Request = types::GenerateContentRequest;
     type Response = types::GenerateContentResponse;
     type StreamItem = types::GenerateContentResponse;
+    fn observe(item: &Self::StreamItem, sink: &super::TextObserver) {
+        use super::CompletionText::*;
+        if let Some(candidate) = item
+            .candidates
+            .first()
+            .filter(|c| c.index.unwrap_or(0) == 0)
+        {
+            for part in &candidate.content.parts {
+                match &part.data {
+                    types::PartKind::Text(s) if part.thought != Some(true) => sink(Delta(s)),
+                    types::PartKind::FunctionCall { .. } => sink(Suppress),
+                    _ => {}
+                }
+            }
+        }
+    }
 
     fn set_instructions(r: &mut Self::Request, instructions: String) {
         r.system_instruction = Some(types::Content {

@@ -29,6 +29,32 @@ use std::{
     sync::Arc,
 };
 
+/// Provisional output from a single streamed model request. Consumers must
+/// discard buffered text on retry or when an answer becomes a tool turn.
+/// Only the completed AgentOutput is authoritative for history and actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionText<'a> {
+    /// A new transport attempt, including a retry.
+    Start,
+    /// Assistant output only, excluding structured reasoning and tool arguments.
+    Delta(&'a str),
+    /// A tool call or intermediate commentary was detected.
+    Suppress,
+}
+
+/// Non-blocking preview callback. The runner scopes it to foreground inference.
+pub type TextObserver = Arc<dyn Fn(CompletionText<'_>) + Send + Sync>;
+
+tokio::task_local! {
+    pub(crate) static TEXT_OBSERVER: TextObserver;
+}
+
+/// Emit a provisional event from a custom provider in the current inference.
+/// Calls outside an observed runner request are ignored.
+pub fn observe_completion_text(event: CompletionText<'_>) {
+    let _ = TEXT_OBSERVER.try_with(|sink| sink(event));
+}
+
 pub mod anthropic;
 pub(crate) mod driver;
 pub mod gemini;
@@ -1221,9 +1247,18 @@ pub fn request_client_builder() -> reqwest::ClientBuilder {
         })
 }
 
-pub(crate) async fn read_completion_stream<T>(
+#[cfg(test)]
+async fn read_completion_stream<T: DeserializeOwned>(
     response: reqwest::Response,
     model: &str,
+) -> Result<(Vec<T>, bool), BoxError> {
+    read_observed_stream(response, model, |_| {}).await
+}
+
+pub(crate) async fn read_observed_stream<T>(
+    response: reqwest::Response,
+    model: &str,
+    mut observe: impl FnMut(&T),
 ) -> Result<(Vec<T>, bool), BoxError>
 where
     T: DeserializeOwned,
@@ -1232,9 +1267,13 @@ where
     let started = Instant::now();
     let mut body = Vec::new();
     let mut line_start = 0;
+    let mut data = String::new();
+    let mut events = Vec::new();
+    let mut sse = false;
+    let mut done = false;
     let mut stream = response.bytes_stream();
 
-    while let Some(chunk) = stream.next().await {
+    'chunks: while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|err| {
             // Mid-stream failures are reported with enough context to tell a
             // client-side timeout (elapsed near the request deadline) apart
@@ -1260,17 +1299,46 @@ where
         for (i, byte) in chunk.iter().enumerate() {
             if matches!(byte, b'\r' | b'\n') {
                 let end = chunk_start + i;
-                if is_sse_done_line(&body[line_start..end]) {
-                    // Include the marker so it is parsed with the rest of its SSE event.
-                    return Ok((parse_streaming_json_events(&body[..end], model)?, true));
+                // CRLF may straddle transport chunks. Do not mistake the LF
+                // for an event boundary in a multi-line data field.
+                if *byte == b'\n' && end > 0 && body[end - 1] == b'\r' {
+                    line_start = end + 1;
+                    continue;
+                }
+                let bytes = &body[line_start..end];
+                let line = std::str::from_utf8(bytes)
+                    .map_err(|err| format!("Invalid UTF-8 in streaming completion response, model: {model}, error: {err}"))?
+                    .trim_start_matches('\u{feff}');
+                sse |= looks_like_sse(line);
+                let before = events.len();
+                handle_sse_text_line(line, &mut data, &mut events, model)?;
+                if is_sse_done_line(bytes) {
+                    done = true;
+                    break 'chunks;
+                }
+                for item in &events[before..] {
+                    observe(item);
                 }
                 line_start = end + 1;
             }
         }
     }
 
-    let done = is_sse_done_line(&body[line_start..]);
-    Ok((parse_streaming_json_events(&body, model)?, done))
+    let before = events.len();
+    if !done {
+        let tail = &body[line_start..];
+        done = is_sse_done_line(tail);
+        if !sse {
+            events = parse_streaming_json_events(&body, model)?;
+        } else {
+            handle_sse_text_line(std::str::from_utf8(tail)?, &mut data, &mut events, model)?;
+        }
+    }
+    flush_sse_data(&mut data, &mut events, model)?;
+    for item in &events[before..] {
+        observe(item);
+    }
+    Ok((events, done))
 }
 
 #[cfg(test)]
@@ -1980,6 +2048,67 @@ mod tests {
             events,
             vec![serde_json::json!({"a": 1}), serde_json::json!({"b": 2})]
         );
+    }
+
+    #[tokio::test]
+    async fn previews_complete_events_before_eof_even_with_split_utf8_and_crlf() {
+        let first = "data: {\"text\":\r\ndata: \"你\"}\r\n\r\n";
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let wait = gate.clone();
+        let chunks = futures::stream::iter(
+            first
+                .as_bytes()
+                .iter()
+                .map(|b| Ok::<_, std::io::Error>(vec![*b])),
+        )
+        .chain(futures::stream::once(async move {
+            wait.notified().await;
+            Ok(b"data: [DONE]\n\n".to_vec())
+        }));
+        let response =
+            reqwest::Response::from(http::Response::new(reqwest::Body::wrap_stream(chunks)));
+        let mut count = 0;
+        let result = read_observed_stream(response, "test", |value: &Json| {
+            assert_eq!(value["text"], "你");
+            count += 1;
+            gate.notify_one();
+        });
+        let (items, done) = tokio::time::timeout(Duration::from_secs(2), result)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(done);
+        assert_eq!(items.len(), 1);
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn previews_only_include_primary_visible_text() {
+        use super::driver::WireFormat;
+        let output = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen = output.clone();
+        let sink: TextObserver = Arc::new(move |event| match event {
+            CompletionText::Delta(s) => seen.lock().unwrap().push_str(s),
+            CompletionText::Suppress => seen.lock().unwrap().push('!'),
+            _ => {}
+        });
+        openai::CompletionModel::observe(
+            &serde_json::from_value(serde_json::json!({"choices":[
+                {"index":0,"delta":{"reasoning_content":"hidden","content":"visible"}},
+                {"index":1,"delta":{"content":"other"}},
+                {"index":0,"delta":{"function_call":{"arguments":"private"}}}
+            ]}))
+            .unwrap(),
+            &sink,
+        );
+        gemini::CompletionModel::observe(
+            &serde_json::from_value(serde_json::json!({"candidates":[{"content":{"parts":[
+                {"text":"secret","thought":true},{"text":"ok"}
+            ]}}]}))
+            .unwrap(),
+            &sink,
+        );
+        assert_eq!(&*output.lock().unwrap(), "visible!ok");
     }
 
     #[tokio::test]

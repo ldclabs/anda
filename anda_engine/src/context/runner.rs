@@ -88,6 +88,7 @@ Keep the summary compact, structured, and actionable. Prefer short sections and 
 "#;
 
 pub struct CompletionRunner {
+    text_observer: Option<crate::model::TextObserver>,
     ctx: AgentCtx,
     req: CompletionRequest,
     model: Model,
@@ -150,6 +151,7 @@ impl CompletionRunner {
         resources: Vec<Resource>,
     ) -> Self {
         let mut runner = Self {
+            text_observer: None,
             ctx,
             history_prefix: req.chat_history.clone(),
             req,
@@ -203,6 +205,12 @@ impl CompletionRunner {
         };
         scope.record_usage(&output.usage);
         Ok(output)
+    }
+
+    /// Preview only the next foreground model request. Does not observe
+    /// compaction, tool execution, or calls in spawned tasks.
+    pub fn set_text_observer(&mut self, observer: Option<crate::model::TextObserver>) {
+        self.text_observer = observer;
     }
 
     /// Snapshot a safe idle boundary without ending this runner. Provider raw history is excluded.
@@ -1632,7 +1640,12 @@ impl CompletionRunner {
             _ => Vec::new(),
         };
 
-        let mut output = self.model_request(req).await?;
+        let observer = self.text_observer.take();
+        let request = self.model_request(req);
+        let mut output = match observer {
+            Some(observer) => crate::model::TEXT_OBSERVER.scope(observer, request).await?,
+            None => request.await?,
+        };
         output.model = Some(self.model.model_name());
         if self.transient_inline_data {
             strip_inline_data(&mut output.chat_history);

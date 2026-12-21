@@ -1680,6 +1680,32 @@ impl WireFormat for CompletionModel {
     type Request = ChatCompletionRequest;
     type Response = CompletionResponse;
     type StreamItem = ChatCompletionStreamChunk;
+    fn observe(item: &Self::StreamItem, sink: &super::TextObserver) {
+        use super::CompletionText::*;
+        for choice in item.choices.iter().filter(|choice| choice.index == 0) {
+            let delta = &choice.delta;
+            if delta.function_call.is_some()
+                || delta
+                    .tool_calls
+                    .as_ref()
+                    .is_some_and(|calls| !calls.is_empty())
+            {
+                sink(Suppress);
+                continue;
+            }
+            match &delta.content {
+                Some(ChatCompletionStreamContent::Text(s)) => sink(Delta(s)),
+                Some(ChatCompletionStreamContent::Parts(parts)) => {
+                    for part in parts {
+                        if let ChatCompletionContentPart::Text { text } = part {
+                            sink(Delta(text));
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
 
     fn set_instructions(r: &mut Self::Request, instructions: String) {
         // Instructions ride in the message container itself, ahead of the
@@ -1932,6 +1958,22 @@ impl WireFormat for CompletionModelV2 {
     type Request = types::CompletionRequest;
     type Response = types::CompletionResponse;
     type StreamItem = types::StreamEvent;
+    fn observe(item: &Self::StreamItem, sink: &super::TextObserver) {
+        use super::CompletionText::*;
+        match item {
+            types::StreamEvent::ResponseOutputTextDelta { delta, .. } => sink(Delta(delta)),
+            types::StreamEvent::ResponseOutputItemAdded {
+                item:
+                    types::MessageItem::FunctionCall { .. }
+                    | types::MessageItem::Message {
+                        phase: Some(types::MessagePhase::Commentary),
+                        ..
+                    },
+                ..
+            } => sink(Suppress),
+            _ => {}
+        }
+    }
 
     fn set_instructions(r: &mut Self::Request, instructions: String) {
         r.instructions = Some(instructions);

@@ -27,7 +27,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::collections::{HashMap, VecDeque};
 
 use crate::model::{
-    execute_completion_request_with_retry, read_completion_response_bytes, read_completion_stream,
+    execute_completion_request_with_retry, read_completion_response_bytes, read_observed_stream,
     streaming_completion_request,
 };
 use crate::{rfc3339_datetime, unix_ms};
@@ -56,6 +56,8 @@ pub(crate) trait WireFormat {
     type Response: Send;
     /// One deserialized item of the provider's SSE stream.
     type StreamItem: DeserializeOwned + Send;
+
+    fn observe(item: &Self::StreamItem, sink: &super::TextObserver);
 
     /// Applies non-empty system instructions.
     ///
@@ -227,8 +229,16 @@ pub(crate) async fn drive_completion<W: WireFormat>(
         },
         |response| async {
             if stream {
-                let (items, done) =
-                    read_completion_stream::<W::StreamItem>(response, &model).await?;
+                let observer = super::TEXT_OBSERVER.try_with(Clone::clone).ok();
+                if let Some(sink) = &observer {
+                    sink(super::CompletionText::Start);
+                }
+                let (items, done) = read_observed_stream(response, &model, |item| {
+                    if let Some(sink) = &observer {
+                        W::observe(item, sink);
+                    }
+                })
+                .await?;
                 Ok((W::aggregate_stream(&model, items, done)?, None))
             } else {
                 let data = read_completion_response_bytes(response, &model).await?;
