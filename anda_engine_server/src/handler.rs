@@ -26,17 +26,6 @@ use structured_logger::unix_ms;
 
 use crate::{cwt::verify_cwt, types::*};
 
-/// Headers of the signed-envelope scheme that was removed in 0.22.
-///
-/// They no longer authenticate anyone, but are still recognized so a client that
-/// relies on them is rejected instead of silently becoming anonymous.
-const REMOVED_CREDENTIAL_HEADERS: [&str; 4] = [
-    "ic-auth-pubkey",
-    "ic-auth-signature",
-    "ic-auth-content-digest",
-    "ic-auth-delegation",
-];
-
 /// Shared axum application state for engine server routes.
 #[derive(Clone)]
 pub struct AppState {
@@ -63,16 +52,29 @@ impl AppState {
     /// See the [authentication contract](https://github.com/ldclabs/anda/blob/main/anda_engine_server/README.md#authentication-contract)
     /// for the resulting boundaries.
     ///
-    /// Returns the anonymous principal only when no credential is present. Any
-    /// credential that cannot be verified, including one of an unsupported scheme,
-    /// is an error, so the caller can reject the request instead of silently
-    /// downgrading it to anonymous access.
+    /// Requests without credentials default to anonymous. Legacy `ic-auth-*` headers
+    /// and multiple `Authorization` values are errors even alongside a valid bearer.
     pub fn verify_user(&self, headers: &http::HeaderMap, now_ms: u64) -> Result<Principal, String> {
-        // A bearer attempt must verify when trusted keys are configured.
-        if !self.ed25519_pubkeys.is_empty()
-            && let Some(token) = authorization_token(headers, "Bearer")
+        if headers
+            .keys()
+            .any(|name| name.as_str().starts_with("ic-auth-"))
         {
-            let claims = ByteBufB64::from_str(token)
+            return Err("unsupported ic-auth credential".to_string());
+        }
+        let mut authorization = headers.get_all(AUTHORIZATION).iter();
+        let Some(value) = authorization.next() else {
+            return Ok(Principal::anonymous());
+        };
+        if authorization.next().is_some() {
+            return Err("multiple Authorization headers".to_string());
+        }
+
+        if !self.ed25519_pubkeys.is_empty()
+            && let Ok(value) = value.to_str()
+            && let Some((scheme, token)) = value.split_once(' ')
+            && scheme.eq_ignore_ascii_case("Bearer")
+        {
+            let claims = ByteBufB64::from_str(token.trim_start_matches(' '))
                 .ok()
                 .and_then(|token| verify_cwt(&token, &self.ed25519_pubkeys, now_ms / 1000))
                 .ok_or_else(|| "invalid or expired bearer token".to_string())?;
@@ -82,32 +84,11 @@ impl AppState {
                 .ok_or_else(|| "bearer token has no valid subject".to_string());
         }
 
-        // Unusable credentials must not silently become anonymous requests.
-        if has_credential_headers(headers) {
-            return Err(
-                "unsupported request credential: expected a bearer CWT signed by a trusted key"
-                    .to_string(),
-            );
-        }
-
-        // No credential supplied: treat as anonymous.
-        Ok(Principal::anonymous())
+        Err(
+            "unsupported request credential: expected a bearer CWT signed by a trusted key"
+                .to_string(),
+        )
     }
-}
-
-fn authorization_token<'a>(headers: &'a http::HeaderMap, scheme: &str) -> Option<&'a str> {
-    let (actual, token) = headers.get(AUTHORIZATION)?.to_str().ok()?.split_once(' ')?;
-    actual
-        .eq_ignore_ascii_case(scheme)
-        .then(|| token.trim_start_matches(' '))
-}
-
-/// Returns true when the request carries any credential header, supported or not.
-fn has_credential_headers(headers: &http::HeaderMap) -> bool {
-    headers.contains_key(AUTHORIZATION)
-        || REMOVED_CREDENTIAL_HEADERS
-            .iter()
-            .any(|name| headers.contains_key(*name))
 }
 
 /// GET /.well-known/information

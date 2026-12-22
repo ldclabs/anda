@@ -23,12 +23,15 @@ The CLI defaults to anonymous RPC. For authenticated calls, pass `--id` or set
 [`example.env`](../example.env)). Plain HTTP is enabled for loopback endpoints.
 Other HTTP hosts require `--allow-http`.
 
-An identity is an Ed25519 key: a PKCS#8 PEM file or a 32-byte secret in hex. Each
-request carries a bearer CWT that this key signs and that expires after 60
-seconds, so the server must trust the public key (see the server's
-[authentication contract](../anda_engine_server/README.md#authentication-contract)).
-Run the CLI with `--id` and no command to print both the principal and the public
-key. Secp256k1 PEM files, such as `dfx` default identities, are not supported.
+Use an Ed25519 PKCS#8 PEM file or a 32-byte secret in hex. Run the CLI with
+`--id` and no command to print the principal and public key. Secp256k1 PEM files,
+such as `dfx` default identities, are not supported.
+
+The CLI signs a bearer CWT for each authenticated request and sets `exp` to 60
+seconds after issuance. The server allows five more minutes for clock skew.
+The server must trust the CLI public key. Register it only if the key holder
+may act as **any** caller.
+See the server's [authentication contract](../anda_engine_server/README.md#authentication-contract).
 
 ```sh
 # Show help

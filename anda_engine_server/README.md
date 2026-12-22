@@ -74,8 +74,9 @@ let server = ServerBuilder::new()
 - `sub` must be a valid principal in text form; it becomes the caller.
 - `exp` is required and `nbf` is checked when present, both with five minutes of
   clock skew.
-- The `Bearer` scheme name is case-insensitive and accepts one or more spaces
-  before the token.
+- Send one `Authorization` header with `Bearer` followed by one or more spaces
+  and the base64url-encoded COSE_Sign1 bytes. The scheme is case-insensitive.
+  The server also accepts the legacy `b64:` prefix for compatibility.
 
 Trusted keys are server-wide, and a trusted key can sign a token for **any**
 principal, so trust only issuers that may act as every caller. Tokens are **not**
@@ -94,7 +95,8 @@ returns no caller-specific information.
 ### Migrating from signed envelopes
 
 Servers before 0.22 also accepted ICP signed envelopes, sent as
-`Authorization: ICP ...` or `ic-auth-*` headers. These requests now return `401`.
+`Authorization: ICP ...` or `ic-auth-*` headers. These requests and requests with
+multiple `Authorization` headers return `401` even if a valid bearer is present.
 Envelopes let any key holder authenticate as its own principal; with CWTs, the
 server must trust the signing key first. Principals do not change, so `managers`,
 stored conversations, and other principal-keyed data keep working.

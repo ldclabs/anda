@@ -1,6 +1,7 @@
 //! Caller identity for engine server requests.
 
-use anda_core::{BoxError, ByteBufB64, Principal};
+use anda_core::{BoxError, Principal};
+use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use cose2::{Sign1Message, cwt::Claims, iana};
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey, pkcs8::DecodePrivateKey};
 
@@ -91,7 +92,8 @@ impl Identity {
         let mut message = Sign1Message::new(Some(claims.to_vec()?));
         let signed = message.prepare_signature(Some(iana::AlgorithmEdDSA.into()), None, None)?;
         message.set_signature(key.sign(&signed).to_bytes().to_vec())?;
-        Ok(Some(ByteBufB64(message.to_vec()?).to_string()))
+        // HTTP Bearer tokens cannot include ByteBufB64's "b64:" display prefix.
+        Ok(Some(BASE64_URL_SAFE_NO_PAD.encode(message.to_vec()?)))
     }
 }
 
@@ -149,7 +151,7 @@ mod tests {
     fn bearer_token_is_short_lived_and_names_the_caller() {
         let identity = Identity::load(SECRET_HEX).unwrap();
         let token = identity.bearer_token(1_000).unwrap().unwrap();
-        let token: ByteBufB64 = token.parse().unwrap();
+        let token = BASE64_URL_SAFE_NO_PAD.decode(token).unwrap();
         let message = Sign1Message::from_slice(&token).unwrap();
         let payload = message.payload.as_deref().unwrap();
 

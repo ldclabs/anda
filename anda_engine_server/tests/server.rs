@@ -918,6 +918,8 @@ async fn rpc_body_codec_follows_content_type() {
 async fn unsupported_credential_is_rejected_not_downgraded_to_anonymous() {
     let issuer = SigningKey::from_bytes(&[51; 32]);
     let valid = token(&issuer, &claims(principal(52)));
+    let bearer = format!("Bearer {valid}");
+    let authorization = ("authorization", bearer.as_str());
     let client = http_client();
     let body = cbor2::to_canonical_vec(&RPCRequest {
         method: "information".to_string(),
@@ -936,6 +938,7 @@ async fn unsupported_credential_is_rejected_not_downgraded_to_anonymous() {
         ("ic-auth-signature", "AQEBAQ"),
         ("ic-auth-content-digest", "AQEBAQ"),
         ("ic-auth-delegation", "AQEBAQ"),
+        ("ic-auth-user", "aaaaa-aa"),
     ];
     for trusted in [vec![], vec![issuer.verifying_key()]] {
         let has_trusted_key = !trusted.is_empty();
@@ -946,11 +949,15 @@ async fn unsupported_credential_is_rejected_not_downgraded_to_anonymous() {
                 .with_ed25519_pubkeys(trusted),
         )
         .await;
-        let status = async |name: &str, value: &str| {
+        let status = async |credentials: &[(&'static str, &str)]| {
+            let mut headers = http::HeaderMap::new();
+            for &(name, value) in credentials {
+                headers.append(name, value.parse().unwrap());
+            }
             let rpc = client
                 .post(format!("{endpoint}/default"))
                 .header(http::header::CONTENT_TYPE, CONTENT_TYPE_CBOR)
-                .header(name, value)
+                .headers(headers.clone())
                 .body(body.clone())
                 .send()
                 .await
@@ -958,24 +965,32 @@ async fn unsupported_credential_is_rejected_not_downgraded_to_anonymous() {
                 .status();
             let info = client
                 .get(format!("{endpoint}/"))
-                .header(name, value)
+                .headers(headers)
                 .send()
                 .await
                 .unwrap()
                 .status();
-            assert_eq!(rpc, info, "{name}: {value}");
+            assert_eq!(rpc, info);
             rpc.as_u16()
         };
-        for (name, value) in credentials {
-            assert_eq!(status(name, value).await, 401, "{name}: {value}");
+        for credential in credentials {
+            assert_eq!(status(&[credential]).await, 401, "{credential:?}");
+            // A valid bearer must not hide a second or retired credential.
+            if has_trusted_key {
+                assert_eq!(
+                    status(&[authorization, credential]).await,
+                    401,
+                    "{credential:?}"
+                );
+            }
         }
         // A valid token is only usable once its issuer is trusted.
         assert_eq!(
-            status("authorization", &format!("Bearer {valid}")).await,
+            status(&[authorization]).await,
             if has_trusted_key { 200 } else { 401 }
         );
         // An unrelated header is no credential: anonymous access still works.
-        assert_eq!(status("x-request-id", "1").await, 200);
+        assert_eq!(status(&[("x-request-id", "1")]).await, 200);
     }
 }
 
