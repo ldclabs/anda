@@ -219,6 +219,9 @@ fn stale_tool_output_placeholder(original_bytes: usize, note: Option<String>) ->
 
 /// The text a tool output payload shows the model, without provider framing or inline media.
 fn tool_payload_text(payload: &Json) -> String {
+    if let Some(view) = anda_core::ToolPresentation::from_output(payload) {
+        return view.text;
+    }
     match payload {
         Json::String(text) => text.clone(),
         Json::Array(parts) => {
@@ -1249,5 +1252,39 @@ mod tests {
             prune_stale_tool_outputs(&mut raw_history, 1, 1024, &mut |_| None),
             0
         );
+    }
+
+    #[test]
+    fn fold_tool_payload_unwraps_tool_presentation_without_inline_media() {
+        let mut payload = anda_core::ToolPresentation {
+            text: "line 1\nline 2\n".repeat(40),
+            media: vec![anda_core::ToolMedia {
+                mime_type: "image/png".into(),
+                data: anda_core::ByteBufB64::from(vec![1u8; 512]),
+            }],
+        }
+        .into_output();
+        let mut retained = Vec::new();
+        assert!(fold_tool_payload(&mut payload, 256, &mut |text| {
+            retained.push(text);
+            Some("id-1".into())
+        }));
+        assert_eq!(retained, vec!["line 1\nline 2\n".repeat(40)]);
+        assert!(payload.as_str().unwrap().contains("id-1"));
+
+        let mut media_only = anda_core::ToolPresentation {
+            text: String::new(),
+            media: vec![anda_core::ToolMedia {
+                mime_type: "image/png".into(),
+                data: anda_core::ByteBufB64::from(vec![2u8; 512]),
+            }],
+        }
+        .into_output();
+        let mut retained_empty = None;
+        assert!(fold_tool_payload(&mut media_only, 256, &mut |text| {
+            retained_empty = Some(text);
+            None
+        }));
+        assert_eq!(retained_empty.as_deref(), Some(""));
     }
 }

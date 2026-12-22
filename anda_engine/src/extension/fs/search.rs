@@ -250,6 +250,10 @@ impl Tool<BaseCtx> for SearchFileTool {
                                 _ => continue,
                             }
                         };
+                        let dir_ignored = !include_ignored
+                            && !prefix_dir.is_empty()
+                            && load_gitignore_for_dir(&resolved_workspace, &start_dir)
+                                .is_path_or_ancestor_ignored(&prefix_dir, true);
                         let max_dir_slashes = (!scope.any_depth
                             && !trimmed_pattern.contains("**"))
                             .then(|| trimmed_pattern.matches('/').count());
@@ -265,7 +269,7 @@ impl Tool<BaseCtx> for SearchFileTool {
                             WalkOptions {
                                 start_rel_override: (!prefix_dir.is_empty())
                                     .then_some(prefix_dir.as_str()),
-                                include_ignored,
+                                include_ignored: include_ignored || dir_ignored,
                                 max_dir_slashes,
                                 max_scanned: remaining_scan,
                             },
@@ -1302,12 +1306,13 @@ mod tests {
         let temp_dir = TestTempDir::new().await;
         let workspace = temp_dir.path().to_path_buf();
         for (path, text) in [
-            (".gitignore", "target/\n.env\n*.log\n"),
+            (".gitignore", "target/\ndist/**\n.env\n*.log\n"),
             (".env", "x"),
             ("top.rs", "x"),
             ("run.log", "x"),
             ("src/deep/a.rs", "x"),
             ("target/gen.rs", "x"),
+            ("dist/gen.rs", "x"),
         ] {
             let path = workspace.join(path);
             tokio::fs::create_dir_all(path.parent().unwrap())
@@ -1340,6 +1345,7 @@ mod tests {
             (".env", vec![".env"]),
             ("run.log", vec!["run.log"]),
             ("target/*.rs", vec!["target/gen.rs"]),
+            ("dist/*.rs", vec!["dist/gen.rs"]),
         ] {
             assert_eq!(search(pattern).await.output.paths, expected, "{pattern}");
         }

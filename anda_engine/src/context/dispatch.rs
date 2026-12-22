@@ -232,12 +232,17 @@ impl CallableDispatch {
     fn refusal(&self, base: &BaseCtx, name: &str) -> String {
         let refused = format!("tool {name} is not permitted for this agent");
         let lower = name.to_ascii_lowercase();
+        let has_callable = self.ctx.has_tool_lowercase(&lower)
+            || (lower != TOOLS_CALL_NAME
+                && (self.ctx.agents.contains_lowercase(&lower)
+                    || strip_routing_prefix(&lower)
+                        .is_some_and(|sub| self.ctx.subagents.contains_lowercase(sub))));
         let selectable = self.policy_permits(base, TOOLS_SELECT_NAME)
             && RequestToolCatalog::permits_execution(base, &lower)
             && base
                 .get_state::<RequestToolCatalog>()
                 .is_none_or(|catalog| catalog.is_visible(base, &lower))
-            && self.ctx.has_tool_lowercase(&lower);
+            && has_callable;
         if selectable {
             format!("{refused} until {TOOLS_SELECT_NAME} has returned its schema")
         } else {

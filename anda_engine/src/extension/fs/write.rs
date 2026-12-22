@@ -35,6 +35,7 @@ pub struct WriteFileArgs {
         default = "default_write_encoding",
         deserialize_with = "deserialize_write_encoding"
     )]
+    #[schemars(with = "Option<String>")]
     pub encoding: String,
 }
 
@@ -728,6 +729,10 @@ mod tests {
         let temp_dir = TestTempDir::new().await;
         let workspace = temp_dir.path().to_path_buf();
         let tool = write_tool(&workspace);
+        assert_eq!(
+            tool.definition().parameters["properties"]["encoding"]["type"],
+            json!(["string", "null"])
+        );
         let write = async |content: &str| {
             let args: WriteFileArgs = serde_json::from_value(
                 json!({"path": "new.txt", "content": content, "encoding": null}),

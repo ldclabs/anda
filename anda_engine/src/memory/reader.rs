@@ -133,13 +133,13 @@ pub(super) struct MessagePage {
 }
 
 /// Renders `messages`, the first of which is number `start`, until the size budget is used.
-/// A single message gets the whole budget, and `read_output` serves what still does not fit.
-pub(super) fn render_messages(ctx: &BaseCtx, messages: &[Json], start: usize) -> MessagePage {
+/// A single message is rendered in full so the caller can shorten the final view with
+/// [`shorten_for_model`].
+pub(super) fn render_messages(messages: &[Json], start: usize) -> MessagePage {
     let budget = MAX_MEMORY_MODEL_OUTPUT_BYTES - 1024;
     if let [message] = messages {
-        let text = entry(message, start, message_text(message, usize::MAX));
         return MessagePage {
-            text: shorten_for_model(Some(ctx), text, budget, "[message truncated]"),
+            text: entry(message, start, message_text(message, usize::MAX)),
             shown: 1,
         };
     }
@@ -278,7 +278,7 @@ fn read_page(
     let mut messages = conversation.messages;
     messages.drain(..offset);
     messages.truncate(limit.unwrap_or(usize::MAX).max(1));
-    let page = render_messages(ctx, &messages, offset);
+    let page = render_messages(&messages, offset);
     messages.truncate(page.shown);
     let end = offset + page.shown;
     let next_offset = (end < messages_count).then_some(end);
@@ -312,6 +312,12 @@ fn read_page(
     if let Some(next) = next_offset {
         text.push_str(&format!("[more messages; pass offset={next}]"));
     }
+    let text = shorten_for_model(
+        Some(ctx),
+        text,
+        MAX_MEMORY_MODEL_OUTPUT_BYTES,
+        "[message truncated]",
+    );
     ToolOutput {
         model_output: Some(ToolPresentation {
             text,

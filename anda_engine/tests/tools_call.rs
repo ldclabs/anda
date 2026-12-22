@@ -1696,6 +1696,11 @@ async fn searching_then_selecting_makes_a_tool_callable() {
             echo.clone(),
         )]))
         .push_output(tool_call_output(vec![call(
+            "early_agent",
+            "prompt_agent",
+            json!({"prompt": "hi"}),
+        )]))
+        .push_output(tool_call_output(vec![call(
             "select",
             TOOLS_SELECT_NAME,
             json!({"tools": ["strict_echo"], "query": "", "group": "", "limit": 5}),
@@ -1714,6 +1719,8 @@ async fn searching_then_selecting_makes_a_tool_callable() {
     let ctx = EngineBuilder::new()
         .with_model(Model::with_completer(completer.clone()))
         .register_tool(Arc::new(StrictEchoTool))
+        .unwrap()
+        .register_agent(Arc::new(PromptAgent), None)
         .unwrap()
         .mock_ctx();
     let allowed = vec![TOOLS_SEARCH_NAME.to_string(), TOOLS_SELECT_NAME.to_string()];
@@ -1737,16 +1744,21 @@ async fn searching_then_selecting_makes_a_tool_callable() {
     assert!(!entry["description"].as_str().unwrap().is_empty());
     assert_eq!(entry["parameters"], json!({}));
 
-    // Calling from the directory alone says what is missing.
+    // Calling from the directory alone says what is missing, for agents as well as tools.
     let (_, early, is_error) = find_tool_output(&requests[2], "early");
     assert_eq!(is_error, Some(true));
     let error = early["error"].as_str().unwrap();
     assert!(error.contains("until tools_select has returned"), "{error}");
 
-    let (_, late, is_error) = find_tool_output(&requests[4], "late");
+    let (_, early_agent, is_error) = find_tool_output(&requests[3], "early_agent");
+    assert_eq!(is_error, Some(true));
+    let error = early_agent["error"].as_str().unwrap();
+    assert!(error.contains("until tools_select has returned"), "{error}");
+
+    let (_, late, is_error) = find_tool_output(&requests[5], "late");
     assert_eq!(is_error, None, "{late}");
     // A name nobody registered is not worth selecting.
-    let (_, missing, is_error) = find_tool_output(&requests[5], "missing");
+    let (_, missing, is_error) = find_tool_output(&requests[6], "missing");
     assert_eq!(is_error, Some(true));
     assert!(
         !missing.to_string().contains("until tools_select"),

@@ -1788,7 +1788,7 @@ fn present_messages(
     offset: usize,
     total: usize,
 ) -> ToolPresentation {
-    let page = reader::render_messages(ctx, messages, offset);
+    let page = reader::render_messages(messages, offset);
     let end = offset + page.shown;
     let mut text = format!(
         "[conversation {id} | {status} | {} of {total} messages]\n{}",
@@ -1800,7 +1800,12 @@ fn present_messages(
         ));
     }
     ToolPresentation {
-        text,
+        text: shorten_for_model(
+            Some(ctx),
+            text,
+            MAX_MEMORY_MODEL_OUTPUT_BYTES,
+            "[message truncated]",
+        ),
         media: Vec::new(),
     }
 }
@@ -3525,6 +3530,107 @@ mod tests {
         let delta = kip_value(&delta.output);
         assert_eq!(delta["messages"].as_array().unwrap().len(), 2);
         assert_eq!(delta["next_messages_offset"], json!(3));
+    }
+
+    #[tokio::test]
+    async fn a_shortened_conversation_message_can_be_read_back_with_read_output() {
+        use crate::{
+            engine::EngineBuilder,
+            extension::output::ReadOutputTool,
+            model::{Model, testing::ScriptedCompleter},
+        };
+        use anda_core::{AgentContext, AgentOutput, CompletionRequest, ToolCall};
+
+        let memory = test_memory().await;
+        let conversations = Conversations {
+            conversations: memory.conversations.clone(),
+        };
+        let owner = principal(5);
+        let body: String = (0..4_000).map(|i| format!("entry {i} payload\n")).collect();
+        assert!(body.len() > MAX_MEMORY_MODEL_OUTPUT_BYTES);
+        let mut stored = conversation(owner, "opening", 1);
+        stored.append_messages(vec![
+            message("user", &body),
+            message("assistant", "closing"),
+        ]);
+        let id = conversations
+            .add_conversation(ConversationRef::from(&stored))
+            .await
+            .unwrap();
+
+        let received = |request: &CompletionRequest| -> String {
+            let Some(ContentPart::ToolOutput { output, .. }) = request.content.last() else {
+                panic!("missing tool output");
+            };
+            ToolPresentation::from_output(output).unwrap().text
+        };
+        let call = |name: &str, args: Json| AgentOutput {
+            tool_calls: vec![ToolCall {
+                name: name.into(),
+                args,
+                call_id: Some(name.into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let completer = ScriptedCompleter::new("read_conv_output")
+            .push_output(call(
+                ReadConversationTool::NAME,
+                json!({"_id": id, "offset": 2, "limit": 1}),
+            ))
+            .push_with(move |request| {
+                let view = received(request);
+                assert!(
+                    view.len() <= MAX_MEMORY_MODEL_OUTPUT_BYTES,
+                    "{}",
+                    view.len()
+                );
+                assert!(!view.contains("entry 1500 "));
+                assert!(view.contains("[more messages; pass offset=3]"), "{view}");
+                let output_id = view
+                    .split("with id \"")
+                    .nth(1)
+                    .and_then(|rest| rest.split('"').next())
+                    .expect("truncation notice with output id");
+                Ok(call(
+                    ReadOutputTool::NAME,
+                    json!({"id": output_id, "offset": 0, "query": "entry 1500 "}),
+                ))
+            })
+            .push_with(move |request| {
+                let view = received(request);
+                assert!(view.contains("entry 1500 payload"), "{view}");
+                Ok(AgentOutput {
+                    content: "done".into(),
+                    ..Default::default()
+                })
+            })
+            .into_arc();
+
+        let mut ctx = EngineBuilder::new()
+            .with_model(Model::with_completer(completer))
+            .register_tool(Arc::new(ReadConversationTool::new(conversations)))
+            .unwrap()
+            .register_tool(Arc::new(ReadOutputTool::new()))
+            .unwrap()
+            .mock_ctx();
+        ctx.base = ctx.base.with_caller(owner);
+        let tools = ctx.tool_definitions(Some(&[
+            ReadConversationTool::NAME.to_string(),
+            ReadOutputTool::NAME.to_string(),
+        ]));
+        let mut runner = ctx.completion_iter(
+            CompletionRequest {
+                prompt: "read message".into(),
+                tools,
+                ..Default::default()
+            },
+            Vec::new(),
+        );
+        let output = runner.run_to_end().await.unwrap();
+        assert_eq!(output.tools_stats[ReadConversationTool::NAME].truncated, 1);
+        assert_eq!(output.tools_stats[ReadOutputTool::NAME].errors, 0);
     }
 
     #[tokio::test]

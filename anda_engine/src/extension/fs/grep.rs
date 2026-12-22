@@ -20,7 +20,10 @@ use super::{
     WorkspaceScope,
     access::SkippedFile,
     decode_file_text, format_workspaces, normalize_workspaces,
-    walker::{IgnoredEntries, RelativeGlobs, WalkOptions, collect_workspace_entries},
+    walker::{
+        IgnoredEntries, RelativeGlobs, WalkOptions, collect_workspace_entries,
+        load_gitignore_for_dir,
+    },
 };
 use crate::{
     context::BaseCtx,
@@ -264,13 +267,25 @@ impl Tool<BaseCtx> for SearchContentTool {
                         }
 
                         // The start directory is walked even when it is ignored: either it is
-                        // the workspace root or the caller named it.
+                        // the workspace root or the caller named it. If a named directory is
+                        // itself ignored (including `.git` or a `dir/**` rule), ignore rules
+                        // must not filter out everything inside it.
+                        let dir_ignored = !include_ignored
+                            && target_path != resolved_workspace
+                            && target_path
+                                .strip_prefix(&resolved_workspace)
+                                .ok()
+                                .map(super::normalize_relative_path)
+                                .is_some_and(|rel| {
+                                    load_gitignore_for_dir(&resolved_workspace, &target_path)
+                                        .is_path_or_ancestor_ignored(&rel, true)
+                                });
                         let hit_scan_cap = collect_workspace_entries(
                             &resolved_workspace,
                             &target_path,
                             WalkOptions {
                                 start_rel_override: None,
-                                include_ignored,
+                                include_ignored: include_ignored || dir_ignored,
                                 max_dir_slashes: None,
                                 max_scanned: MAX_GREP_SCANNED_ENTRIES,
                             },
@@ -765,10 +780,18 @@ mod tests {
         let dir = TestTempDir::new().await;
         let ws = dir.path();
         tokio::fs::create_dir(ws.join("target")).await.unwrap();
-        tokio::fs::write(ws.join(".gitignore"), "target/\n*.secret\n")
+        tokio::fs::create_dir(ws.join("dist")).await.unwrap();
+        tokio::fs::create_dir(ws.join(".git")).await.unwrap();
+        tokio::fs::write(ws.join(".gitignore"), "target/\ndist/**\n*.secret\n")
             .await
             .unwrap();
         tokio::fs::write(ws.join("target/out.txt"), "needle")
+            .await
+            .unwrap();
+        tokio::fs::write(ws.join("dist/bundle.js"), "needle")
+            .await
+            .unwrap();
+        tokio::fs::write(ws.join(".git/config"), "needle")
             .await
             .unwrap();
         tokio::fs::write(ws.join("a.secret"), "needle")
@@ -789,8 +812,8 @@ mod tests {
             .await
         };
 
-        // Naming an ignored location is enough to search it.
-        for path in ["target", "target/out.txt", "a.secret"] {
+        // Naming an ignored location (including `.git` and `dir/**`) is enough to search it.
+        for path in ["target", "target/out.txt", "dist", ".git", "a.secret"] {
             let out = search(Some(path), None).await.unwrap();
             assert_eq!(out.output.matches.len(), 1, "{path}");
         }
@@ -798,16 +821,16 @@ mod tests {
         // A workspace search says what it left out instead of implying absence.
         let out = search(None, None).await.unwrap();
         assert_eq!(out.output.matches.len(), 0);
-        assert_eq!(out.output.ignored_entries, 2);
+        assert_eq!(out.output.ignored_entries, 3);
         let text = out.model_output.unwrap().text;
         assert!(
-            text.contains("a.secret") && text.contains("target/"),
+            text.contains("a.secret") && text.contains("target/") && text.contains("dist/"),
             "{text}"
         );
         assert!(text.contains("include_ignored=true"), "{text}");
         // An ignored file the glob would have rejected anyway is not worth a mention.
         let out = search(None, Some("*.rs")).await.unwrap();
-        assert_eq!(out.output.ignored_entries, 1);
+        assert_eq!(out.output.ignored_entries, 2);
 
         // Oversized text is reported even next to real matches; oversized media is not.
         let mut big = "x\n".repeat(MAX_GREP_FILE_BYTES as usize / 2 + 1);
