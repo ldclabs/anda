@@ -342,7 +342,7 @@ async fn resolve_search_targets(
                         let meta = tokio::fs::metadata(&resolved).await?;
                         if meta.is_file() {
                             if meta.len() > MAX_GREP_FILE_BYTES {
-                                errors.push(format!("{} exceeds the 2 MiB search limit; use read_file with offset and limit", resolved.display()));
+                                errors.push(format!("{} exceeds the 2 MiB search limit; use read_file with start_line and limit", resolved.display()));
                                 continue;
                             }
                             if super::has_multiple_hard_links(&meta) {
@@ -852,7 +852,7 @@ mod tests {
         );
 
         let err = search(Some("big.log"), None).await.unwrap_err().to_string();
-        assert!(err.contains("read_file"), "{err}");
+        assert!(err.contains("read_file with start_line and limit"), "{err}");
         tokio::fs::write(ws.join("small.bin"), [0, 1, 2])
             .await
             .unwrap();

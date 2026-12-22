@@ -30,7 +30,8 @@ struct Store {
 /// unchanged: a hook that rewrote the result may have removed something on purpose.
 struct Staged {
     view: String,
-    text: String,
+    // A cut still counts in tools_stats when there is no reader or the tool pages itself.
+    text: Option<String>,
 }
 
 impl RetainedOutputs {
@@ -70,11 +71,16 @@ impl RetainedOutputs {
         let staged = std::mem::take(&mut self.0.lock().staged);
         views
             .map(|view| {
-                let text = staged
+                let Some(entry) = staged
                     .iter()
-                    .find(|staged| Some(staged.view.as_str()) == view)
-                    .map(|staged| staged.text.clone());
-                text.is_some_and(|text| self.retain(text).is_some())
+                    .find(|entry| Some(entry.view.as_str()) == view)
+                else {
+                    return false;
+                };
+                if let Some(text) = &entry.text {
+                    self.retain(text.clone());
+                }
+                true
             })
             .collect()
     }
@@ -119,22 +125,33 @@ pub(crate) fn shorten_for_model(
     if text.len() <= max_bytes {
         return text;
     }
-    let reachable = ctx.and_then(|ctx| {
-        let dispatch = ctx.get_state::<CallableDispatch>()?;
-        let reader = dispatch.output_reader(ctx)?;
-        Some((dispatch, reader))
-    });
-    match reachable {
-        Some((dispatch, reader)) if text.len() <= MAX_RETAINED_BYTES => {
-            let notice = reader.notice(&RetainedOutputs::id(&text), text.len());
-            let view = cut(&text, max_bytes, &format!("[truncated: {notice}]"));
-            dispatch.outputs.0.lock().staged.push(Staged {
-                view: view.clone(),
-                text,
-            });
-            view
-        }
-        _ => cut(&text, max_bytes, fallback),
+    if let Some(ctx) = ctx
+        && let Some(dispatch) = ctx.get_state::<CallableDispatch>()
+    {
+        let reader = dispatch
+            .output_reader(ctx)
+            .filter(|_| text.len() <= MAX_RETAINED_BYTES);
+        let notice = reader.map(|reader| {
+            let note = reader.notice(&RetainedOutputs::id(&text), text.len());
+            format!("[truncated: {note}]")
+        });
+        let view = cut(&text, max_bytes, notice.as_deref().unwrap_or(fallback));
+        dispatch.outputs.0.lock().staged.push(Staged {
+            view: view.clone(),
+            text: reader.map(|_| text),
+        });
+        return view;
+    }
+    cut(&text, max_bytes, fallback)
+}
+
+/// Counts a shortened view from a tool with its own continuation mechanism after hooks.
+pub(crate) fn record_truncation(ctx: &BaseCtx, view: &str) {
+    if let Some(dispatch) = ctx.get_state::<CallableDispatch>() {
+        dispatch.outputs.0.lock().staged.push(Staged {
+            view: view.to_owned(),
+            text: None,
+        });
     }
 }
 
@@ -186,7 +203,7 @@ mod tests {
         let stage = |view: &str, text: &str| {
             outputs.0.lock().staged.push(Staged {
                 view: view.into(),
-                text: text.into(),
+                text: Some(text.into()),
             });
             RetainedOutputs::id(text)
         };
@@ -292,6 +309,7 @@ mod tests {
                 READ_OUTPUT_NAME,
                 json!({"id": id, "offset": 0, "query": "line 250 "}),
             ))
+            .push_output(call(READ_OUTPUT_NAME, json!({"id": id, "offset": 0})))
             .push_output(AgentOutput {
                 content: "done".to_string(),
                 ..Default::default()
@@ -356,11 +374,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_output_pages_fit_a_smaller_runner_guard() {
+        let (received, output) = run(true, false, Some(1024)).await;
+        let page = &received[2];
+        let (header, body) = page.split_once('\n').unwrap();
+        assert!(page.len() <= 1024);
+        assert!(long_text().starts_with(body));
+        assert!(header.contains(&format!("pass offset={} for more", body.len())));
+        assert_eq!(output.tools_stats[READ_OUTPUT_NAME].truncated, 0);
+    }
+
+    #[tokio::test]
     async fn nothing_is_retained_for_a_model_without_the_reader() {
         let (received, output) = run(false, false, None).await;
         assert!(received[0].ends_with("[no reader]"));
+        assert_eq!(output.tools_stats["long_tool"].truncated, 1);
         assert!(received[1].contains("is not available"), "{}", received[1]);
-        assert_eq!(output.tools_stats[READ_OUTPUT_NAME].errors, 1);
+        assert_eq!(output.tools_stats[READ_OUTPUT_NAME].errors, 2);
     }
 
     #[tokio::test]

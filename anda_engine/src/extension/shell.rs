@@ -213,7 +213,11 @@ impl ExecOutput {
         };
 
         if let Some(output) = output {
-            let raw_output = if output.stdout.len() + output.stderr.len() > DEFAULT_OUTPUT_BYTES {
+            let stdout = decode_shell_output(&output.stdout);
+            let stderr = decode_shell_output(&output.stderr);
+            let raw_output = if output.stdout.len() + output.stderr.len() > DEFAULT_OUTPUT_BYTES
+                || stdout.len() + stderr.len() > DEFAULT_OUTPUT_BYTES
+            {
                 let non_empty = |stream: &'_ [u8]| !stream.is_empty();
                 match persist_raw_output(
                     temp_dir,
@@ -235,20 +239,12 @@ impl ExecOutput {
             };
 
             if output.status.success() || !output.stdout.is_empty() {
-                let stdout = format_output_preview(
-                    "stdout",
-                    decode_shell_output(&output.stdout),
-                    &raw_output,
-                );
+                let stdout = format_output_preview("stdout", stdout, &raw_output);
                 rt.stdout = Some(stdout);
             }
 
             if !output.stderr.is_empty() {
-                let stderr = format_output_preview(
-                    "stderr",
-                    decode_shell_output(&output.stderr),
-                    &raw_output,
-                );
+                let stderr = format_output_preview("stderr", stderr, &raw_output);
                 rt.stderr = Some(stderr);
             }
         }
@@ -419,6 +415,10 @@ impl Tool<BaseCtx> for ShellTool {
         definition
     }
 
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::Mutating
+    }
+
     /// Execute a shell command and return structured output.
     ///
     /// # Arguments
@@ -434,10 +434,6 @@ impl Tool<BaseCtx> for ShellTool {
     /// can react to them as regular tool output, but they are flagged with
     /// `is_error: Some(true)` for hooks, providers, and telemetry. A command
     /// that runs and exits non-zero is regular output, not a tool error.
-    fn effect(&self, _args: &Json) -> ToolEffect {
-        ToolEffect::Mutating
-    }
-
     async fn call(
         &self,
         ctx: BaseCtx,
@@ -457,7 +453,7 @@ impl Tool<BaseCtx> for ShellTool {
 
             let rt = match result {
                 Ok(Ok(output)) => {
-                    let model_output = Some(format_exec_presentation(&output));
+                    let model_output = Some(format_exec_presentation(ctx, &output));
                     ToolOutput {
                         model_output,
                         ..ToolOutput::new(output)
@@ -470,7 +466,7 @@ impl Tool<BaseCtx> for ShellTool {
                         )),
                         ..Default::default()
                     };
-                    let model_output = Some(format_exec_presentation(&out));
+                    let model_output = Some(format_exec_presentation(ctx, &out));
                     ToolOutput {
                         is_error: Some(true),
                         model_output,
@@ -484,7 +480,7 @@ impl Tool<BaseCtx> for ShellTool {
                         )),
                         ..Default::default()
                     };
-                    let model_output = Some(format_exec_presentation(&out));
+                    let model_output = Some(format_exec_presentation(ctx, &out));
                     ToolOutput {
                         is_error: Some(true),
                         model_output,
@@ -594,7 +590,7 @@ fn format_optional_custom_env_description(envs: &[CustomEnv]) -> Option<String> 
     Some(optional.join("\n"))
 }
 
-pub(crate) fn format_exec_presentation(output: &ExecOutput) -> ToolPresentation {
+fn format_exec_presentation(ctx: &BaseCtx, output: &ExecOutput) -> ToolPresentation {
     let mut header_parts = Vec::new();
     if let Some(status) = &output.exit_status {
         header_parts.push(status.clone());
@@ -609,9 +605,13 @@ pub(crate) fn format_exec_presentation(output: &ExecOutput) -> ToolPresentation 
         header_parts.push(format!("raw_output={path}"));
     }
 
+    // Match the combined stream budget in from_output. The header and labels are extra.
+    let mut budget = DEFAULT_OUTPUT_BYTES;
     let mut sections = Vec::new();
     if !header_parts.is_empty() {
-        sections.push(format!("[{}]", header_parts.join(" | ")));
+        let header = format!("[{}]", header_parts.join(" | "));
+        budget += header.len() + 1;
+        sections.push(header);
     }
     if let Some(stdout) = &output.stdout {
         let cleaned = sanitize_terminal_output(stdout);
@@ -622,6 +622,7 @@ pub(crate) fn format_exec_presentation(output: &ExecOutput) -> ToolPresentation 
     if let Some(stderr) = &output.stderr {
         let cleaned = sanitize_terminal_output(stderr);
         if !cleaned.is_empty() {
+            budget += "[stderr]\n".len() + usize::from(output.stdout.is_some());
             sections.push(format!("[stderr]\n{cleaned}"));
         }
     }
@@ -629,10 +630,11 @@ pub(crate) fn format_exec_presentation(output: &ExecOutput) -> ToolPresentation 
         sections.push("(no output)".to_string());
     }
     let joined = sections.join("\n");
-    let text = if joined.len() <= DEFAULT_OUTPUT_BYTES {
+    let text = if joined.len() <= budget {
         joined
     } else {
-        let preview = preview_output(&joined, DEFAULT_OUTPUT_BYTES);
+        let preview = preview_output(&joined, budget);
+        crate::context::record_truncation(ctx, &preview.text);
         preview.text
     };
     ToolPresentation {
@@ -1149,9 +1151,26 @@ mod tests {
         assert_eq!(result.stdout.as_deref(), Some(stdout.as_str()));
         let path = result.raw_output_path.clone().unwrap();
         assert_eq!(tokio::fs::read(&path).await.unwrap(), stdout.as_bytes());
-        let view = format_exec_presentation(&result);
+        let ctx = crate::engine::EngineBuilder::new().mock_ctx().base;
+        let view = format_exec_presentation(&ctx, &result);
         assert!(view.text.len() <= DEFAULT_OUTPUT_BYTES + 1024);
         assert!(view.text.contains(&path), "the view must name the file");
+    }
+
+    #[tokio::test]
+    async fn shell_headers_do_not_cut_streams_that_fit_the_budget() {
+        let temp_dir = TestTempDir::new().await;
+        let ctx = crate::engine::EngineBuilder::new().mock_ctx().base;
+        let output = Output {
+            status: success_status(),
+            stdout: vec![b'x'; DEFAULT_OUTPUT_BYTES - 3],
+            stderr: b"end".to_vec(),
+        };
+        let result = ExecOutput::from_output(Some(1), Some(output), temp_dir.path()).await;
+        assert!(result.raw_output_path.is_none());
+        let view = format_exec_presentation(&ctx, &result);
+        assert!(view.text.contains(result.stdout.as_deref().unwrap()));
+        assert!(view.text.ends_with("[stderr]\nend"));
     }
 
     #[tokio::test]

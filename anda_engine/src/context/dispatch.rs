@@ -101,6 +101,8 @@ pub struct CallableDispatch {
     self_compaction_active: bool,
     /// Complete texts behind outputs this runner's model received shortened.
     pub(super) outputs: RetainedOutputs,
+    /// Text budget for a complete `read_output` page, including the continuation hint.
+    pub(crate) max_tool_output_bytes: Option<usize>,
     pub(super) cancellation: CancellationToken,
     /// Provider-supplied ID of the outer model call, when present.
     pub call_id: Option<String>,
@@ -124,6 +126,7 @@ impl CallableDispatch {
             native_tool_additions: false,
             self_compaction_active: false,
             outputs: RetainedOutputs::default(),
+            max_tool_output_bytes: None,
             call_id: None,
         }
     }
@@ -151,8 +154,9 @@ impl CallableDispatch {
         self
     }
 
-    pub(super) fn with_outputs(mut self, outputs: RetainedOutputs) -> Self {
+    pub(super) fn with_outputs(mut self, outputs: RetainedOutputs, limit: Option<usize>) -> Self {
         self.outputs = outputs;
+        self.max_tool_output_bytes = limit;
         self
     }
 

@@ -1333,7 +1333,7 @@ impl CompletionRunner {
             self.native_tool_additions(),
             self.self_compaction.is_some(),
         )
-        .with_outputs(self.outputs.clone())
+        .with_outputs(self.outputs.clone(), self.max_tool_output_bytes)
     }
 
     /// Executes the pending tool and agent calls, leaving their outputs as the request content
@@ -1460,7 +1460,10 @@ impl CompletionRunner {
                     errors: u64::from(res.is_error == Some(true)),
                     // Tools that page or cap their own output say so in a `truncated` field.
                     truncated: u64::from(
-                        guarded || shortened || res.output["truncated"] == Json::Bool(true),
+                        guarded
+                            || shortened
+                            || res.output["truncated"] == Json::Bool(true)
+                            || res.output["scan_truncated"] == Json::Bool(true),
                     ),
                     output_bytes: model_text_bytes(&output) as u64,
                     elapsed_ms,

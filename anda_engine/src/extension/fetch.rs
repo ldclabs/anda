@@ -441,7 +441,6 @@ impl Tool<BaseCtx> for FetchWebResourcesTool {
         tool_definition::<Self::Args>(self.name(), self.description())
     }
 
-    /// Executes the fetch operation with bounded, model-friendly formatting.
     fn effect(&self, _args: &Json) -> ToolEffect {
         ToolEffect::ReadOnly
     }
@@ -476,7 +475,7 @@ impl Tool<BaseCtx> for FetchWebResourcesTool {
             if args.offset > 0
                 && let Some(page) = self.pages.get(&key).await
             {
-                return Ok(page_output(&args, &page, budget).0);
+                return Ok(page_output(ctx, &args, &page, budget).0);
             }
 
             // The URL here is model-controlled, so reject internal/metadata targets
@@ -484,24 +483,41 @@ impl Tool<BaseCtx> for FetchWebResourcesTool {
             validate_public_url(&args.url).await?;
             let (status, final_url, headers, body) =
                 FetchWebResourcesTool::fetch_detailed(ctx, &args.url, true).await?;
-            match extract_response(&args.url, &key.2, status, final_url, &headers, body) {
-                Fetched::Text(page) => {
-                    let (output, more) = page_output(&args, &page, budget);
-                    if more {
-                        self.pages.insert(key, Arc::new(page)).await;
-                    } else {
-                        // An older, longer response must not serve a later page.
-                        self.pages.invalidate(&key).await;
-                    }
-                    Ok(output)
-                }
-                Fetched::Whole(view) => Ok(ToolOutput {
-                    model_output: Some(view.clone()),
-                    ..ToolOutput::new(view.text)
-                }),
-            }
+            let fetched = extract_response(&args.url, &key.2, status, final_url, &headers, body);
+            Ok(self
+                .present_response(ctx, &args, key, fetched, budget)
+                .await)
         })
         .await
+    }
+}
+
+impl FetchWebResourcesTool {
+    async fn present_response(
+        &self,
+        ctx: &BaseCtx,
+        args: &FetchWebResourcesArgs,
+        key: PageKey,
+        fetched: Fetched,
+        budget: usize,
+    ) -> ToolOutput<String> {
+        let output = match fetched {
+            Fetched::Text(page) => {
+                let (output, more) = page_output(ctx, args, &page, budget);
+                if more {
+                    self.pages.insert(key, Arc::new(page)).await;
+                    return output;
+                }
+                output
+            }
+            Fetched::Whole(view) => ToolOutput {
+                model_output: Some(view.clone()),
+                ..ToolOutput::new(view.text)
+            },
+        };
+        // A fresh response with no more pages supersedes any previously cached text.
+        self.pages.invalidate(&key).await;
+        output
     }
 }
 
@@ -571,6 +587,7 @@ fn extract_response(
 
 /// Cuts the requested page out of `page`, and says whether text follows it.
 fn page_output(
+    ctx: &BaseCtx,
     args: &FetchWebResourcesArgs,
     page: &FetchedText,
     budget: usize,
@@ -611,6 +628,7 @@ fn page_output(
         presentation_text.push_str(&format!(
             "\n[response truncated at {next} of {total_bytes} bytes; call fetch_web_resources with offset={next} to continue]"
         ));
+        crate::context::record_truncation(ctx, &presentation_text);
     }
 
     let output = ToolOutput {
@@ -1009,7 +1027,8 @@ mod tests {
         let Fetched::Text(page) = extract(Some("text/html; charset=utf-8"), body.as_bytes()) else {
             panic!("HTML is text");
         };
-        let (output, more) = page_output(&args, &page, 1024);
+        let ctx = EngineBuilder::new().mock_ctx().base;
+        let (output, more) = page_output(&ctx, &args, &page, 1024);
         assert!(more);
         assert!(!output.output.contains("evil()"));
         assert!(output.output.len() <= 1024);
@@ -1038,7 +1057,7 @@ mod tests {
         let Fetched::Text(page) = extract(None, cjk_body.as_bytes()) else {
             panic!("UTF-8 is text");
         };
-        let (output, more) = page_output(&args, &page, 4096);
+        let (output, more) = page_output(&ctx, &args, &page, 4096);
         assert_eq!(output.output, cjk_body);
         assert!(!more);
     }
@@ -1084,5 +1103,12 @@ mod tests {
         }
         let other = (Principal::from_slice(&[7]), url.into(), "markdown".into());
         assert!(tool.pages.get(&other).await.is_none());
+
+        // A refreshed URL can now return a binary download instead of a long text page.
+        let key = (*ctx.caller(), url.into(), "markdown".into());
+        let binary = extract(Some("application/octet-stream"), &[0, 0xff, 0xfe]);
+        tool.present_response(&ctx, &args(0, None), key.clone(), binary, 1024)
+            .await;
+        assert!(tool.pages.get(&key).await.is_none());
     }
 }

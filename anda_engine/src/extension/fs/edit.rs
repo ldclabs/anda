@@ -362,7 +362,7 @@ fn adopt_line_endings(text: &str, args: &mut EditFileArgs) {
     if total > 0 && crlf == total {
         convert(&mut args.old_string, true);
         convert(&mut args.new_string, true);
-    } else if crlf == 0 && args.old_string.contains("\r\n") {
+    } else if crlf == 0 && (total > 0 || args.old_string.contains("\r\n")) {
         convert(&mut args.old_string, false);
         convert(&mut args.new_string, false);
     }
@@ -1022,6 +1022,8 @@ mod tests {
         assert_eq!(text, "a\r\nb\r\nc\r\n");
         let (_, text) = edit("a\nb\n", "a\r\nb", "x\r\ny").await;
         assert_eq!(text, "x\ny\n");
+        let (_, text) = edit("a\nb\n", "b", "b\r\nc").await;
+        assert_eq!(text, "a\nb\nc\n");
         // Mixed endings are ambiguous: nothing is rewritten and the reason is given.
         let mixed = "a\r\nb\nc\n";
         let (result, text) = edit(mixed, "a\nb", "x").await;

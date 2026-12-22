@@ -411,7 +411,7 @@ to or from the engine. Nexus upgrades existing stores on first open. Use Nexus
 Give models the narrow tools: `list_previous_conversations`, `search_conversations`,
 `read_conversation`, `get_resource_content` and, when they may change a conversation,
 `control_conversation`. A search shows the matching messages with their numbers, and
-`read_conversation` starts at one. `MemoryTool` (`memory_api`) puts the same
+`read_conversation` uses zero-based message offsets. `MemoryTool` (`memory_api`) puts the same
 operations behind one call for client applications.
 
 Conversation listings return a continuation cursor when the index contains an

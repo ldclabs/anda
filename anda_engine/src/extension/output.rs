@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 
 /// Text returned by one call.
 const MAX_PAGE_BYTES: usize = 32 * 1024;
+/// Reserve room for the byte range and next offset inside the runner's output guard.
+const PAGE_HEADER_BYTES: usize = 96;
 /// Matches returned by one search.
 const MAX_MATCHES: usize = 50;
 /// Text shown around each match.
@@ -100,8 +102,9 @@ impl Tool<BaseCtx> for ReadOutputTool {
         let ctx = &ctx;
         presented_call(ctx, args, |args| async move {
             let id = args.id.trim();
-            let text = ctx
-                .get_state::<CallableDispatch>()
+            let dispatch = ctx.get_state::<CallableDispatch>();
+            let text = dispatch
+                .as_ref()
                 .and_then(|dispatch| dispatch.retained_output(ctx, id))
                 .ok_or_else(|| {
                     format!(
@@ -109,10 +112,13 @@ impl Tool<BaseCtx> for ReadOutputTool {
                     )
                 })?;
             let start = text.floor_char_boundary(args.offset.min(text.len()));
+            let budget = dispatch
+                .and_then(|dispatch| dispatch.max_tool_output_bytes)
+                .map_or(MAX_PAGE_BYTES, |limit| limit.saturating_sub(PAGE_HEADER_BYTES).clamp(32, MAX_PAGE_BYTES));
             let query = args.query.filter(|query| !query.trim().is_empty());
             let mut output = match &query {
-                Some(query) => search(&text, start, query)?,
-                None => page(&text, start),
+                Some(query) => search(&text, start, query, budget)?,
+                None => page(&text, start, budget),
             };
             output.id = id.to_string();
             output.total_bytes = text.len();
@@ -125,42 +131,54 @@ impl Tool<BaseCtx> for ReadOutputTool {
     }
 }
 
-fn page(text: &str, start: usize) -> ReadOutputOutput {
-    let mut page = text[start..].to_string();
-    let more = crate::extension::fs::truncate_inline_text(&mut page, MAX_PAGE_BYTES);
+fn page(text: &str, start: usize, budget: usize) -> ReadOutputOutput {
+    let page = crate::extension::fs::inline_text_prefix(&text[start..], budget);
+    let end = start + page.len();
     ReadOutputOutput {
-        next_offset: more.then_some(start + page.len()),
-        text: page,
+        next_offset: (end < text.len()).then_some(end),
+        text: page.to_string(),
         ..Default::default()
     }
 }
 
 /// Finds matches by position, because minified JSON puts all of them on one line.
-fn search(text: &str, start: usize, query: &str) -> Result<ReadOutputOutput, BoxError> {
-    let regex = regex::RegexBuilder::new(&regex::escape(query.trim()))
+fn search(
+    text: &str,
+    start: usize,
+    query: &str,
+    budget: usize,
+) -> Result<ReadOutputOutput, BoxError> {
+    let regex = regex::RegexBuilder::new(&regex::escape(query))
         .case_insensitive(true)
         .build()?;
     let mut lines = Vec::new();
+    let mut bytes = 0;
     let mut next_offset = None;
     let mut position = start;
+    let width = MATCH_PREVIEW_BYTES.min(budget - 16);
     while let Some(hit) = regex.find_at(text, position) {
-        if lines.len() >= MAX_MATCHES {
-            next_offset = Some(hit.start());
-            break;
-        }
-        let line_start = text[..hit.start()].rfind('\n').map_or(0, |at| at + 1);
-        let line_end = text[hit.end()..]
+        // Bound the context scan even for a whole response on a single line.
+        let left = text.floor_char_boundary(hit.start().saturating_sub(width));
+        let right = text.ceil_char_boundary((hit.end() + width).min(text.len()));
+        let line_start = text[left..hit.start()]
+            .rfind('\n')
+            .map_or(left, |at| left + at + 1);
+        let line_end = text[hit.end()..right]
             .find('\n')
-            .map_or(text.len(), |at| hit.end() + at);
+            .map_or(right, |at| hit.end() + at);
         let preview = match_preview(
             &text[line_start..line_end],
             hit.start() - line_start..hit.end() - line_start,
-            MATCH_PREVIEW_BYTES,
+            width,
         );
-        lines.push(format!("{}: {}", hit.start(), preview.trim()));
-        // The preview already shows what follows the match on the same line.
-        let shown = text.ceil_char_boundary((hit.end() + MATCH_PREVIEW_BYTES / 2).min(text.len()));
-        position = line_end.min(shown).max(hit.end());
+        let line = format!("{}: {}", hit.start(), preview.trim());
+        if lines.len() >= MAX_MATCHES || bytes + line.len() > budget {
+            next_offset = Some(hit.start());
+            break;
+        }
+        bytes += line.len() + 1;
+        lines.push(line);
+        position = hit.end();
     }
     Ok(ReadOutputOutput {
         matches: Some(lines.len()),
@@ -198,7 +216,7 @@ mod tests {
         let text = "一行内容 with words\n".repeat(5_000);
         let (mut start, mut joined) = (0, String::new());
         loop {
-            let output = page(&text, start);
+            let output = page(&text, start, MAX_PAGE_BYTES);
             assert!(output.text.len() <= MAX_PAGE_BYTES);
             joined.push_str(&output.text);
             match output.next_offset {
@@ -210,19 +228,32 @@ mod tests {
     }
 
     #[test]
+    fn search_reports_adjacent_hits_and_keeps_literal_spaces() {
+        let output = search("x X x", 0, "x", MAX_PAGE_BYTES).unwrap();
+        assert_eq!(output.matches, Some(3));
+        assert!(output.text.contains("2: x X x"));
+        let output = search("item 24\nitem 2 end", 0, "item 2 ", MAX_PAGE_BYTES).unwrap();
+        assert_eq!(output.matches, Some(1));
+        assert!(output.text.starts_with("8: item 2 end"));
+    }
+
+    #[test]
     fn search_finds_every_distant_match_even_on_one_line() {
         let filler = "x".repeat(1_000);
         let text = format!("{{\"Needle\":1,{filler}\"needle\":2}}");
-        let output = search(&text, 0, "needle").unwrap();
+        let output = search(&text, 0, "needle", MAX_PAGE_BYTES).unwrap();
         assert_eq!(output.matches, Some(2));
         assert!(output.text.starts_with("2: {\"Needle\":1"));
 
         let many = "needle\n".repeat(MAX_MATCHES + 5);
-        let first = search(&many, 0, "NEEDLE").unwrap();
+        let first = search(&many, 0, "NEEDLE", MAX_PAGE_BYTES).unwrap();
         assert_eq!(first.matches, Some(MAX_MATCHES));
-        let rest = search(&many, first.next_offset.unwrap(), "needle").unwrap();
+        let rest = search(&many, first.next_offset.unwrap(), "needle", MAX_PAGE_BYTES).unwrap();
         assert_eq!((rest.matches, rest.next_offset), (Some(5), None));
         // The query is literal text, never a pattern.
-        assert_eq!(search("a.c abc", 0, "a.c").unwrap().matches, Some(1));
+        assert_eq!(
+            search("a.c abc", 0, "a.c", MAX_PAGE_BYTES).unwrap().matches,
+            Some(1)
+        );
     }
 }

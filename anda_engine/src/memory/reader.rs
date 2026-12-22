@@ -30,20 +30,13 @@ const MAX_LISTED_MESSAGE_BYTES: usize = 4 * 1024;
 const MAX_LISTED_TOOL_BYTES: usize = 512;
 
 /// Splits a search query the way the conversation index does, longest term first.
-pub(super) fn query_terms(query: &str) -> Vec<String> {
+pub(super) fn query_patterns(query: &str) -> Vec<regex::Regex> {
     let mut terms: Vec<String> = collect_tokens(&mut jieba_tokenizer(), query, None)
         .into_keys()
         .filter(|term| !matches!(term.as_str(), "and" | "or" | "not"))
         .collect();
     terms.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     terms
-}
-
-/// Finds the messages that contain the most query terms, in conversation order.
-///
-/// The index may match a word form that does not occur literally, so the result can be empty.
-pub(super) fn find_matches(messages: &[Json], terms: &[String]) -> Vec<Json> {
-    let patterns: Vec<regex::Regex> = terms
         .iter()
         .filter_map(|term| {
             regex::RegexBuilder::new(&regex::escape(term))
@@ -51,15 +44,25 @@ pub(super) fn find_matches(messages: &[Json], terms: &[String]) -> Vec<Json> {
                 .build()
                 .ok()
         })
-        .collect();
+        .collect()
+}
+
+/// Finds the messages that contain the most query terms, in conversation order.
+///
+/// The index may match a word form that does not occur literally, so the result can be empty.
+pub(super) fn find_matches(messages: &[Json], patterns: &[regex::Regex]) -> Vec<Json> {
+    // Listings need only the first and last excerpts.
+    if patterns.is_empty() {
+        return Vec::new();
+    }
     let mut found: Vec<(usize, usize, Json)> = messages
         .iter()
         .enumerate()
         .filter_map(|(index, message)| {
             let text = message_text(message, usize::MAX);
-            let hits = patterns.iter().filter_map(|pattern| pattern.find(&text));
-            let count = hits.clone().count();
-            let hit = hits.into_iter().next()?.range();
+            let mut hits = patterns.iter().filter_map(|pattern| pattern.find(&text));
+            let hit = hits.next()?.range();
+            let count = 1 + hits.count();
             let flat = match_preview(&text, hit, MATCH_PREVIEW_BYTES)
                 .split_whitespace()
                 .collect::<Vec<_>>()
@@ -135,7 +138,7 @@ pub(super) struct MessagePage {
 /// Renders `messages`, the first of which is number `start`, until the size budget is used.
 /// A single message is rendered in full so the caller can shorten the final view with
 /// [`shorten_for_model`].
-pub(super) fn render_messages(messages: &[Json], start: usize) -> MessagePage {
+pub(super) fn render_messages(messages: &[Json], start: usize, offset_field: &str) -> MessagePage {
     let budget = MAX_MEMORY_MODEL_OUTPUT_BYTES - 1024;
     if let [message] = messages {
         return MessagePage {
@@ -151,7 +154,7 @@ pub(super) fn render_messages(messages: &[Json], start: usize) -> MessagePage {
         if body.len() > MAX_LISTED_MESSAGE_BYTES {
             body.truncate(crate::grapheme_safe_cutoff(&body, MAX_LISTED_MESSAGE_BYTES));
             body.push_str(&format!(
-                "\n[message cut; read it alone with offset={number}, limit=1]"
+                "\n[message cut; read it alone with {offset_field}={number}, limit=1]"
             ));
         }
         let entry = entry(message, number, body);
@@ -183,7 +186,7 @@ pub struct ReadConversationArgs {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     #[schemars(with = "Option<usize>")]
     pub offset: usize,
-    /// Most messages to read; null reads as many as fit in 32 KiB. A single message is shown uncut.
+    /// Most messages to read. Null reads as many as fit in 32 KiB. Use 1 for the full message up to that budget.
     #[serde(default)]
     pub limit: Option<usize>,
 }
@@ -234,7 +237,7 @@ impl Tool<BaseCtx> for ReadConversationTool {
     }
 
     fn description(&self) -> String {
-        "Read the messages of one of your previous conversations, in order. Start at a search match or page with next_offset. Long messages and tool traffic are shortened in a page of several messages; set limit=1 to read one in full.".to_string()
+        "Read your previous conversation from a zero-based message offset. Start at a search match or continue with next_offset. Set limit=1 to give one message the full 32 KiB budget.".to_string()
     }
 
     fn group(&self) -> Option<ToolGroupInfo> {
@@ -278,37 +281,22 @@ fn read_page(
     let mut messages = conversation.messages;
     messages.drain(..offset);
     messages.truncate(limit.unwrap_or(usize::MAX).max(1));
-    let page = render_messages(&messages, offset);
+    let page = render_messages(&messages, offset, "offset");
     messages.truncate(page.shown);
     let end = offset + page.shown;
     let next_offset = (end < messages_count).then_some(end);
 
-    let mut resources = Vec::new();
-    if offset == 0 {
-        for (kind, items) in [
-            ("resource", &conversation.resources),
-            ("artifact", &conversation.artifacts),
-        ] {
-            resources.extend(items.iter().map(|item| {
-                json!({
-                    "_id": item._id,
-                    "kind": kind,
-                    "name": item.name,
-                    "mime_type": item.mime_type,
-                    "size": item.size,
-                })
-            }));
-        }
-    }
+    let resources = if offset == 0 {
+        resource_summaries(&conversation.resources, &conversation.artifacts)
+    } else {
+        Vec::new()
+    };
 
     let mut text = format!(
         "[conversation {} | {} | {} of {messages_count} messages]\n{}",
         conversation._id, conversation.status, page.shown, page.text
     );
-    if !resources.is_empty() {
-        let listed: Vec<String> = resources.iter().take(20).map(Json::to_string).collect();
-        text.push_str(&format!("[resources: {}]\n", listed.join(", ")));
-    }
+    append_resources(&mut text, &resources);
     if let Some(next) = next_offset {
         text.push_str(&format!("[more messages; pass offset={next}]"));
     }
@@ -332,6 +320,30 @@ fn read_page(
             next_offset,
             resources,
         })
+    }
+}
+
+/// Keep the identifiers needed to request content, without embedding blobs in the message view.
+pub(super) fn resource_summaries(resources: &[Resource], artifacts: &[Resource]) -> Vec<Json> {
+    let mut summaries = Vec::new();
+    for (kind, items) in [("resource", resources), ("artifact", artifacts)] {
+        summaries.extend(items.iter().map(|item| {
+            json!({
+                "_id": item._id,
+                "kind": kind,
+                "name": item.name,
+                "mime_type": item.mime_type,
+                "size": item.size,
+            })
+        }));
+    }
+    summaries
+}
+
+pub(super) fn append_resources(text: &mut String, resources: &[Json]) {
+    if !resources.is_empty() {
+        let listed: Vec<String> = resources.iter().map(Json::to_string).collect();
+        text.push_str(&format!("[resources: {}]\n", listed.join(", ")));
     }
 }
 
@@ -450,7 +462,7 @@ mod tests {
             ]}),
             text("user", "数据库迁移之后需要回滚"),
         ];
-        let rows = find_matches(&messages, &query_terms("database AND rollback"));
+        let rows = find_matches(&messages, &query_patterns("database AND rollback"));
         let found: Vec<u64> = rows
             .iter()
             .map(|row| row["message"].as_u64().unwrap())
@@ -462,10 +474,10 @@ mod tests {
         assert!(!rows[2].to_string().contains("secret"));
 
         // Chinese has no spaces, so the query is split like the index splits it.
-        let rows = find_matches(&messages, &query_terms("回滚数据库"));
+        let rows = find_matches(&messages, &query_patterns("回滚数据库"));
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["message"], 4);
-        assert!(find_matches(&messages, &query_terms("unrelated")).is_empty());
+        assert!(find_matches(&messages, &query_patterns("unrelated")).is_empty());
     }
 
     #[test]

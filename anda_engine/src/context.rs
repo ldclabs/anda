@@ -28,6 +28,6 @@ pub use compaction::{
 pub use dispatch::{CallableDispatch, RequestCatalog, RequestToolCatalog};
 pub use engine::*;
 pub(crate) use http_client::HttpClient;
-pub(crate) use outputs::{READ_OUTPUT_NAME, shorten_for_model};
+pub(crate) use outputs::{READ_OUTPUT_NAME, record_truncation, shorten_for_model};
 pub use runner::*;
 pub use tool::*;

@@ -372,7 +372,7 @@ impl Tool<BaseCtx> for ShellCommandTool {
                 None => output,
             };
             if output.model_output.is_none() {
-                output.model_output = Some(format_command_presentation(&output.output));
+                output.model_output = Some(format_command_presentation(&ctx, &output.output));
             }
             Ok(output)
         })
@@ -472,7 +472,7 @@ impl Tool<BaseCtx> for ShellSessionTool {
             let is_error = output.command.as_ref().is_some_and(|output| {
                 matches!(output.state, CommandState::Failed | CommandState::TimedOut)
             });
-            let model_output = Some(format_session_presentation(&output));
+            let model_output = Some(format_session_presentation(&ctx, &output));
             Ok(ToolOutput {
                 is_error: is_error.then_some(true),
                 model_output,
@@ -483,7 +483,7 @@ impl Tool<BaseCtx> for ShellSessionTool {
     }
 }
 
-fn format_command_presentation(output: &CommandOutput) -> ToolPresentation {
+fn format_command_presentation(ctx: &BaseCtx, output: &CommandOutput) -> ToolPresentation {
     let mut header = vec![format!("state={:?}", output.state).to_ascii_lowercase()];
     if let Some(code) = output.exit_code {
         header.push(format!("exit_code={code}"));
@@ -525,15 +525,19 @@ fn format_command_presentation(output: &CommandOutput) -> ToolPresentation {
             output.task_id
         ));
     }
+    let text = sections.join("\n");
+    if output.omitted_bytes > 0 {
+        crate::context::record_truncation(ctx, &text);
+    }
     ToolPresentation {
-        text: sections.join("\n"),
+        text,
         media: Vec::new(),
     }
 }
 
-fn format_session_presentation(output: &SessionOutput) -> ToolPresentation {
+fn format_session_presentation(ctx: &BaseCtx, output: &SessionOutput) -> ToolPresentation {
     if let Some(cmd) = &output.command {
-        return format_command_presentation(cmd);
+        return format_command_presentation(ctx, cmd);
     }
     if let Some(log) = &output.log {
         let cleaned = sanitize_terminal_output(&log.text);

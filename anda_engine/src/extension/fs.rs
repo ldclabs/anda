@@ -907,8 +907,16 @@ fn is_text_like(text: &str) -> bool {
 /// grapheme-cluster boundary so a multibyte character or emoji cluster is never split. Returns true
 /// when content was cut.
 pub(crate) fn truncate_inline_text(content: &mut String, max_bytes: usize) -> bool {
+    let len = inline_text_prefix(content, max_bytes).len();
+    let truncated = len < content.len();
+    content.truncate(len);
+    truncated
+}
+
+/// Returns a page without copying the rest of the input.
+pub(crate) fn inline_text_prefix(content: &str, max_bytes: usize) -> &str {
     if content.len() <= max_bytes {
-        return false;
+        return content;
     }
 
     // Grapheme-cluster-safe byte cutoff within the budget (shared with truncate_utf8_to_max_bytes).
@@ -918,8 +926,7 @@ pub(crate) fn truncate_inline_text(content: &mut String, max_bytes: usize) -> bo
         Some(idx) if idx > 0 => idx + 1,
         _ => end,
     };
-    content.truncate(cut);
-    true
+    &content[..cut]
 }
 
 /// Builds a compact hunk-based unified diff between `before` and `after`.

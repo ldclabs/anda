@@ -1717,7 +1717,7 @@ fn present_conversation_summaries(
     next_cursor: Option<&str>,
     query: Option<&str>,
 ) -> ToolPresentation {
-    let terms = query.map(reader::query_terms).unwrap_or_default();
+    let patterns = query.map(reader::query_patterns).unwrap_or_default();
     let summaries: Vec<Json> = conversations
         .iter()
         .map(|conv| {
@@ -1739,7 +1739,7 @@ fn present_conversation_summaries(
             if let Some(first) = conv.messages.first().and_then(message_text_excerpt) {
                 obj.insert("first_message".to_string(), first);
             }
-            let matches = reader::find_matches(&conv.messages, &terms);
+            let matches = reader::find_matches(&conv.messages, &patterns);
             if !matches.is_empty() {
                 obj.insert("matches".to_string(), Json::Array(matches));
             } else if conv.messages.len() > 1
@@ -1787,13 +1787,15 @@ fn present_messages(
     messages: &[Json],
     offset: usize,
     total: usize,
+    resources: &[Json],
 ) -> ToolPresentation {
-    let page = reader::render_messages(messages, offset);
+    let page = reader::render_messages(messages, offset, "messages_offset");
     let end = offset + page.shown;
     let mut text = format!(
         "[conversation {id} | {status} | {} of {total} messages]\n{}",
         page.shown, page.text
     );
+    reader::append_resources(&mut text, resources);
     if end < total {
         text.push_str(&format!(
             "[more messages; use GetConversationDelta with messages_offset={end}]"
@@ -2371,6 +2373,7 @@ impl MemoryTool {
                     &conversation.messages,
                     0,
                     conversation.messages.len(),
+                    &reader::resource_summaries(&conversation.resources, &conversation.artifacts),
                 );
                 let mut out = ToolOutput::new(kip_page(json!(conversation), None));
                 out.model_output = Some(presentation);
@@ -2392,8 +2395,15 @@ impl MemoryTool {
                 let offset = messages_offset.min(total);
                 delta.messages.truncate(limit.unwrap_or(usize::MAX).max(1));
                 let end = offset + delta.messages.len();
-                let presentation =
-                    present_messages(ctx, _id, &delta.status, &delta.messages, offset, total);
+                let presentation = present_messages(
+                    ctx,
+                    _id,
+                    &delta.status,
+                    &delta.messages,
+                    offset,
+                    total,
+                    &reader::resource_summaries(&[], &delta.artifacts),
+                );
                 let mut payload = json!(delta);
                 // Clients that poll without a limit always get the rest.
                 if end < total {
@@ -3532,6 +3542,36 @@ mod tests {
         assert_eq!(delta["next_messages_offset"], json!(3));
     }
 
+    #[test]
+    fn memory_api_uses_its_own_offset_and_keeps_resource_references() {
+        let ctx = test_ctx(principal(5));
+        let messages = [
+            json!(message("user", &"x".repeat(5000))),
+            json!(message("assistant", "ok")),
+        ];
+        let artifact = Resource {
+            _id: 42,
+            ..resource("report", Some(b"file content"))
+        };
+        let view = present_messages(
+            &ctx,
+            9,
+            &ConversationStatus::Working,
+            &messages,
+            2,
+            5,
+            &reader::resource_summaries(&[], &[artifact]),
+        );
+        assert!(view.text.contains("with messages_offset=2, limit=1"));
+        assert!(
+            view.text
+                .contains("GetConversationDelta with messages_offset=4")
+        );
+        assert!(view.text.contains(r#""_id":42"#));
+        assert!(view.text.contains("report"));
+        assert!(!view.text.contains("blob"));
+    }
+
     #[tokio::test]
     async fn a_shortened_conversation_message_can_be_read_back_with_read_output() {
         use crate::{
@@ -3878,6 +3918,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(output.output.status, TopLevelStatus::Succeeded);
+        let view = output.model_output.unwrap().text;
+        assert!(view.contains(&format!(r#""_id":{text_id}"#)));
+        assert!(view.contains("text-resource"));
+        assert!(!view.contains("thinking"));
 
         let output = memory_tool
             .call(
@@ -3894,6 +3938,13 @@ mod tests {
             .unwrap();
         let delta: ConversationDelta = serde_json::from_value(kip_value(&output.output)).unwrap();
         assert_eq!(delta.messages.len(), 1);
+        assert!(
+            output
+                .model_output
+                .unwrap()
+                .text
+                .contains(r#""kind":"artifact""#)
+        );
 
         let output = memory_tool
             .call(

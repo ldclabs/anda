@@ -217,30 +217,13 @@ fn stale_tool_output_placeholder(original_bytes: usize, note: Option<String>) ->
     format!("{STALE_TOOL_OUTPUT_MARKER_PREFIX}; original size: {original_bytes} bytes{note}]")
 }
 
-/// The text a tool output payload shows the model, without provider framing or inline media.
+/// Preserve ordinary JSON, even when the tool returns fields named `text`, `type` or `output`.
 fn tool_payload_text(payload: &Json) -> String {
     if let Some(view) = anda_core::ToolPresentation::from_output(payload) {
         return view.text;
     }
     match payload {
         Json::String(text) => text.clone(),
-        Json::Array(parts) => {
-            let texts: Vec<&str> = parts
-                .iter()
-                .filter_map(|part| part.get("text").and_then(Json::as_str))
-                .collect();
-            if texts.is_empty() && !parts.iter().any(|part| part.get("type").is_some()) {
-                payload.to_string()
-            } else {
-                texts.join("\n")
-            }
-        }
-        // Gemini wraps a response as `{"output": ...}` or `{"error": ...}`.
-        Json::Object(map) if map.len() == 1 => map
-            .get("output")
-            .or_else(|| map.get("error"))
-            .map(tool_payload_text)
-            .unwrap_or_else(|| payload.to_string()),
         _ => payload.to_string(),
     }
 }
@@ -303,11 +286,32 @@ pub(crate) fn fold_tool_payload(
     min_bytes: usize,
     retain: RetainOutput,
 ) -> bool {
+    fold_payload(payload, min_bytes, retain, tool_payload_text)
+}
+
+/// Only OpenAI and Anthropic wire payloads use arrays of text and media blocks.
+fn fold_provider_content(payload: &mut Json, min_bytes: usize, retain: RetainOutput) -> bool {
+    fold_payload(payload, min_bytes, retain, |value| match value {
+        Json::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Json::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => tool_payload_text(value),
+    })
+}
+
+fn fold_payload(
+    payload: &mut Json,
+    min_bytes: usize,
+    retain: RetainOutput,
+    text: fn(&Json) -> String,
+) -> bool {
     let bytes = json_payload_len(payload);
     if bytes < min_bytes || is_already_folded_text(payload) {
         return false;
     }
-    let note = retain(tool_payload_text(payload));
+    let note = retain(text(payload));
     *payload = Json::String(stale_tool_output_placeholder(bytes, note));
     true
 }
@@ -379,7 +383,7 @@ fn fold_stale_tool_output_item(
         if *seen < fold_limit {
             *seen += 1;
             if let Some(content) = map.get_mut("content") {
-                *folded += usize::from(fold_tool_payload(content, min_bytes, retain));
+                *folded += usize::from(fold_provider_content(content, min_bytes, retain));
             }
         }
         return;
@@ -412,7 +416,7 @@ fn fold_stale_tool_output_item(
             if *seen < fold_limit {
                 *seen += 1;
                 if let Some(output) = map.get_mut("output") {
-                    *folded += usize::from(fold_tool_payload(output, min_bytes, retain));
+                    *folded += usize::from(fold_provider_content(output, min_bytes, retain));
                 }
             }
             return;
@@ -421,7 +425,7 @@ fn fold_stale_tool_output_item(
             if *seen < fold_limit {
                 *seen += 1;
                 if let Some(content) = map.get_mut("content") {
-                    *folded += usize::from(fold_tool_payload(content, min_bytes, retain));
+                    *folded += usize::from(fold_provider_content(content, min_bytes, retain));
                 }
             }
             return;
@@ -440,7 +444,7 @@ fn fold_stale_tool_output_item(
             {
                 *seen += 1;
                 if let Some(content) = block_map.get_mut("content") {
-                    *folded += usize::from(fold_tool_payload(content, min_bytes, retain));
+                    *folded += usize::from(fold_provider_content(content, min_bytes, retain));
                 }
             }
         }
@@ -487,6 +491,10 @@ fn fold_stale_tool_output_item(
                         .unwrap_or("output");
                     let note = resp_map
                         .get("response")
+                        .map(|response| match response {
+                            Json::Object(obj) if obj.len() == 1 => obj.get(key).unwrap_or(response),
+                            _ => response,
+                        })
                         .and_then(|response| retain(tool_payload_text(response)));
                     resp_map.remove("parts");
                     resp_map.insert(
@@ -1251,6 +1259,43 @@ mod tests {
         assert_eq!(
             prune_stale_tool_outputs(&mut raw_history, 1, 1024, &mut |_| None),
             0
+        );
+    }
+
+    #[test]
+    fn folding_preserves_structured_tool_data_inside_and_outside_provider_wrappers() {
+        let rows = json!([{"type":"record", "id":1, "text":"a"}, {"id":2, "text":"b"}]);
+        let mut retained = Vec::new();
+        let mut retain = |text| {
+            retained.push(text);
+            Some("saved".to_string())
+        };
+        for mut value in [
+            rows.clone(),
+            json!({"output":"value"}),
+            json!({"error":"failed"}),
+        ] {
+            assert!(fold_tool_payload(&mut value, 1, &mut retain));
+        }
+        let mut raw = vec![
+            json!({"parts":[{"functionResponse":{"response":{"output":rows}}}]}),
+            json!({"parts":[{"functionResponse":{"response":{"error":"failed"}}}]}),
+            json!({"type":"function_call_output","output":[
+                {"type":"input_text","text":"visible"},
+                {"type":"input_image","image_url":"data:image/png;base64,AQID"}
+            ]}),
+        ];
+        assert_eq!(prune_stale_tool_outputs(&mut raw, 0, 1, &mut retain), 3);
+        assert_eq!(
+            retained,
+            [
+                rows.to_string(),
+                json!({"output":"value"}).to_string(),
+                json!({"error":"failed"}).to_string(),
+                rows.to_string(),
+                "failed".to_string(),
+                "visible".to_string()
+            ]
         );
     }
 
