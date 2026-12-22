@@ -24,6 +24,10 @@ stay available for engines up to 0.21.
   (`Authorization: ICP ...` and `ic-auth-*` headers) now return `401` and never
   fall back to anonymous access. `AppState::verify_user` takes only the headers
   and the current time.
+- **One credential per request.** The server also returns `401` when a request has
+  any `ic-auth-*` header or more than one `Authorization` header, even next to a
+  valid bearer. Version 0.21 ignored the extra credential, and ignored
+  `ic-auth-user` entirely, so a gateway that adds that header must stop doing so.
 - **CLI identities.** `--id` accepts an Ed25519 PKCS#8 PEM file or a 32-byte hex
   secret and authenticates with a 60-second CWT, so the server must trust its
   public key; running the CLI with `--id` and no command prints it. Secp256k1 PEM
@@ -48,6 +52,8 @@ stay available for engines up to 0.21.
 - `anda_engine` defines `AgentInfo`, `AgentProtocol`, and `AgentProvider`, with the
   validation rules they had in `anda_cloud_cdk` 0.7, and exports them from
   `anda_engine::engine`.
+- `anda_engine_server` accepts CWTs whose COSE algorithm is `Ed25519` (-19, RFC 9864)
+  as well as `EdDSA` (-8).
 
 ## [anda_engine 0.21.1] — 2026-12-21
 

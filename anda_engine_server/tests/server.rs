@@ -7,6 +7,7 @@ use anda_engine::context::BaseCtx;
 use anda_engine::engine::{AgentInfo, EchoEngineInfo, Engine, EngineCard};
 use anda_engine::management::{BaseManagement, Visibility};
 use anda_engine_server::{ServerBuilder, middleware::ApiKeyMiddleware, types::AppInformation};
+use base64::{Engine as _, prelude::BASE64_URL_SAFE_NO_PAD};
 use cose2::{Label, Sign1Message, cwt::Claims, iana};
 use ed25519_dalek::{Signer, SigningKey};
 use std::{
@@ -114,7 +115,7 @@ fn token_with(key: &SigningKey, claims: &Claims, edit: impl FnOnce(&mut Sign1Mes
     message
         .set_signature(signature.to_bytes().to_vec())
         .unwrap();
-    ByteBufB64::from(message.to_vec().unwrap()).to_string()
+    BASE64_URL_SAFE_NO_PAD.encode(message.to_vec().unwrap())
 }
 
 fn encode(json: bool, value: &impl serde::Serialize) -> Vec<u8> {
@@ -508,10 +509,11 @@ async fn cwt_authentication_checks_signatures_subjects_and_validity() {
             .with_ed25519_pubkeys(vec![key.verifying_key()]),
     )
     .await;
-    for scheme in ["Bearer", "bearer", "BEARER", "Bearer "] {
+    // The last form is the legacy `ByteBufB64` text encoding.
+    for prefix in ["Bearer ", "bearer ", "BEARER ", "Bearer  ", "Bearer b64:"] {
         let response = http_client()
             .get(format!("{endpoint}/"))
-            .header("authorization", format!("{scheme} {}", token(&key, &valid)))
+            .header("authorization", format!("{prefix}{}", token(&key, &valid)))
             .send()
             .await
             .unwrap();
