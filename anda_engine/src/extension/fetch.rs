@@ -824,12 +824,15 @@ mod tests {
         assert_eq!(request_line.trim_end(), "CONNECT 1.1.1.1:443 HTTP/1.1");
 
         // Model-controlled fetches to internal/metadata targets are rejected before any request.
-        for url in [
-            "https://127.0.0.1/data",
-            "https://169.254.169.254/latest/meta-data/",
-            "https://[::1]/data",
-            "http://10.0.0.1/data",
-            "ftp://example.com/data",
+        for (url, expected) in [
+            ("https://127.0.0.1/data", "access to non-public address"),
+            (
+                "https://169.254.169.254/latest/meta-data/",
+                "access to non-public address",
+            ),
+            ("https://[::1]/data", "access to non-public address"),
+            ("http://10.0.0.1/data", "access to non-public address"),
+            ("ftp://example.com/data", "unsupported url scheme"),
         ] {
             let ctx = EngineBuilder::new().mock_ctx().base;
             let err = tool
@@ -845,8 +848,8 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(
-                !err.contains("not implemented"),
-                "expected {url} to be rejected before fetch, got: {err}"
+                err.contains(expected),
+                "expected {url} to fail with {expected:?} before fetch, got: {err}"
             );
         }
     }

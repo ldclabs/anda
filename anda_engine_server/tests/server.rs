@@ -547,6 +547,21 @@ async fn cwt_authentication_checks_signatures_subjects_and_validity() {
         assert_eq!(response.status(), 200);
         assert!(decode::<RPCResponse>(json, &response.bytes().await.unwrap()).is_ok());
     }
+    // Fully-specified Ed25519 (RFC 9864, default in cose2) is accepted alongside legacy EdDSA.
+    let ed25519_token = token_with(&key, &valid, |message| {
+        message.protected.set_alg(iana::AlgorithmEd25519);
+    });
+    let response = http_client()
+        .get(format!("{endpoint}/"))
+        .bearer_auth(ed25519_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.json::<AppInformation>().await.unwrap().caller,
+        subject
+    );
     // Tokens just inside the five-minute clock skew are still accepted.
     for skewed in [
         Claims {

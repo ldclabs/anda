@@ -62,7 +62,8 @@ wrapping the previous router: registering A then B runs requests as
 ## Authentication contract
 
 A bearer CWT is the only supported credential. It is a COSE_Sign1 message signed
-with EdDSA by one of the keys passed to `ServerBuilder::with_ed25519_pubkeys`:
+with EdDSA or Ed25519 by one of the keys passed to
+`ServerBuilder::with_ed25519_pubkeys`:
 
 ```rust,ignore
 let server = ServerBuilder::new()

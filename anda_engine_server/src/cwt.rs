@@ -13,9 +13,9 @@ const CLOCK_SKEW_SECS: i128 = 5 * 60;
 
 /// Verifies a COSE_Sign1 CWT and returns its claims, or `None` when any check fails.
 ///
-/// The token must be signed with EdDSA by one of `trusted_keys`, must not carry
-/// critical headers this server does not understand, and must be within its
-/// validity window.
+/// The token must be signed with EdDSA or Ed25519 by one of `trusted_keys`, must
+/// not carry critical headers this server does not understand, and must be within
+/// its validity window.
 ///
 /// A bearer token is not bound to a request body or a target engine, so its only
 /// containment is its lifetime. CWT makes `exp` optional, which would allow an
@@ -27,7 +27,10 @@ pub(crate) fn verify_cwt(
 ) -> Option<Claims> {
     let message = Sign1Message::from_slice(token).ok()?;
     message.protected.ensure_crit_understood(&[]).ok()?;
-    if message.protected.alg().ok()? != Some(Label::Int(iana::AlgorithmEdDSA)) {
+    if !matches!(
+        message.protected.alg().ok()?,
+        Some(Label::Int(iana::AlgorithmEdDSA | iana::AlgorithmEd25519))
+    ) {
         return None;
     }
 
