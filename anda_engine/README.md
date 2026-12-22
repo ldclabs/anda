@@ -6,7 +6,7 @@
 [![Docs.rs](https://docs.rs/anda_engine/badge.svg)](https://docs.rs/anda_engine)
 [![Latest Version](https://img.shields.io/crates/v/anda_engine.svg)](https://crates.io/crates/anda_engine)
 
-Runtime engine for [Anda](https://github.com/ldclabs/anda), a Rust framework for building autonomous AI agents powered by ICP identities and Trusted Execution Environments (TEEs).
+Runtime engine for [Anda](https://github.com/ldclabs/anda), a Rust framework for building autonomous AI agents.
 
 `anda_engine` implements the runtime behind the traits and data contracts in [`anda_core`](https://github.com/ldclabs/anda/tree/main/anda_core). It wires together agent execution, tool dispatch, model providers, persistent storage, hooks, and built-in extensions.
 
@@ -25,7 +25,6 @@ Full API documentation is available on [docs.rs][docs].
 - Hook APIs for observing and transforming agent and tool execution.
 - Workspace tools for filesystem access, shell execution, web fetch, notes, skills, todos, and search.
 - MCP client support with versioned catalogs, stable routes, input/output budgets, configurable concurrency/deadlines, OAuth refresh coordination, and opt-in elicitation/resources.
-- Web3 and TEE challenge signing through the Anda Web3 stack.
 
 ## Installation
 
@@ -37,7 +36,7 @@ The crate has no default optional features.
 
 ```toml
 [dependencies]
-anda_engine = "0.21"
+anda_engine = "0.22"
 ```
 
 ## Quick Start
@@ -89,13 +88,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
 ### Engine
 
-`Engine` is the top-level runtime. It owns registered agents, tools, models, hooks, storage, management policy, and Web3 or TEE identity.
+`Engine` is the top-level runtime. It owns registered agents, tools, models, hooks, storage, management policy, and the engine principal.
 
 Use `EngineBuilder` to configure an engine, then call `build(default_agent)` to initialize tools and agents. The selected default agent is automatically exported.
 
+- `with_id(principal)` sets the engine principal, which is also the controller of
+  the default private policy. Without it the engine is anonymous, and the
+  anonymous principal never has manager access; supply `with_management` instead.
+- `with_http_client(client)` sets the `reqwest` client behind `https_call` on agent
+  and tool contexts, including `fetch`. The default client is HTTPS-only with a
+  10 second connect and a 120 second total timeout. Only `https://` URLs without
+  embedded userinfo are accepted; `with_allow_http(true)` also accepts `http://`
+  for local development.
+
 ### Contexts
 
-Agents receive `AgentCtx`; tools receive `BaseCtx`. Contexts carry caller identity, request metadata, cancellation tokens, scoped cache and storage, shared state, HTTP and canister features, and Web3 signing.
+Agents receive `AgentCtx`; tools receive `BaseCtx`. Contexts carry caller identity, request metadata, cancellation tokens, scoped cache and storage, shared state, and HTTP calls.
 
 Context namespaces are derived from agent and tool names so cache and object storage remain isolated between components.
 `Engine::ctx_with` and `Engine::base_ctx_with` apply the same engine ID,
@@ -254,7 +262,7 @@ Completion adapter behavior:
 
 The `extension` module provides reusable tools for common agent capabilities:
 
-- `fetch`: signed HTTP fetching with HTML-to-Markdown/text extraction, byte-offset pagination, and native image/audio media presentation.
+- `fetch`: HTTP fetching with HTML-to-Markdown/text extraction, byte-offset pagination, and native image/audio media presentation.
 - `fs`: workspace-scoped file read, write, edit, path search (`search_file`), content search (`search_content`), and multi-file patch (`apply_patch`) tools.
 - `shell`: native or sandboxed shell command execution and interactive sessions with ANSI sanitization and head+tail previews.
 - `mcp`: MCP servers as runtime-discovered tool providers with head+tail presentation truncation and labeled untrusted remote hints.
@@ -388,7 +396,7 @@ subagents are not cancelled by removing their catalog entries; hosts own session
 The `memory` module stores conversations, resources, artifacts, usage, steering messages, and follow-up messages. It uses AndaDB collections and exposes KIP-backed tools for persistent agent memory through the Cognitive Nexus.
 
 The public memory API uses `anda_kip` and `anda_cognitive_nexus` 0.16. Update
-both dependencies alongside `anda_engine` 0.21 when passing their Rust types
+both dependencies alongside `anda_engine` 0.22 when passing their Rust types
 to or from the engine. Nexus upgrades existing stores on first open. Use Nexus
 0.16 or later to reopen them.
 
@@ -414,7 +422,6 @@ Engine-level hooks can observe or transform agent and tool execution. Typed hook
 
 - [`anda_core`](https://github.com/ldclabs/anda/tree/main/anda_core): core traits, request/response types, messages, resources, and tool schemas.
 - [`anda_engine_server`](https://github.com/ldclabs/anda/tree/main/anda_engine_server): HTTP server for exposing one or more engines.
-- [`anda_web3_client`](https://github.com/ldclabs/anda/tree/main/anda_web3_client): Web3 integration for non-TEE environments.
 
 ## Development
 

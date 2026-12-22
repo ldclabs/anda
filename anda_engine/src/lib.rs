@@ -8,7 +8,7 @@
 //! - [`engine`]: engine construction, agent execution, tool calls, and the
 //!   public engine card.
 //! - [`context`]: runtime contexts passed to agents and tools, including cache,
-//!   storage, HTTP, Web3, cancellation, and state features.
+//!   storage, HTTP, cancellation, and state features.
 //! - [`model`]: model provider adapters and label-based model routing.
 //! - [`extension`]: reusable tools such as filesystem (read, write, search,
 //!   edit), shell, fetch, notes, skills, and todos.
@@ -16,8 +16,7 @@
 //!   and the Cognitive Nexus.
 //! - [`store`]: object storage abstraction used by engine contexts.
 
-use anda_core::Json;
-use candid::Principal;
+use anda_core::{Json, Principal};
 use jiff::{SignedDuration, Timestamp, ZonedDateTime, tz::TimeZone};
 use rand::RngExt;
 use unicode_segmentation::UnicodeSegmentation;

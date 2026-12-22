@@ -25,7 +25,6 @@ Guidance for AI coding agents working in this repository.
 - `anda_engine`: runtime orchestration, contexts, model adapters, tools, hooks, memory, subagents, and reusable extensions.
 - `anda_engine_server`: HTTP server layer for exposing engines.
 - `anda_cli`: CLI entrypoint for configured engine servers.
-- `anda_web3_client`: Web3 integration for non-TEE environments.
 - `docs/architecture.md`: source-level runtime architecture.
 - `MCP_INTEGRATION.md`: MCP host/client design and boundaries.
 
@@ -144,7 +143,6 @@ cargo test -p anda_core
 cargo test -p anda_engine
 cargo test -p anda_engine_server
 cargo test -p anda_cli
-cargo test -p anda_web3_client
 ```
 
 For public API or documentation-sensitive changes:

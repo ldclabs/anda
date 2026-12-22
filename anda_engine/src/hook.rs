@@ -539,7 +539,7 @@ mod tests {
     use parking_lot::Mutex;
 
     use crate::{
-        context::Web3SDK,
+        context::HttpClient,
         model::Models,
         store::{InMemory, Store},
         subagent::SubAgentSetManager,
@@ -547,11 +547,11 @@ mod tests {
 
     fn base_ctx() -> BaseCtx {
         BaseCtx::new(
-            candid::Principal::self_authenticating([9; 32]),
+            anda_core::Principal::self_authenticating([9; 32]),
             "engine".to_string(),
             "agent".to_string(),
             CancellationToken::new(),
-            Arc::new(Web3SDK::not_implemented()),
+            HttpClient::default(),
             Store::new(Arc::new(InMemory::new())),
         )
     }
@@ -990,7 +990,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn single_thread_hook_rejects_second_prompt_until_end_releases_lease() {
-        let ctx = agent_ctx().with_caller(candid::Principal::self_authenticating([4; 32]));
+        let ctx = agent_ctx().with_caller(anda_core::Principal::self_authenticating([4; 32]));
         let hook = SingleThreadHook::new(Duration::from_secs(30));
 
         hook.on_agent_start(&ctx, "agent").await.unwrap();

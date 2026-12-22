@@ -2,8 +2,8 @@
 //!
 //! This module defines the capability traits that an Anda runtime exposes to
 //! agents and tools. Context implementations provide identity, cancellation,
-//! cryptographic keys, isolated storage, caching, and HTTP calls without
-//! requiring each agent or tool to know how those services are implemented.
+//! isolated storage, caching, and HTTP calls without requiring each agent or tool
+//! to know how those services are implemented.
 //!
 //! The traits are split by capability so custom runtimes can implement only one
 //! coherent execution surface while still keeping the public API explicit:
@@ -11,22 +11,21 @@
 //! - [`BaseContext`] combines the capabilities available to agents and tools.
 //! - [`AgentContext`] extends [`BaseContext`] with completion and orchestration
 //!   features used by agents.
-//! - [`StateFeatures`], [`KeysFeatures`], [`StoreFeatures`], [`CacheFeatures`],
-//!   and [`HttpFeatures`] describe individual groups of runtime services.
+//! - [`StateFeatures`], [`StoreFeatures`], [`CacheFeatures`], and [`HttpFeatures`]
+//!   describe individual groups of runtime services.
 //! - [`CacheStoreFeatures`] provides convenience methods for values that should
 //!   be cached in memory and persisted to object storage.
 //!
 //! The `anda_engine` `context` module provides the default runtime
 //! implementation. Other runtimes can implement these traits for specialized
-//! environments such as tests, embedded workers, or alternative TEE backends.
+//! environments such as tests or embedded workers.
 
 use cbor2::{from_slice, to_canonical_vec};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{future::Future, time::Duration};
 
 pub use anda_db_schema::Json;
-pub use candid::Principal;
-pub use ic_oss_types::object_store::UpdateVersion;
+pub use ic_principal::Principal;
 pub use object_store::{ObjectMeta, PutMode, PutResult, UpdateVersion as OsVersion, path::Path};
 pub use tokio_util::sync::CancellationToken;
 
@@ -109,13 +108,10 @@ pub trait AgentContext: BaseContext + CompletionFeatures {
 
 /// Core execution environment available to both agents and tools.
 ///
-/// `BaseContext` groups state, cryptographic, storage, caching, and HTTP
-/// capabilities behind a single trait bound. Canister access is intentionally
-/// not part of this bound: runtimes that need it implement
-/// [`CanisterCaller`](ic_cose_types::CanisterCaller) separately on their context
-/// type.
+/// `BaseContext` groups state, storage, caching, and HTTP capabilities behind a
+/// single trait bound.
 pub trait BaseContext:
-    Sized + StateFeatures + KeysFeatures + StoreFeatures + CacheFeatures + HttpFeatures
+    Sized + StateFeatures + StoreFeatures + CacheFeatures + HttpFeatures
 {
 }
 
@@ -127,10 +123,10 @@ pub trait StateFeatures: Sized {
     /// Returns the engine name.
     fn engine_name(&self) -> &str;
 
-    /// Returns the verified caller principal if available.
-    /// A non-anonymous principal indicates that the request was verified
-    /// using ICP blockchain's signature verification algorithm.
-    /// Details: <https://github.com/ldclabs/ic-auth>
+    /// Returns the caller principal.
+    ///
+    /// A non-anonymous principal means the host authenticated the request.
+    /// Unauthenticated requests carry [`Principal::anonymous`].
     fn caller(&self) -> &Principal;
 
     /// Returns metadata attached to the current request.
@@ -146,86 +142,6 @@ pub trait StateFeatures: Sized {
 
     /// Returns the time elapsed since the context was created.
     fn time_elapsed(&self) -> Duration;
-}
-
-/// Cryptographic key operations available to agents and tools.
-///
-/// Runtime implementations derive isolated AES, Ed25519, and Secp256k1 keys
-/// from their root key material. The active agent or tool namespace is included
-/// in derivation paths so identical user-supplied paths remain isolated across
-/// components.
-pub trait KeysFeatures: Sized {
-    /// Derives a 256-bit AES-GCM key from the given derivation path.
-    fn a256gcm_key(
-        &self,
-        derivation_path: Vec<Vec<u8>>,
-    ) -> impl Future<Output = Result<[u8; 32], BoxError>> + Send;
-
-    /// Signs a message using Ed25519 signature scheme from the given derivation path.
-    fn ed25519_sign_message(
-        &self,
-        derivation_path: Vec<Vec<u8>>,
-        message: &[u8],
-    ) -> impl Future<Output = Result<[u8; 64], BoxError>> + Send;
-
-    /// Verifies an Ed25519 signature from the given derivation path.
-    fn ed25519_verify(
-        &self,
-        derivation_path: Vec<Vec<u8>>,
-        message: &[u8],
-        signature: &[u8],
-    ) -> impl Future<Output = Result<(), BoxError>> + Send;
-
-    /// Returns the Ed25519 public key for the given derivation path.
-    fn ed25519_public_key(
-        &self,
-        derivation_path: Vec<Vec<u8>>,
-    ) -> impl Future<Output = Result<[u8; 32], BoxError>> + Send;
-
-    /// Signs a message using Secp256k1 BIP340 Schnorr signature from the given derivation path.
-    fn secp256k1_sign_message_bip340(
-        &self,
-        derivation_path: Vec<Vec<u8>>,
-        message: &[u8],
-    ) -> impl Future<Output = Result<[u8; 64], BoxError>> + Send;
-
-    /// Verifies a Secp256k1 BIP340 Schnorr signature from the given derivation path.
-    fn secp256k1_verify_bip340(
-        &self,
-        derivation_path: Vec<Vec<u8>>,
-        message: &[u8],
-        signature: &[u8],
-    ) -> impl Future<Output = Result<(), BoxError>> + Send;
-
-    /// Signs a message using Secp256k1 ECDSA from the given derivation path.
-    /// The message will be hashed with SHA-256 before signing.
-    fn secp256k1_sign_message_ecdsa(
-        &self,
-        derivation_path: Vec<Vec<u8>>,
-        message: &[u8],
-    ) -> impl Future<Output = Result<[u8; 64], BoxError>> + Send;
-
-    /// Signs a 32-byte digest using Secp256k1 ECDSA from the given derivation path.
-    fn secp256k1_sign_digest_ecdsa(
-        &self,
-        derivation_path: Vec<Vec<u8>>,
-        message_hash: &[u8],
-    ) -> impl Future<Output = Result<[u8; 64], BoxError>> + Send;
-
-    /// Verifies a Secp256k1 ECDSA signature against a 32-byte digest.
-    /// Use SHA-256 of the message for signatures from `secp256k1_sign_message_ecdsa`.
-    fn secp256k1_verify_ecdsa(
-        &self,
-        derivation_path: Vec<Vec<u8>>,
-        message_hash: &[u8],
-        signature: &[u8],
-    ) -> impl Future<Output = Result<(), BoxError>> + Send;
-
-    /// Returns the compressed SEC1-encoded Secp256k1 public key for the given derivation path.
-    fn secp256k1_public_key(
-        &self,
-        derivation_path: Vec<Vec<u8>>,
-    ) -> impl Future<Output = Result<[u8; 33], BoxError>> + Send;
 }
 
 /// Persistent object storage available to agents and tools.
@@ -361,38 +277,20 @@ pub trait HttpFeatures: Sized {
         headers: Option<http::HeaderMap>,
         body: Option<Vec<u8>>, // default is empty
     ) -> impl Future<Output = Result<reqwest::Response, BoxError>> + Send;
+}
 
-    /// Makes a signed HTTPS request with message authentication.
+/// Storage version returned by [`CacheStoreFeatures`] for versioned writes.
+///
+/// Serializable counterpart of [`object_store::UpdateVersion`] (re-exported as
+/// [`OsVersion`]), so a version can be cached together with its value.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct UpdateVersion {
+    /// Unique identifier of the stored object.
     ///
-    /// # Arguments
-    /// * `url` - Target URL;
-    /// * `method` - HTTP method (GET, POST, etc.);
-    /// * `message_digest` - 32-byte message digest for signing;
-    /// * `headers` - Optional HTTP headers;
-    /// * `body` - Optional request body (default empty).
-    fn https_signed_call(
-        &self,
-        url: &str,
-        method: http::Method,
-        message_digest: [u8; 32],
-        headers: Option<http::HeaderMap>,
-        body: Option<Vec<u8>>,
-    ) -> impl Future<Output = Result<reqwest::Response, BoxError>> + Send;
-
-    /// Makes a signed CBOR-encoded RPC call.
-    ///
-    /// # Arguments
-    /// * `endpoint` - URL endpoint to send the request to;
-    /// * `method` - RPC method name to call;
-    /// * `args` - Arguments to serialize as CBOR and send with the request.
-    fn https_signed_rpc<T>(
-        &self,
-        endpoint: &str,
-        method: &str,
-        args: impl Serialize + Send,
-    ) -> impl Future<Output = Result<T, BoxError>> + Send
-    where
-        T: DeserializeOwned;
+    /// <https://datatracker.ietf.org/doc/html/rfc9110#name-etag>
+    pub e_tag: Option<String>,
+    /// Version indicator of the stored object, when the backend has one.
+    pub version: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -550,14 +448,6 @@ pub trait CacheStoreFeatures: StoreFeatures + CacheFeatures + Send + Sync + 'sta
             Ok(())
         }
     }
-}
-
-/// Prefixes a derivation path with the current context path.
-pub fn derivation_path_with(path: &Path, derivation_path: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
-    let mut dp = Vec::with_capacity(derivation_path.len() + 1);
-    dp.push(path.as_ref().as_bytes().to_vec());
-    dp.extend(derivation_path);
-    dp
 }
 
 #[cfg(test)]
@@ -945,15 +835,5 @@ mod tests {
         assert_send(ctx.cache_store_get::<u32>("key"));
         assert_send(ctx.cache_store_set("key", 1_u32, None));
         assert_send(ctx.cache_store_delete("key"));
-    }
-
-    #[test]
-    fn derivation_path_with_prefixes_current_path() {
-        let path = Path::from("agent/main");
-        let derivation_path = derivation_path_with(&path, vec![b"child".to_vec()]);
-        assert_eq!(
-            derivation_path,
-            vec![b"agent/main".to_vec(), b"child".to_vec()]
-        );
     }
 }

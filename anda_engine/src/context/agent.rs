@@ -14,7 +14,6 @@
 //! - [`AgentContext`]: Core agent operations and tool/agent management;
 //! - [`CompletionFeatures`]: AI model completion capabilities;
 //! - [`StateFeatures`]: Context state management;
-//! - [`KeysFeatures`]: Cryptographic key operations;
 //! - [`StoreFeatures`]: Persistent storage operations;
 //! - [`CacheFeatures`]: Caching mechanisms;
 //! - [`HttpFeatures`]: HTTPs communication features.
@@ -25,11 +24,10 @@
 use anda_core::{
     Agent, AgentContext, AgentInput, AgentOutput, AgentSet, BaseContext, BoxError, CacheExpiry,
     CacheFeatures, CacheStoreFeatures, CancellationToken, CompletionFeatures, CompletionRequest,
-    FunctionDefinition, HttpFeatures, Json, KeysFeatures, ObjectMeta, Path, PutMode, PutResult,
+    FunctionDefinition, HttpFeatures, Json, ObjectMeta, Path, Principal, PutMode, PutResult,
     RequestMeta, Resource, StateFeatures, StoreFeatures, ToolGroup, ToolInput, ToolOutput,
     ToolProvider, ToolProviderSet, ToolSet,
 };
-use candid::Principal;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -661,110 +659,6 @@ impl StateFeatures for AgentCtx {
     }
 }
 
-impl KeysFeatures for AgentCtx {
-    /// Derives a 256-bit AES-GCM key from the given derivation path.
-    async fn a256gcm_key(&self, derivation_path: Vec<Vec<u8>>) -> Result<[u8; 32], BoxError> {
-        self.base.a256gcm_key(derivation_path).await
-    }
-
-    /// Signs a message using Ed25519 signature scheme from the given derivation path.
-    async fn ed25519_sign_message(
-        &self,
-        derivation_path: Vec<Vec<u8>>,
-        message: &[u8],
-    ) -> Result<[u8; 64], BoxError> {
-        self.base
-            .ed25519_sign_message(derivation_path, message)
-            .await
-    }
-
-    /// Verifies an Ed25519 signature from the given derivation path.
-    async fn ed25519_verify(
-        &self,
-        derivation_path: Vec<Vec<u8>>,
-        message: &[u8],
-        signature: &[u8],
-    ) -> Result<(), BoxError> {
-        self.base
-            .ed25519_verify(derivation_path, message, signature)
-            .await
-    }
-
-    /// Gets the public key for Ed25519 from the given derivation path.
-    async fn ed25519_public_key(
-        &self,
-        derivation_path: Vec<Vec<u8>>,
-    ) -> Result<[u8; 32], BoxError> {
-        self.base.ed25519_public_key(derivation_path).await
-    }
-
-    /// Signs a message using Secp256k1 BIP340 Schnorr signature from the given derivation path.
-    async fn secp256k1_sign_message_bip340(
-        &self,
-        derivation_path: Vec<Vec<u8>>,
-        message: &[u8],
-    ) -> Result<[u8; 64], BoxError> {
-        self.base
-            .secp256k1_sign_message_bip340(derivation_path, message)
-            .await
-    }
-
-    /// Verifies a Secp256k1 BIP340 Schnorr signature from the given derivation path.
-    async fn secp256k1_verify_bip340(
-        &self,
-        derivation_path: Vec<Vec<u8>>,
-        message: &[u8],
-        signature: &[u8],
-    ) -> Result<(), BoxError> {
-        self.base
-            .secp256k1_verify_bip340(derivation_path, message, signature)
-            .await
-    }
-
-    /// Signs a message using Secp256k1 ECDSA signature from the given derivation path.
-    /// The message will be hashed with SHA-256 before signing.
-    async fn secp256k1_sign_message_ecdsa(
-        &self,
-        derivation_path: Vec<Vec<u8>>,
-        message: &[u8],
-    ) -> Result<[u8; 64], BoxError> {
-        self.base
-            .secp256k1_sign_message_ecdsa(derivation_path, message)
-            .await
-    }
-
-    /// Signs a message hash using Secp256k1 ECDSA signature from the given derivation path.
-    async fn secp256k1_sign_digest_ecdsa(
-        &self,
-        derivation_path: Vec<Vec<u8>>,
-        message_hash: &[u8],
-    ) -> Result<[u8; 64], BoxError> {
-        self.base
-            .secp256k1_sign_digest_ecdsa(derivation_path, message_hash)
-            .await
-    }
-
-    /// Verifies a Secp256k1 ECDSA signature from the given derivation path.
-    async fn secp256k1_verify_ecdsa(
-        &self,
-        derivation_path: Vec<Vec<u8>>,
-        message_hash: &[u8],
-        signature: &[u8],
-    ) -> Result<(), BoxError> {
-        self.base
-            .secp256k1_verify_ecdsa(derivation_path, message_hash, signature)
-            .await
-    }
-
-    /// Gets the compressed SEC1-encoded public key for Secp256k1 from the given derivation path.
-    async fn secp256k1_public_key(
-        &self,
-        derivation_path: Vec<Vec<u8>>,
-    ) -> Result<[u8; 33], BoxError> {
-        self.base.secp256k1_public_key(derivation_path).await
-    }
-}
-
 impl StoreFeatures for AgentCtx {
     /// Retrieves data from storage at the specified path.
     async fn store_get(&self, path: &Path) -> Result<(bytes::Bytes, ObjectMeta), BoxError> {
@@ -881,45 +775,6 @@ impl HttpFeatures for AgentCtx {
     ) -> Result<reqwest::Response, BoxError> {
         self.base.https_call(url, method, headers, body).await
     }
-
-    /// Makes a signed HTTPs request with message authentication.
-    ///
-    /// # Arguments
-    /// * `url` - Target URL;
-    /// * `method` - HTTP method (GET, POST, etc.);
-    /// * `message_digest` - 32-byte message digest for signing;
-    /// * `headers` - Optional HTTP headers;
-    /// * `body` - Optional request body (default empty).
-    async fn https_signed_call(
-        &self,
-        url: &str,
-        method: http::Method,
-        message_digest: [u8; 32],
-        headers: Option<http::HeaderMap>,
-        body: Option<Vec<u8>>,
-    ) -> Result<reqwest::Response, BoxError> {
-        self.base
-            .https_signed_call(url, method, message_digest, headers, body)
-            .await
-    }
-
-    /// Makes a signed CBOR-encoded RPC call.
-    ///
-    /// # Arguments
-    /// * `endpoint` - URL endpoint to send the request to;
-    /// * `method` - RPC method name to call;
-    /// * `args` - Arguments to serialize as CBOR and send with the request.
-    async fn https_signed_rpc<T>(
-        &self,
-        endpoint: &str,
-        method: &str,
-        args: impl Serialize + Send,
-    ) -> Result<T, BoxError>
-    where
-        T: DeserializeOwned,
-    {
-        self.base.https_signed_rpc(endpoint, method, args).await
-    }
 }
 
 /// Merges one source's capability group into `groups`, keeping only members
@@ -980,13 +835,11 @@ fn merge_visible_group(
 mod tests {
     use anda_core::{
         AgentContext as _, AgentInput, BoxError, CacheFeatures as _, CompletionFeatures as _,
-        HttpFeatures as _, Json, KeysFeatures as _, Path, PutMode, StateFeatures as _,
-        StoreFeatures as _, ToolInput,
+        HttpFeatures as _, Path, Principal, PutMode, StateFeatures as _, StoreFeatures as _,
+        ToolInput,
     };
     use bytes::Bytes;
-    use candid::Principal;
-    use cbor2::from_slice;
-    use ic_cose_types::to_cbor_bytes;
+    use cbor2::{from_slice, to_canonical_vec};
     use serde_json::json;
     use std::sync::Arc;
 
@@ -1006,7 +859,7 @@ mod tests {
                 "flag": true
             }
         });
-        let data = to_cbor_bytes(&json);
+        let data = to_canonical_vec(&json).unwrap();
         let val: serde_json::Value = from_slice(&data[..]).unwrap();
         assert_eq!(json, val);
     }
@@ -1199,60 +1052,10 @@ mod tests {
         assert!(cache_ctx.cache_delete("number").await);
         assert!(!cache_ctx.cache_contains("number"));
 
-        assert!(ctx.a256gcm_key(Vec::new()).await.is_err());
-        assert!(ctx.ed25519_sign_message(Vec::new(), b"msg").await.is_err());
-        assert!(
-            ctx.ed25519_verify(Vec::new(), b"msg", &[0; 64])
-                .await
-                .is_err()
-        );
-        assert!(ctx.ed25519_public_key(Vec::new()).await.is_err());
-        assert!(
-            ctx.secp256k1_sign_message_bip340(Vec::new(), b"msg")
-                .await
-                .is_err()
-        );
-        assert!(
-            ctx.secp256k1_verify_bip340(Vec::new(), b"msg", &[0; 64])
-                .await
-                .is_err()
-        );
-        assert!(
-            ctx.secp256k1_sign_message_ecdsa(Vec::new(), b"msg")
-                .await
-                .is_err()
-        );
-        assert!(
-            ctx.secp256k1_sign_digest_ecdsa(Vec::new(), &[0; 32])
-                .await
-                .is_err()
-        );
-        assert!(
-            ctx.secp256k1_verify_ecdsa(Vec::new(), &[0; 32], &[0; 64])
-                .await
-                .is_err()
-        );
-        assert!(ctx.secp256k1_public_key(Vec::new()).await.is_err());
-
-        assert!(
-            ctx.https_call("https://example.test", http::Method::GET, None, None)
-                .await
-                .is_err()
-        );
-        assert!(
-            ctx.https_signed_call(
-                "https://example.test",
-                http::Method::POST,
-                [0; 32],
-                None,
-                Some(Vec::new()),
-            )
+        let err = ctx
+            .https_call("http://example.test", http::Method::GET, None, None)
             .await
-            .is_err()
-        );
-        let rpc: Result<Json, BoxError> = ctx
-            .https_signed_rpc("https://example.test", "method", &())
-            .await;
-        assert!(rpc.is_err());
+            .unwrap_err();
+        assert!(err.to_string().contains("scheme must be https"));
     }
 }

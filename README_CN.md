@@ -26,7 +26,7 @@ Anda 是一个用于构建 AI 智能体的 Rust 框架，可以把模型、工�
    `CompletionRunner` 负责迭代模型回合、执行 tool calls、调用 agents、累计 usage、汇总 artifacts、处理 steering/follow-up messages、cancellation，以及长会话的紧凑 continuation handoff；模型也可以在任务边界用自己写的 handoff 主动压缩上下文。 Subagents 支持根任务隔离、按轮完成事件、有界消息和共享预算，并可显式启用空闲快照恢复与上下文交接。参见 [subagent 生命周期](./docs/subagents.md)。
 
 4. **隔离的执行上下文**
-   `BaseCtx` 和 `AgentCtx` 为每个 agent 或 tool 提供隔离 state、cache、object storage、HTTP 调用、signed calls、cancellation 和 child contexts。
+   `BaseCtx` 和 `AgentCtx` 为每个 agent 或 tool 提供隔离 state、cache、object storage、HTTP 调用、cancellation 和 child contexts。
 
 5. **可扩展的记忆与技能**
    可选 extensions 提供 conversation storage、基于 KIP 的 memory tools、filesystem、shell、fetch、notes、todos，以及文件驱动的 skills。编码 agent 可选用 shell/session/patch 工具组合，支持有界输出、进程监管和可选的 macOS/Linux 进程沙箱；受限文件 agent 可以只注册文件工具，不开放 shell。文件驱动的 skills 支持有界目录、稳定身份、包内资源分页读取、显式使用策略和由宿主执行的依赖预检。
@@ -50,8 +50,7 @@ anda/
 ├── anda_cli/              # 与 Anda 引擎服务交互的命令行工具
 ├── anda_core/             # 核心 traits、类型和运行时契约
 ├── anda_engine/           # 智能体运行时、编排、上下文、模型和扩展
-├── anda_engine_server/    # 支持一个或多个 Anda 引擎的 HTTP 服务
-└── anda_web3_client/      # 非 TEE 环境下的 Web3 客户端
+└── anda_engine_server/    # 支持一个或多个 Anda 引擎的 HTTP 服务
 ```
 
 ### 如何使用和参与贡献

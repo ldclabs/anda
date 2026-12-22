@@ -26,7 +26,7 @@ Anda は、モデル、ツール、メモリ、ほかのエージェントを 1 
    `CompletionRunner` は、モデルターンの反復、tool calls、agent calls、usage 集計、artifacts、steering messages、follow-up messages、cancellation、長時間セッション向けのコンパクトな continuation handoff を処理します。 Subagents はルートタスクごとの分離、ターン完了イベント、上限付きメッセージと共有予算に対応し、アイドル時の復元と明示的なコンテキスト継承も任意で利用できます。[ライフサイクル](./docs/subagents.md)を参照してください。
 
 4. **分離された実行コンテキスト**
-   `BaseCtx` と `AgentCtx` は、各 agent または tool に対して、分離された state、cache、object storage、HTTP calls、signed calls、cancellation、child contexts を提供します。
+   `BaseCtx` と `AgentCtx` は、各 agent または tool に対して、分離された state、cache、object storage、HTTP calls、cancellation、child contexts を提供します。
 
 5. **拡張可能なメモリとスキル**
    オプションの extensions は、conversation storage、KIP ベースの memory tools、filesystem、shell、fetch、notes、todos、ファイルベースの skills を提供します。コーディング agent は、出力制限、プロセス管理、任意の macOS/Linux プロセスサンドボックスに対応する shell/session/patch ツールセットを選択できます。ファイル操作に限定する agent は shell を登録せずに利用できます。ファイルベースの skills は、上限付きカタログ、安定した ID、パッケージ内リソースのページ読み取り、明示的な使用ポリシー、ホスト側の依存関係チェックに対応します。
@@ -50,8 +50,7 @@ anda/
 ├── anda_cli/              # Anda エンジンサーバーのコマンドラインインターフェース
 ├── anda_core/             # コア traits、型、ランタイム契約
 ├── anda_engine/           # エージェントランタイム、オーケストレーション、コンテキスト、モデル、拡張
-├── anda_engine_server/    # 1 つ以上の Anda エンジンを提供する HTTP サーバー
-└── anda_web3_client/      # 非 TEE 環境向け Web3 クライアント
+└── anda_engine_server/    # 1 つ以上の Anda エンジンを提供する HTTP サーバー
 ```
 
 ### 使用方法と貢献方法

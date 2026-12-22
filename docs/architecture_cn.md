@@ -1,17 +1,17 @@
 # Anda Engine 架构
 
-本文基于当前 `anda_engine` 源码描述运行时架构，替换旧文档中把 ICP、TEE、IC-TEE 作为必需主路径的部署叙述。
+本文基于当前 `anda_engine` 源码描述运行时架构。
 
-当前引擎的实际核心是 `Engine` 运行时：校验调用者、创建隔离上下文、调度 agents 和 tools、路由模型请求、处理模型返回的 tool calls，并把需要暴露的函数发布给调用方。Web3、TEE、ICP、IC-COSE 这类能力只是可替换的后端集成，不是理解或运行 engine 的前置条件。
+当前引擎的实际核心是 `Engine` 运行时：校验调用者、创建隔离上下文、调度 agents 和 tools、路由模型请求、处理模型返回的 tool calls，并把需要暴露的函数发布给调用方。
 
 预览提示：建议使用 [markdown-viewer/markdown-viewer-extension](https://github.com/markdown-viewer/markdown-viewer-extension) 预览本文档，以正确渲染内嵌 HTML 架构图和 PlantUML 时序图。
 
 源码索引：
 
-- [`engine.rs`](../anda_engine/src/engine.rs)：顶层 `Engine`、`EngineBuilder`、导出 API、管理策略、hooks、challenge 签名。
+- [`engine.rs`](../anda_engine/src/engine.rs)：顶层 `Engine`、`EngineBuilder`、导出 API、管理策略、hooks。
 - [`context/agent.rs`](../anda_engine/src/context/agent.rs)：`AgentCtx`、本地与 subagent 路由。
 - [`context/runner.rs`](../anda_engine/src/context/runner.rs)：`CompletionRunner`、`CompletionStream`、输入队列与压缩。
-- [`context/base.rs`](../anda_engine/src/context/base.rs)：`BaseCtx`、隔离 state、cache、store、keys、HTTP、signed RPC、cancellation。
+- [`context/base.rs`](../anda_engine/src/context/base.rs)：`BaseCtx`、隔离 state、cache、store、HTTP、cancellation。
 - [`context/tool.rs`](../anda_engine/src/context/tool.rs)：内置发现与代理助手：`tools_groups`、`tools_search`、`tools_select` 以及显式按名启用的 `tools_call`。
 - [`model.rs`](../anda_engine/src/model.rs)：`Models` 标签路由、provider adapters、重试和 streaming 解析。
 - [`subagent.rs`](../anda_engine/src/subagent.rs)：可复用 subagents、后台 sessions、compaction 和 handoff。
@@ -58,8 +58,8 @@
 <div class="anda-panel-title">入口</div>
 <div class="anda-side-list">
 <div class="anda-side-item"><strong>宿主应用</strong><br>CLI、HTTP server、bot runtime，或嵌入式 Rust 应用调用 engine API。</div>
-<div class="anda-side-item"><strong>公开 API</strong><br><span class="anda-pill">agent_run</span><span class="anda-pill">tool_call</span><span class="anda-pill">information</span><span class="anda-pill">challenge</span></div>
-<div class="anda-side-item"><strong>远程调用方</strong><br>客户端可以发现导出的函数，并通过 signed RPC 调用。</div>
+<div class="anda-side-item"><strong>公开 API</strong><br><span class="anda-pill">agent_run</span><span class="anda-pill">tool_call</span><span class="anda-pill">information</span></div>
+<div class="anda-side-item"><strong>远程调用方</strong><br>客户端可以发现导出的函数，并通过经过认证的 RPC 调用。</div>
 </div>
 </div>
 <div class="anda-main">
@@ -100,7 +100,7 @@
 <div class="anda-grid three">
 <div class="anda-box"><strong>Scoped state</strong><small>caller、request meta、elapsed time、typed state extensions、depth-limited children。</small></div>
 <div class="anda-box"><strong>Store and cache</strong><small>基于 context path 的命名空间隔离 agent/tool 数据。</small></div>
-<div class="anda-box"><strong>External calls</strong><small>HTTP、signed RPC、key derivation/signing 通过配置的 Web3SDK 提供。</small></div>
+<div class="anda-box"><strong>External calls</strong><small>通过 engine 配置的 HTTP client 发出 HTTPS 请求。</small></div>
 </div>
 </div>
 <div class="anda-layer model">
@@ -116,7 +116,7 @@
 <div class="anda-grid three">
 <div class="anda-box"><strong>内置工具</strong><small>fetch、filesystem、shell、note、skill、todo、memory tools 和其他工具一样注册。</small></div>
 <div class="anda-box"><strong>Memory</strong><small>Conversation/resource records 存在 AndaDB；KIP commands 由 Cognitive Nexus 支撑。</small></div>
-<div class="anda-box"><strong>ObjectStore</strong><small>默认 in-memory；也可以替换为 local、cloud、IC-COSE-compatible backends。</small></div>
+<div class="anda-box"><strong>ObjectStore</strong><small>默认 in-memory；也可以替换为 local 或 cloud backends。</small></div>
 </div>
 </div>
 </div>
@@ -124,13 +124,12 @@
 <div class="anda-panel-title">外部能力</div>
 <div class="anda-side-list">
 <div class="anda-side-item"><strong>Model providers</strong><br>Completion APIs 只通过已注册 model adapters 访问。</div>
-<div class="anda-side-item"><strong>Web3SDK</strong><br>可以是 TEE client、Web3 client，或 not-implemented placeholder。</div>
-<div class="anda-side-item"><strong>HTTP resources</strong><br>Fetch 和其他出站调用使用 context HTTP/signed-RPC traits。</div>
+<div class="anda-side-item"><strong>HTTP resources</strong><br>Fetch 和其他出站调用使用 context 的 `HttpFeatures` trait。</div>
 <div class="anda-side-item"><strong>Databases</strong><br>只有注册 memory tools 时才会用到 AndaDB 和 Cognitive Nexus。</div>
 </div>
 </div>
 </div>
-<div class="anda-note">关键点：engine 调度 agents 并不依赖 blockchain、TEE 或特定 storage backend。这些都只是 `Web3SDK`、`Store`、model providers、memory extensions 后面的可替换集成。</div>
+<div class="anda-note">关键点：engine 调度 agents 并不依赖特定 storage backend 或 model provider。这些都只是 `Store`、model providers、memory extensions 后面的可替换集成。</div>
 </div>
 
 ## 请求时序
@@ -215,7 +214,7 @@ Host --> Caller : response
 ## 组件说明
 
 - `Engine` 是公开运行时边界。它对非 manager 调用者执行 exported agent/tool lists 检查，并自动导出 default agent。
-- `EngineBuilder` 默认使用 in-memory store、not-implemented Web3 client、无外部模型，并注册 discovery/subagent control agents。
+- `EngineBuilder` 默认使用 in-memory store、匿名 engine principal、仅限 HTTPS 的出站 client、无外部模型，并注册 discovery/subagent control agents。
 - `AgentCtx` 是主要调度面。它暴露本地 tools、动态 tool providers、本地 agents 和 subagents。
 - `CompletionRunner` 是迭代式执行器。模型回合可以返回 tool calls；runner 执行它们，再把 tool outputs 回灌到下一轮模型请求。runner 默认启用单次模型侧工具输出字节护栏（`set_max_tool_output_bytes`，默认 128 KiB，采用头尾保留截断且保留内联媒体与宿主完整 `ToolCall.result`），并支持可选的陈旧大工具输出微压缩（`set_stale_tool_output_pruning`），在触发完整 handoff 之前按 Provider 原生格式原地折叠早期超大工具结果。长任务 runner 可以把过长的历史压缩为 continuation handoff，并从摘要继续：待处理的 tool outputs 随历史一起被摘要；待处理的请求输入、排队的 follow-up/steering 以及 implicit context 则移交给替换 runner。压缩摘要验证成功后才提交状态，失败时原 runner 仍可重试；stream 在正常终态提交前处理等待期间追加的输入，某一步失败后即结束。
 - `tools_groups`、`tools_search`、`tools_select` 和 `tools_call` 是注册在 `AgentSet` 中的内置助手（受统一保留名保护，防止被自定义工具或动态 provider 遮蔽）。`tools_groups` 返回当前可见 capability bundles 的紧凑目录并支持多词过滤；`tools_search` 结合描述长度归一化、参数名与分组元数据提升排序精度，并支持 `*` 分页与精简目录摘要；`tools_select` 可按组或精确名称展开 schemas，并在名称未命中时返回 `not_found` 与 `did_you_mean`；`tools_call` 不出现在通配列表（`names == None`）中，仅在显式按名请求时提供。在不支持原生会话中途激活 `tool_additions` 的模型上，`tools_call` 让已发现的 callable 无需修改 `CompletionRequest::tools` 即可被调用，从而避免发现流程破坏前缀缓存（支持原生 `tool_additions` 的模型在自动模式下仍优先走原生激活）。运行时由 `CallableDispatch` 在执行前原地解包 `tools_call`，同时校验 `tools_call` 与目标双重权限、按序预留资源、保留多模态 `ToolPresentation` 输出与 typed hooks，脱离 runner 的直接调用则 fail-closed；直调与代理调用在名称拼写错误或参数错误时均会提供相近名称建议或有界目标 schema 以支持单轮自愈。输出口径上，`AgentOutput.tool_calls` 与 `chat_history` 保留外层名 `tools_call`（宿主可用 `ToolsCallArgs::from_tool_call` 解包），`AgentOutput.tools_usage` 归因到真实目标名。经 `tools_call` 调用会失去目标参数的 Provider 侧 `strict` 约束解码，引擎通过顶层轻量预校验与错误附带有界目标 schema（以及相近名称提示）降低重试成本并缓解 `handoff` 后 schema 丢失。
@@ -224,4 +223,5 @@ Host --> Caller : response
 - 对话历史有两套视图，这个区分是有约束意义的。`chat_history`（由 `ContentPart` 组成的 `Vec<Message>`）是 provider-neutral 的视图，用于持久化并跨越 RPC 边界。`raw_history`（`Vec<Json>`）原样保存 provider 自己的消息 JSON，存在的目的就是让每轮的不透明中间态 —— Anthropic 的 `thinking.signature`、Gemini 的 `thoughtSignature` —— 在一轮推理内不丢失，而不必把它们建模进 `ContentPart`。每轮 runner 把响应的 `raw_history` 追加到请求的 `raw_history` 并清空 `chat_history`；所有 adapter 都先发送 `raw_history`，再发送由 `chat_history` 转换出来的消息。engine 在 RPC 边界清空它，因此它的作用域仅限进程内的一轮推理。恢复的对话只能从 `chat_history` 重放，按设计就没有 provider 中间态 —— adapter 必须容忍这一点，而不是发出 provider 会拒绝的块。设置了 `set_transient_inline_data(true)` 的 runner 把内联附件字节限定在当前任务内：它们不会进入 `chat_history`；runner 进入空闲或任务被停止时，`CompletionFeaturesDyn::prune_inline_media` 会把 `raw_history` 中的它们替换为一段文字说明。
 - `SubAgentManager` 把持久化或临时 `SubAgent` 定义转成可调用的 `SA_<name>` agents。长任务 session 按 caller principal 和 session ID 隔离，通过使用一致 task ID 的 hooks 推送 progress 和 final output；stop/cancel 控制消息可以中断等待中的工作。
 - Memory 是 extension 层。Conversation/resource 存储使用 AndaDB collections，长期知识操作作为 KIP tools 暴露，并由 Cognitive Nexus 支撑。
-- Web3、TEE、ICP、IC-COSE 等集成只是 `Web3SDK`、`HttpFeatures`、`KeysFeatures`、`CanisterCaller` 或 `ObjectStore` 后面的实现选择，不是 engine 本身的必需架构层。
+- Agent 和 tool context 的出站 HTTP 请求走 `HttpFeatures::https_call`；model providers 和 MCP sessions 使用各自的 client。Engine 先校验每个 URL（除非设置 `with_allow_http`，否则只接受 HTTPS；不接受内嵌 userinfo），再交给 `EngineBuilder::with_http_client` 设置的 client。
+- `anda_engine_server` 只接受 bearer CWT 作为凭证，令牌须能用受信的 Ed25519 公钥验签，`sub` claim 即 caller principal。

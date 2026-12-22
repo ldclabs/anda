@@ -1,6 +1,6 @@
 # Anda Engine Architecture
 
-This document describes the current `anda_engine` runtime architecture from the source code. It replaces the older deployment-first narrative that treated ICP, TEE, and IC-TEE as mandatory runtime blocks.
+This document describes the current `anda_engine` runtime architecture from the source code.
 
 In the current engine, those integrations are optional backing capabilities. The practical center of the system is the `Engine` runtime: it validates callers, creates scoped contexts, dispatches agents and tools, routes model calls, handles tool-call loops, and exposes selected functions to callers.
 
@@ -8,12 +8,12 @@ Preview note: use [markdown-viewer/markdown-viewer-extension](https://github.com
 
 Source map:
 
-- [`engine.rs`](../anda_engine/src/engine.rs): top-level `Engine`, `EngineBuilder`, exported APIs, management checks, hooks, challenge signing.
+- [`engine.rs`](../anda_engine/src/engine.rs): top-level `Engine`, `EngineBuilder`, exported APIs, management checks, hooks.
 - [`context/agent.rs`](../anda_engine/src/context/agent.rs): `AgentCtx`, local and subagent routing.
 - [`context/dispatch.rs`](../anda_engine/src/context/dispatch.rs) shares a runner round's allowlist, discovery state and resources with host-composed calls.
 - [`context/runner.rs`](../anda_engine/src/context/runner.rs): `CompletionRunner`, `CompletionStream`, queued input and compaction.
 - [`context/compaction.rs`](../anda_engine/src/context/compaction.rs): agent-initiated compaction: `SelfCompaction`, the intrinsic `compact_context` call, admission and context-usage notes.
-- [`context/base.rs`](../anda_engine/src/context/base.rs): `BaseCtx`, scoped state, cache, store, keys, HTTP, signed RPC, cancellation.
+- [`context/base.rs`](../anda_engine/src/context/base.rs): `BaseCtx`, scoped state, cache, store, HTTP, cancellation.
 - [`context/tool.rs`](../anda_engine/src/context/tool.rs): built-in discovery and proxy helpers: `tools_groups`, `tools_search`, `tools_select`, and opt-in `tools_call`.
 - [`model.rs`](../anda_engine/src/model.rs): `Models` label router, provider adapters, retry and streaming helpers.
 - [`subagent.rs`](../anda_engine/src/subagent.rs): reusable subagents, background sessions, compaction and handoff.
@@ -69,8 +69,8 @@ See [notes and tasks](note-todo.md).
 <div class="anda-panel-title">Entrypoints</div>
 <div class="anda-side-list">
 <div class="anda-side-item"><strong>Host apps</strong><br>CLI, HTTP server, bot runtime, or embedded Rust application call the engine API.</div>
-<div class="anda-side-item"><strong>Public API</strong><br><span class="anda-pill">agent_run</span><span class="anda-pill">tool_call</span><span class="anda-pill">information</span><span class="anda-pill">challenge</span></div>
-<div class="anda-side-item"><strong>Remote callers</strong><br>Clients can discover exported functions and call them through signed RPC.</div>
+<div class="anda-side-item"><strong>Public API</strong><br><span class="anda-pill">agent_run</span><span class="anda-pill">tool_call</span><span class="anda-pill">information</span></div>
+<div class="anda-side-item"><strong>Remote callers</strong><br>Clients can discover exported functions and call them through authenticated RPC.</div>
 </div>
 </div>
 <div class="anda-main">
@@ -111,7 +111,7 @@ See [notes and tasks](note-todo.md).
 <div class="anda-grid three">
 <div class="anda-box"><strong>Scoped state</strong><small>Caller, request meta, elapsed time, typed state extensions, and depth-limited children.</small></div>
 <div class="anda-box"><strong>Store and cache</strong><small>Context-path namespaces isolate agent and tool data in object store and cache.</small></div>
-<div class="anda-box"><strong>External calls</strong><small>HTTP, signed RPC, and key derivation/signing through a configured Web3SDK.</small></div>
+<div class="anda-box"><strong>External calls</strong><small>HTTPS through the engine's configured HTTP client.</small></div>
 </div>
 </div>
 <div class="anda-layer model">
@@ -127,7 +127,7 @@ See [notes and tasks](note-todo.md).
 <div class="anda-grid three">
 <div class="anda-box"><strong>Built-in tools</strong><small>fetch, filesystem, shell, note, skill, todo, and memory tools register like any other tool.</small></div>
 <div class="anda-box"><strong>Memory</strong><small>Conversation/resource records in AndaDB; KIP commands backed by Cognitive Nexus.</small></div>
-<div class="anda-box"><strong>ObjectStore</strong><small>In-memory by default; local, cloud, or IC-COSE-compatible backends can be supplied.</small></div>
+<div class="anda-box"><strong>ObjectStore</strong><small>In-memory by default; local or cloud backends can be supplied.</small></div>
 </div>
 </div>
 </div>
@@ -135,13 +135,12 @@ See [notes and tasks](note-todo.md).
 <div class="anda-panel-title">External Capabilities</div>
 <div class="anda-side-list">
 <div class="anda-side-item"><strong>Model providers</strong><br>Completion APIs are reached only through registered model adapters.</div>
-<div class="anda-side-item"><strong>Web3SDK</strong><br>Can be a TEE client, a Web3 client, or a not-implemented placeholder.</div>
-<div class="anda-side-item"><strong>HTTP resources</strong><br>Fetch and other outbound calls use the context HTTP/signed-RPC traits.</div>
+<div class="anda-side-item"><strong>HTTP resources</strong><br>Fetch and other outbound calls use the context `HttpFeatures` trait.</div>
 <div class="anda-side-item"><strong>Databases</strong><br>AndaDB and Cognitive Nexus are used when memory tools are registered.</div>
 </div>
 </div>
 </div>
-<div class="anda-note">Key point: the engine does not require a blockchain, TEE, or specific storage backend to schedule agents. Those are replaceable integrations behind `Web3SDK`, `Store`, model providers, or memory extensions.</div>
+<div class="anda-note">Key point: the engine does not require a specific storage backend or model provider to schedule agents. Those are replaceable integrations behind `Store`, model providers, or memory extensions.</div>
 </div>
 
 ## Request Sequence
@@ -227,7 +226,7 @@ Host --> Caller : response
 
 - `Engine` is the public runtime boundary. It enforces exported agent/tool lists for non-manager callers and always exports the default agent.
 - `anda_engine_server` validates registry keys against engine identities, authenticates RPC bodies, and releases encoded parameters before awaiting execution. Discovery negotiates JSON/CBOR through `Accept`; caller-bearing responses are not cached. Public engine cards include current exported tool definitions. See the [HTTP and authentication contracts](../anda_engine_server/README.md#http-contract).
-- `EngineBuilder` starts with in-memory storage, no implemented Web3 client, no external model, and built-in discovery/subagent control agents.
+- `EngineBuilder` starts with in-memory storage, an anonymous engine principal, an HTTPS-only outbound client, no external model, and built-in discovery/subagent control agents.
 - `AgentCtx` is the main scheduling surface. It exposes local tools, dynamic tool providers, local agents, and subagents.
 - `CompletionRunner` is iterative. A model turn can return tool calls; the runner executes them and feeds tool outputs into the next model turn. A configurable per-tool output guard (`set_max_tool_output_bytes`, default 128 KiB) bounds oversized model-facing tool text while preserving inline media and full host `ToolCall.result` payloads, and opt-in stale tool output micro-compaction (`set_stale_tool_output_pruning`) folds old, large tool outputs in `req.raw_history` and `req.chat_history` into compact placeholders across all built-in provider wire formats before a full handoff is needed. Long-running runners can compact oversized history into a continuation handoff and resume from that summary. Pending tool outputs are summarized with the history; pending request input, queued follow-up/steering, and the implicit context move to the replacement runner instead. A summary is committed only after validation, so failure leaves the original runner available for retry. When the compaction interrupted work the model had not finished (tool outputs folded into the summary) and nothing else is queued, the replacement runner resumes with `COMPACTION_CONTINUE_PROMPT`. Streams deliver queued input before committing normal completion and end after a failed step.
 - Agent-initiated compaction (`set_self_compaction`) splits the decision from the mechanism. The model decides: from usage notes the runner adds once usage passes `notice_percent`, and from what the latest request still needs, it calls the runner-intrinsic `compact_context` with a handoff it writes itself. The runner admits it: only as the sole call of its response and above `min_percent`; otherwise the reason goes back as a tool error. The host executes it: an admitted request makes `needs_compaction_with` true, and `handoff` uses the model's text instead of a summary turn, re-delivering the latest user input verbatim when the model compacted before acting on it. The call is intercepted rather than registered as a `Tool`, because tools see only `BaseCtx`, whose state nested runners share. The usage note is a trailing request-history message, so it reaches the raw history but never the neutral `chat_history`. The forced 80% threshold and host overflow recovery remain the backstop.
@@ -239,8 +238,8 @@ Host --> Caller : response
 - Completion adapters reject unfinished streams before returning an `AgentOutput` to the runner. The shared request retry policy handles these failures. Gemini preserves signed Part boundaries in native history while joining adjacent text fragments in the neutral view. OpenAI and Anthropic assign paired IDs to ID-less neutral tool histories before conversion, leaving existing IDs and native history unchanged. Provider parameter and schema checks happen before sending the request; see the [adapter behavior](../anda_engine/README.md#models).
 - `SubAgentManager` turns persisted or temporary `SubAgent` definitions into callable `SA_<name>` agents. Long-running subagent sessions are keyed by caller principal, host-created root scope, and session ID. Runtime identities retain root/parent ownership; per-turn completion events are separate from session closure. Root-scoped admission and budgets are shared through context state. Optional idle checkpoints restore neutral history under current host capabilities; audit recording remains separate. See [subagent lifecycle](subagents.md). They use hooks with consistent task IDs to push progress and final output; priority stop/cancel controls interrupt pending work.
 - Memory is an extension layer. Conversation/resource storage uses AndaDB collections, and persistent knowledge operations are exposed as KIP tools backed by Cognitive Nexus.
-- Web3, TEE, ICP, and IC-COSE integrations are implementation choices behind `Web3SDK`, `HttpFeatures`, `KeysFeatures`, `CanisterCaller`, or `ObjectStore`. They are not mandatory architecture layers for the engine itself.
-- `anda_web3_client` supplies optional `client` and `tee` backends. The generic client needs an explicit identity or root secret; identity-only clients cannot derive keys. Its default IC agent verifies queries, and an injected agent must share the client principal. Both backends use `anda_core::cbor_rpc` for bounded signed-RPC responses while retaining their own signing mechanisms. See the [client configuration](../anda_web3_client/README.md#configuration).
+- `HttpFeatures::https_call` is the outbound HTTP path of agent and tool contexts; model providers and MCP sessions use their own clients. The engine checks each URL (HTTPS unless `with_allow_http` is set, no embedded userinfo) before handing it to the client set with `EngineBuilder::with_http_client`.
+- `anda_engine_server` authenticates callers with bearer CWTs signed by trusted Ed25519 keys, its only supported credential; the `sub` claim becomes the caller principal. See the [authentication contract](../anda_engine_server/README.md#authentication-contract).
 
 
 ## Workspace execution and editing

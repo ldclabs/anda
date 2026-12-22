@@ -1,24 +1,32 @@
 //! Command-line client for interacting with Anda engine servers.
 //!
-//! The binary can generate random material, make anonymous or signed RPC calls, run agents,
-//! and call tools against an `anda_engine_server` endpoint.
+//! The binary can generate random material, make anonymous or authenticated RPC calls, run
+//! agents, and call tools against an `anda_engine_server` endpoint.
 
-use anda_core::{AgentInput, AgentOutput, BoxError, ToolInput, ToolOutput};
-use anda_web3_client::client::{Client as Web3Client, load_identity};
+use anda_core::{
+    AgentInput, AgentOutput, BoxError, RPCRequestRef, ToolInput, ToolOutput, cbor_rpc,
+    check_http_url,
+};
 use base64::{Engine, prelude::BASE64_URL_SAFE};
-use cbor2::Value;
+use cbor2::{Value, from_slice, to_canonical_vec};
 use clap::{Parser, Subcommand};
-use ic_cose_types::cose::ed25519::{SigningKey, VerifyingKey};
+use ed25519_dalek::SigningKey;
 use rand::Rng;
-use std::sync::Arc;
+use reqwest::header;
+use serde::{Serialize, de::DeserializeOwned};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+mod identity;
+
+use identity::Identity;
 
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
 struct Cli {
-    #[clap(long, default_value = "https://icp-api.io")]
-    host: String,
-
-    /// Path to ICP identity pem file or 32 bytes identity secret in hex.
+    /// Ed25519 identity: a PKCS#8 PEM file path or a 32-byte secret in hex.
+    ///
+    /// Requests are authenticated with a short-lived token signed by this key, so
+    /// the server must trust its public key.
     #[arg(
         long,
         global = true,
@@ -30,7 +38,7 @@ struct Cli {
 
     /// Allow plain `http://` endpoints on non-loopback hosts.
     ///
-    /// Plain HTTP exposes the payload and any signed envelope to the network.
+    /// Plain HTTP exposes the payload and any bearer token to the network.
     /// Loopback endpoints are allowed by default for local development.
     #[arg(long, global = true)]
     allow_http: bool,
@@ -40,16 +48,64 @@ struct Cli {
 }
 
 impl Cli {
-    async fn rpc_client(&self, endpoint: &str) -> Result<Web3Client, BoxError> {
-        let identity = load_identity(&self.id)?;
-        let client = Web3Client::builder()
-            .with_ic_host(&self.host)
-            .with_identity(Arc::from(identity))
-            .with_allow_http(allow_http_for(endpoint, self.allow_http))
-            .build()
-            .await?;
-        println!("principal: {}", client.get_principal());
+    fn rpc_client(&self, endpoint: &str) -> Result<RpcClient, BoxError> {
+        let identity = Identity::load(&self.id)?;
+        let client = RpcClient::new(identity, allow_http_for(endpoint, self.allow_http))?;
+        println!("principal: {}", client.identity.principal());
         Ok(client)
+    }
+}
+
+/// CBOR RPC client that authenticates with the caller's identity.
+struct RpcClient {
+    http: reqwest::Client,
+    identity: Identity,
+    allow_http: bool,
+}
+
+impl RpcClient {
+    fn new(identity: Identity, allow_http: bool) -> Result<Self, BoxError> {
+        let http = reqwest::Client::builder()
+            .use_rustls_tls()
+            .https_only(!allow_http)
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(120))
+            .gzip(true)
+            .user_agent(concat!(
+                env!("CARGO_PKG_NAME"),
+                "/",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .build()?;
+        Ok(Self {
+            http,
+            identity,
+            allow_http,
+        })
+    }
+
+    async fn rpc<T: DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        method: &str,
+        args: &impl Serialize,
+    ) -> Result<T, BoxError> {
+        let url = check_http_url(endpoint, self.allow_http)?;
+        let body = to_canonical_vec(&RPCRequestRef {
+            method,
+            params: &to_canonical_vec(args)?.into(),
+        })?;
+
+        let mut headers = header::HeaderMap::new();
+        let now_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        if let Some(token) = self.identity.bearer_token(now_secs)? {
+            let mut value = header::HeaderValue::try_from(format!("Bearer {token}"))?;
+            value.set_sensitive(true);
+            headers.insert(header::AUTHORIZATION, value);
+        }
+
+        let res = cbor_rpc(&self.http, url.as_str(), method, Some(headers), body).await?;
+        Ok(from_slice(&res)?)
     }
 }
 
@@ -57,7 +113,7 @@ impl Cli {
 ///
 /// Defaults to loopback-only: the built-in endpoint default is `http://127.0.0.1:8042`, so
 /// local use needs no flag, while a remote `http://` target requires opting in explicitly
-/// rather than silently transmitting a signed envelope in the clear.
+/// rather than silently transmitting a bearer token in the clear.
 fn allow_http_for(endpoint: &str, forced: bool) -> bool {
     if forced {
         return true;
@@ -178,7 +234,7 @@ fn format_bytes(bytes: &[u8], format: &str) -> String {
 
 fn format_ed25519_key_pair(bytes: [u8; 32], format: &str) -> (String, String) {
     let signing_key = SigningKey::from_bytes(&bytes);
-    let verifying_key = VerifyingKey::from(&signing_key);
+    let verifying_key = signing_key.verifying_key();
     match format {
         "hex" => (hex::encode(bytes), hex::encode(verifying_key.to_bytes())),
         _ => (
@@ -218,10 +274,10 @@ async fn main() -> Result<(), BoxError> {
             method,
             data,
         }) => {
-            let web3 = cli.rpc_client(endpoint).await?;
+            let client = cli.rpc_client(endpoint)?;
             let args = normalize_rpc_data(data)?;
 
-            let res: Value = web3.rpc(endpoint, method, &args).await?;
+            let res: Value = client.rpc(endpoint, method, &args).await?;
             println!("{:?}", res);
         }
 
@@ -230,9 +286,9 @@ async fn main() -> Result<(), BoxError> {
             name,
             prompt,
         }) => {
-            let web3 = cli.rpc_client(endpoint).await?;
+            let client = cli.rpc_client(endpoint)?;
 
-            let res: AgentOutput = web3
+            let res: AgentOutput = client
                 .rpc(endpoint, "agent_run", &(&agent_input(name, prompt),))
                 .await?;
             println!("{:?}", res);
@@ -243,16 +299,20 @@ async fn main() -> Result<(), BoxError> {
             name,
             args,
         }) => {
-            let web3 = cli.rpc_client(endpoint).await?;
+            let client = cli.rpc_client(endpoint)?;
             let input = tool_input(name, args)?;
 
             let res: ToolOutput<serde_json::Value> =
-                web3.rpc(endpoint, "tool_call", &(&input,)).await?;
+                client.rpc(endpoint, "tool_call", &(&input,)).await?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
 
         None => {
-            println!("principal: {}", load_identity(&cli.id)?.sender()?);
+            let identity = Identity::load(&cli.id)?;
+            println!("principal: {}", identity.principal());
+            if let Some(public_key) = identity.public_key() {
+                println!("public key: {}", hex::encode(public_key.to_bytes()));
+            }
             println!("no command");
         }
     }
@@ -270,7 +330,6 @@ mod tests {
         Cli::command().debug_assert();
 
         let cli = Cli::parse_from(["anda"]);
-        assert_eq!(cli.host, "https://icp-api.io");
         assert_eq!(cli.id, "Anonymous");
         assert!(cli.command.is_none());
 
@@ -290,8 +349,6 @@ mod tests {
 
         let cli = Cli::parse_from([
             "anda",
-            "--host",
-            "http://localhost",
             "--id",
             "Anonymous",
             "rpc",
@@ -302,7 +359,6 @@ mod tests {
             "--data",
             "{\"ok\":true}",
         ]);
-        assert_eq!(cli.host, "http://localhost");
         match cli.command.unwrap() {
             Commands::Rpc {
                 endpoint,
@@ -392,9 +448,9 @@ mod tests {
 
     #[test]
     fn plain_http_is_allowed_only_for_loopback_or_an_explicit_opt_in() {
-        // Requests are signed with the user's identity, so plain HTTP to a remote host
-        // exposes a replayable authorization envelope. Local development still works
-        // unflagged because the built-in endpoint defaults are loopback.
+        // Requests carry a token signed by the user's identity, so plain HTTP to a remote
+        // host exposes a replayable credential. Local development still works unflagged
+        // because the built-in endpoint defaults are loopback.
         for endpoint in [
             "http://127.0.0.1:8042/default",
             "HTTP://localhost:8042/default",

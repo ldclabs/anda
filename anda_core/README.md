@@ -16,17 +16,17 @@ Full API documentation is available on [docs.rs][docs].
 
 ```toml
 [dependencies]
-anda_core = "0.18"
+anda_core = "0.19"
 ```
 
 ## What It Provides
 
 - Strongly typed [`Agent`][agent-trait] and [`Tool`][tool-trait] traits.
 - Dynamic registries through [`AgentSet`][agent-set] and [`ToolSet`][tool-set].
-- Execution context capability traits for state, keys, storage, cache, and HTTP.
+- Execution context capability traits for state, storage, cache, and HTTP.
 - Provider-neutral model types such as [`Message`][message], [`ContentPart`][content-part], [`CompletionRequest`][completion-request], and [`AgentOutput`][agent-output].
 - JSON schema helpers for LLM function calling.
-- CBOR/Candid HTTP RPC helpers for remote engines and ICP canisters.
+- CBOR HTTP RPC helpers for remote engines.
 
 ## Module Map
 
@@ -36,7 +36,7 @@ anda_core = "0.18"
 | [`tool`][tool-module]       | Defines typed tools, raw JSON dispatch, supported resource tags, and tool registries. |
 | [`context`][context-module] | Defines runtime capabilities exposed to agents and tools.                             |
 | [`model`][model-module]     | Defines request/response, message, content, function-call, document, and usage types. |
-| [`http`][http-module]       | Provides CBOR/Candid RPC request and response helpers.                                |
+| [`http`][http-module]       | Provides CBOR RPC request and response helpers.                                       |
 | [`json`][json-module]       | Generates compact JSON Schema values for tool and agent parameters.                   |
 
 ## Core Concepts
@@ -60,12 +60,9 @@ the default implementation selects by the declared tags.
 [`BaseContext`][base-context] is the capability surface available to tools and agents. It combines:
 
 - [`StateFeatures`][state-features] for engine identity, caller identity, metadata, cancellation, and elapsed time.
-- [`KeysFeatures`][keys-features] for AES, Ed25519, and Secp256k1 key derivation, signing, verification, and public keys.
 - [`StoreFeatures`][store-features] for isolated object storage.
 - [`CacheFeatures`][cache-features] for isolated in-memory cache values with optional TTL/TTI expiration.
 - [`HttpFeatures`][http-features] for runtime-managed HTTPS calls.
-`BaseContext` deliberately excludes canister access: runtimes that need it implement
-`CanisterCaller` separately on their own context type.
 
 [`AgentContext`][agent-context] extends `BaseContext` with LLM completion and orchestration methods for agents and tools.
 
@@ -182,7 +179,6 @@ terms or conditions.
 [base-context]: https://docs.rs/anda_core/latest/anda_core/trait.BaseContext.html
 [agent-context]: https://docs.rs/anda_core/latest/anda_core/trait.AgentContext.html
 [state-features]: https://docs.rs/anda_core/latest/anda_core/trait.StateFeatures.html
-[keys-features]: https://docs.rs/anda_core/latest/anda_core/trait.KeysFeatures.html
 [store-features]: https://docs.rs/anda_core/latest/anda_core/trait.StoreFeatures.html
 [cache-features]: https://docs.rs/anda_core/latest/anda_core/trait.CacheFeatures.html
 [http-features]: https://docs.rs/anda_core/latest/anda_core/trait.HttpFeatures.html

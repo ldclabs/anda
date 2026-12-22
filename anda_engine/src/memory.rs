@@ -16,8 +16,8 @@ use anda_cognitive_nexus::{
     nexus::{DEFAULT_SPACE, Session},
 };
 use anda_core::{
-    BoxError, ContentPart, Document, Documents, FunctionDefinition, Message, Resource, ResourceRef,
-    StateFeatures, Tool, ToolGroupInfo, ToolOutput, ToolPresentation, Usage, Xid,
+    BoxError, ContentPart, Document, Documents, FunctionDefinition, Message, Principal, Resource,
+    ResourceRef, StateFeatures, Tool, ToolGroupInfo, ToolOutput, ToolPresentation, Usage, Xid,
 };
 use anda_db::{
     collection::{Collection, CollectionConfig},
@@ -34,7 +34,6 @@ use anda_kip::{
     SpaceSelector, TopLevelStatus, execute_request, execute_request_readonly,
 };
 use async_trait::async_trait;
-use candid::Principal;
 use cbor2::cbor;
 use ic_auth_types::ByteBufB64;
 use moka::future::Cache;
@@ -2564,7 +2563,7 @@ impl Tool<BaseCtx> for MemoryTool {
 mod tests {
     use super::*;
     use crate::{
-        context::Web3SDK,
+        context::HttpClient,
         store::{InMemory, Store},
     };
     use anda_core::CancellationToken;
@@ -2699,7 +2698,7 @@ mod tests {
             "engine".to_string(),
             "agent".to_string(),
             CancellationToken::new(),
-            Arc::new(Web3SDK::not_implemented()),
+            HttpClient::default(),
             Store::new(Arc::new(InMemory::new())),
         )
         .with_caller(caller)

@@ -1,19 +1,19 @@
 //! HTTP server for exposing one or more Anda engines.
 //!
 //! `anda_engine_server` builds an axum router with well-known information
-//! endpoints and a signed RPC endpoint for agent/tool calls. Applications can
+//! endpoints and an authenticated RPC endpoint for agent/tool calls. Applications can
 //! embed the router or run it directly with graceful shutdown.
 
-use anda_core::{BoxError, Json};
+use anda_core::{BoxError, Json, Principal};
 use anda_engine::engine::Engine;
 use axum::{Router, routing};
-use candid::Principal;
-use ic_cose_types::cose::ed25519::VerifyingKey;
+use ed25519_dalek::VerifyingKey;
 use std::{collections::BTreeMap, future::Future, net::SocketAddr, sync::Arc};
 use structured_logger::unix_ms;
 use tokio::signal;
 use tokio_util::sync::CancellationToken;
 
+mod cwt;
 /// HTTP handlers and authentication helpers.
 pub mod handler;
 /// Pluggable axum middleware helpers.
@@ -100,6 +100,11 @@ impl ServerBuilder {
     }
 
     /// Sets trusted Ed25519 public keys for bearer CWT authentication.
+    ///
+    /// CWTs are the only supported credential. Without a trusted key every caller
+    /// is anonymous, and requests carrying a credential are rejected. A trusted key
+    /// can sign tokens for any principal, so trust only keys that may act as every
+    /// caller.
     pub fn with_ed25519_pubkeys(mut self, pubkeys: Vec<VerifyingKey>) -> Self {
         self.ed25519_pubkeys = pubkeys;
         self

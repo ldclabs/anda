@@ -4,10 +4,10 @@
 //! can access exported agents and tools. The default [`BaseManagement`] policy
 //! makes engines private to the controller and explicit managers.
 
-use anda_core::BoxError;
-use candid::Principal;
-use ic_auth_verifier::ANONYMOUS_PRINCIPAL;
+use anda_core::{BoxError, Principal};
 use std::collections::BTreeSet;
+
+use crate::ANONYMOUS;
 
 /// Root cache and storage namespace reserved for engine system data.
 pub static SYSTEM_PATH: &str = "_";
@@ -54,25 +54,24 @@ impl Management for BaseManagement {
     /// Returns true if the caller is the controller of the engine.
     ///
     /// The anonymous principal is never treated as an administrator, even when
-    /// the engine was built without a Web3 identity and `controller` defaults to
-    /// the anonymous principal.
+    /// the engine was built without an identity and `controller` defaults to the
+    /// anonymous principal.
     fn is_controller(&self, caller: &Principal) -> bool {
-        caller != &ANONYMOUS_PRINCIPAL && caller == &self.controller
+        caller != &ANONYMOUS && caller == &self.controller
     }
 
     /// Returns true if the caller is the controller or a manager of the engine.
     ///
     /// The anonymous principal is never treated as a manager, even when the
-    /// engine was built without a Web3 identity and `controller` defaults to the
+    /// engine was built without an identity and `controller` defaults to the
     /// anonymous principal.
     fn is_manager(&self, caller: &Principal) -> bool {
-        caller != &ANONYMOUS_PRINCIPAL
-            && (caller == &self.controller || self.managers.contains(caller))
+        caller != &ANONYMOUS && (caller == &self.controller || self.managers.contains(caller))
     }
 
     /// Checks anonymous access and private visibility rules.
     fn check_visibility(&self, caller: &Principal) -> Result<Visibility, BoxError> {
-        if self.visibility != Visibility::Public && caller == &ANONYMOUS_PRINCIPAL {
+        if self.visibility != Visibility::Public && caller == &ANONYMOUS {
             return Err("anonymous caller not allowed".into());
         }
 
@@ -119,7 +118,7 @@ mod tests {
             panic!("expected private visibility error");
         };
         assert!(err.to_string().contains("not allowed"));
-        let Err(err) = policy.check_visibility(&ANONYMOUS_PRINCIPAL) else {
+        let Err(err) = policy.check_visibility(&ANONYMOUS) else {
             panic!("expected anonymous visibility error");
         };
         assert!(err.to_string().contains("anonymous"));
@@ -133,7 +132,7 @@ mod tests {
             protected.check_visibility(&user).unwrap() as u8,
             Visibility::Protected as u8
         );
-        assert!(protected.check_visibility(&ANONYMOUS_PRINCIPAL).is_err());
+        assert!(protected.check_visibility(&ANONYMOUS).is_err());
 
         let public = BaseManagement {
             controller,
@@ -141,7 +140,7 @@ mod tests {
             visibility: Visibility::Public,
         };
         assert_eq!(
-            public.check_visibility(&ANONYMOUS_PRINCIPAL).unwrap() as u8,
+            public.check_visibility(&ANONYMOUS).unwrap() as u8,
             Visibility::Public as u8
         );
     }

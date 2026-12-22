@@ -1,10 +1,11 @@
-//! Axum handlers for engine information and signed RPC calls.
+//! Axum handlers for engine information and RPC calls.
 //!
-//! The handlers verify CWT or signed-envelope credentials, resolve the target
-//! engine, and dispatch typed CBOR/JSON payloads into the engine runtime.
+//! The handlers verify bearer CWT credentials, resolve the target engine, and
+//! dispatch typed CBOR/JSON payloads into the engine runtime.
 
 use anda_core::{
-    AgentInput, CONTENT_TYPE_CBOR, CONTENT_TYPE_JSON, Json, RPCRequest, RPCResponse, ToolInput,
+    AgentInput, ByteBufB64, CONTENT_TYPE_CBOR, CONTENT_TYPE_JSON, Json, Principal, RPCRequest,
+    RPCResponse, ToolInput,
 };
 use anda_engine::engine::Engine;
 use axum::{
@@ -13,30 +14,28 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use candid::Principal;
 use cbor2::{from_slice, to_canonical_vec};
+use ed25519_dalek::VerifyingKey;
 use http::{
     HeaderValue,
     header::{ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, VARY},
-};
-use ic_auth_types::ByteBufB64;
-use ic_auth_verifier::envelope::{
-    ANONYMOUS_PRINCIPAL, HEADER_IC_AUTH_CONTENT_DIGEST, HEADER_IC_AUTH_DELEGATION,
-    HEADER_IC_AUTH_PUBKEY, HEADER_IC_AUTH_SIGNATURE, SignedEnvelope,
-};
-use ic_cose_types::cose::{
-    SIGN1_TAG,
-    cwt::{ClaimsSet, cwt_from},
-    ed25519::VerifyingKey,
-    sha3_256,
-    sign1::cose_sign1_from,
-    skip_prefix,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{collections::BTreeMap, str::FromStr, sync::Arc};
 use structured_logger::unix_ms;
 
-use crate::types::*;
+use crate::{cwt::verify_cwt, types::*};
+
+/// Headers of the signed-envelope scheme that was removed in 0.22.
+///
+/// They no longer authenticate anyone, but are still recognized so a client that
+/// relies on them is rejected instead of silently becoming anonymous.
+const REMOVED_CREDENTIAL_HEADERS: [&str; 4] = [
+    "ic-auth-pubkey",
+    "ic-auth-signature",
+    "ic-auth-content-digest",
+    "ic-auth-delegation",
+];
 
 /// Shared axum application state for engine server routes.
 #[derive(Clone)]
@@ -56,87 +55,43 @@ pub struct AppState {
 impl AppState {
     /// Resolves the caller principal from the request headers.
     ///
-    /// Credentials are checked in the following order:
-    /// 1. A `Bearer` CWT token signed by one of the trusted `ed25519_pubkeys`.
-    ///    Bearer tokens are not bound to a single request, so `expect_target`
-    ///    and `expect_digest` do not apply to this path. This path is only
-    ///    attempted when at least one trusted key is configured. Because the
-    ///    token's lifetime is its only containment, a token without an `exp`
-    ///    claim is rejected.
-    /// 2. A [`SignedEnvelope`] from the `Authorization` header or the
-    ///    `ic-auth-*` headers, verified against `expect_target` and
-    ///    `expect_digest`.
-    ///
-    /// Authentication schemes are case-insensitive and allow one or more spaces
-    /// before the token. On signed RPCs the envelope must carry a `digest` that
-    /// matches the received body. Direct-key signatures provide neither freshness
-    /// nor automatic engine binding; clients should set [`anda_core::RequestMeta::engine`].
+    /// The only supported credential is a `Bearer` CWT signed by one of the trusted
+    /// `ed25519_pubkeys`, whose `sub` claim names the caller principal. The scheme
+    /// name is case-insensitive and may be followed by one or more spaces. Tokens
+    /// are not bound to a request body or an engine, so their lifetime is their only
+    /// containment: a token without an `exp` claim is rejected.
     /// See the [authentication contract](https://github.com/ldclabs/anda/blob/main/anda_engine_server/README.md#authentication-contract)
-    /// for replay, delegation, and bearer-token boundaries.
+    /// for the resulting boundaries.
     ///
-    /// Returns the anonymous principal only when no credential is present. When a
-    /// credential is present but fails to verify (bad signature, wrong target,
-    /// missing or tampered body digest, or expired token), an error is returned
-    /// so the caller can reject the request instead of silently downgrading to
-    /// anonymous access.
-    pub fn verify_user(
-        &self,
-        headers: &http::HeaderMap,
-        now_ms: u64,
-        expect_target: Option<Principal>,
-        expect_digest: Option<&[u8]>,
-    ) -> Result<Principal, String> {
+    /// Returns the anonymous principal only when no credential is present. Any
+    /// credential that cannot be verified, including one of an unsupported scheme,
+    /// is an error, so the caller can reject the request instead of silently
+    /// downgrading it to anonymous access.
+    pub fn verify_user(&self, headers: &http::HeaderMap, now_ms: u64) -> Result<Principal, String> {
         // A bearer attempt must verify when trusted keys are configured.
         if !self.ed25519_pubkeys.is_empty()
             && let Some(token) = authorization_token(headers, "Bearer")
         {
-            let cwt = self
-                .verify_cwt_token(token, now_ms)
+            let claims = ByteBufB64::from_str(token)
+                .ok()
+                .and_then(|token| verify_cwt(&token, &self.ed25519_pubkeys, now_ms / 1000))
                 .ok_or_else(|| "invalid or expired bearer token".to_string())?;
-            return cwt
+            return claims
                 .subject
                 .and_then(|s| Principal::from_text(&s).ok())
                 .ok_or_else(|| "bearer token has no valid subject".to_string());
         }
 
-        // Signed-envelope path from the `Authorization` header or the `ic-auth-*` headers.
-        if let Some(se) = authorization_token(headers, "ICP")
-            .and_then(|token| SignedEnvelope::from_base64(token).ok())
-            .or_else(|| SignedEnvelope::from_headers(headers))
-        {
-            // Require the client to commit to the body hash explicitly.
-            if expect_digest.is_some() && se.digest.is_none() {
-                return Err("signed request is missing the content digest".to_string());
-            }
-            return match se.verify(now_ms, expect_target, expect_digest) {
-                Ok(_) => Ok(se.sender()),
-                Err(err) => Err(format!("invalid request credential: {err}")),
-            };
-        }
-
-        // Malformed credentials must not silently become anonymous requests.
+        // Unusable credentials must not silently become anonymous requests.
         if has_credential_headers(headers) {
-            return Err("unparseable request credential".to_string());
+            return Err(
+                "unsupported request credential: expected a bearer CWT signed by a trusted key"
+                    .to_string(),
+            );
         }
 
         // No credential supplied: treat as anonymous.
-        Ok(ANONYMOUS_PRINCIPAL)
-    }
-
-    /// Verifies a raw `Bearer` CWT token string against the trusted `ed25519_pubkeys`.
-    /// Returns `None` when verification fails.
-    ///
-    /// A bearer token is not bound to a request body or a target engine, so its only
-    /// containment is its lifetime. [`cwt_from`] treats `exp` as optional and accepts a
-    /// token with no time claims at all, which would grant an unbounded, unrevocable
-    /// credential; this wrapper therefore rejects a token that carries no `exp`.
-    fn verify_cwt_token(&self, token: &str, now_ms: u64) -> Option<ClaimsSet> {
-        let data = ByteBufB64::from_str(token).ok()?;
-        let data = skip_prefix(&SIGN1_TAG, &data);
-        let cs1 = cose_sign1_from(data, &[], &[], &self.ed25519_pubkeys).ok()?;
-        let claims = cwt_from(&cs1.payload.unwrap_or_default(), (now_ms / 1000) as i64).ok()?;
-        claims.expiration.as_ref()?;
-        Some(claims)
+        Ok(Principal::anonymous())
     }
 }
 
@@ -147,15 +102,12 @@ fn authorization_token<'a>(headers: &'a http::HeaderMap, scheme: &str) -> Option
         .then(|| token.trim_start_matches(' '))
 }
 
-/// Returns true when the request carries any credential header, whether or not it parses.
-///
-/// Used to distinguish absent credentials from ones the parsers could not decode.
+/// Returns true when the request carries any credential header, supported or not.
 fn has_credential_headers(headers: &http::HeaderMap) -> bool {
     headers.contains_key(AUTHORIZATION)
-        || headers.contains_key(&HEADER_IC_AUTH_PUBKEY)
-        || headers.contains_key(&HEADER_IC_AUTH_SIGNATURE)
-        || headers.contains_key(&HEADER_IC_AUTH_CONTENT_DIGEST)
-        || headers.contains_key(&HEADER_IC_AUTH_DELEGATION)
+        || REMOVED_CREDENTIAL_HEADERS
+            .iter()
+            .any(|name| headers.contains_key(*name))
 }
 
 /// GET /.well-known/information
@@ -168,7 +120,7 @@ pub async fn get_information(
     State(app): State<AppState>,
     headers: http::HeaderMap,
 ) -> impl IntoResponse {
-    let mut response = match app.verify_user(&headers, unix_ms(), None, None) {
+    let mut response = match app.verify_user(&headers, unix_ms()) {
         Ok(caller) => discovery_response(
             &headers,
             AppInformationRef {
@@ -181,8 +133,7 @@ pub async fn get_information(
         ),
         Err(err) => (StatusCode::UNAUTHORIZED, err).into_response(),
     };
-    // The caller also varies with custom ic-auth-* headers, which HTTP caches
-    // do not automatically treat like Authorization.
+    // The response names the resolved caller, so shared caches must not keep it.
     response
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -229,12 +180,8 @@ pub async fn anda_engine(
         Err(err) => return (StatusCode::BAD_REQUEST, err).into_response(),
     };
 
-    let RPCRequestBody {
-        codec,
-        request,
-        digest,
-    } = body;
-    let caller = match app.verify_user(&headers, unix_ms(), Some(id), Some(&digest)) {
+    let RPCRequestBody { codec, request } = body;
+    let caller = match app.verify_user(&headers, unix_ms()) {
         Ok(caller) => caller,
         Err(err) => return (StatusCode::UNAUTHORIZED, err).into_response(),
     };
@@ -247,13 +194,11 @@ pub async fn anda_engine(
 ///
 /// The codec is selected from `Content-Type` (`application/cbor`,
 /// `application/json`, or a `+cbor`/`+json` suffix) and is also used for the
-/// response. The body's SHA3-256 digest is kept for signed-envelope
-/// verification. Other content types are rejected with `415`, undecodable
+/// response. Other content types are rejected with `415`, undecodable
 /// bodies with `400`, and bodies over the router's body limit with `413`.
 pub struct RPCRequestBody {
     codec: Codec,
     request: RPCRequest,
-    digest: [u8; 32],
 }
 
 impl<S: Send + Sync> FromRequest<S> for RPCRequestBody {
@@ -268,11 +213,7 @@ impl<S: Send + Sync> FromRequest<S> for RPCRequestBody {
         let request = codec
             .decode(&body)
             .map_err(|err| (StatusCode::BAD_REQUEST, err).into_response())?;
-        Ok(Self {
-            codec,
-            request,
-            digest: sha3_256(&body),
-        })
+        Ok(Self { codec, request })
     }
 }
 

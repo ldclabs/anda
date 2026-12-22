@@ -4,6 +4,51 @@ All notable changes to the Anda project will be documented in this file.
 
 ## [Unreleased]
 
+Targets `anda_core` 0.19.0, `anda_engine` 0.22.0, `anda_engine_server` 0.22.0,
+and `anda_cli` 0.18.0. This is a breaking release that removes the ICP, Web3, and
+TEE integrations. `anda_web3_client` is no longer developed; published versions
+stay available for engines up to 0.21.
+
+### Upgrade notes
+
+- **Engine identity and HTTP client.** Replace `with_web3_client` with
+  `EngineBuilder::with_id(principal)` and `with_http_client(client)`. Pass the same
+  principal as before: without `with_id` the engine is anonymous, and the default
+  private policy then admits nobody. `https_call`, and therefore `fetch`, still
+  accepts only HTTPS URLs without embedded userinfo; `with_allow_http(true)`
+  replaces the option of the same name on the Web3 client. Engines without a
+  configured client now get an HTTPS-only default client instead of a
+  `not implemented` error.
+- **Server authentication.** `anda_engine_server` accepts only bearer CWTs signed
+  by keys passed to `with_ed25519_pubkeys`. Signed envelopes
+  (`Authorization: ICP ...` and `ic-auth-*` headers) now return `401` and never
+  fall back to anonymous access. `AppState::verify_user` takes only the headers
+  and the current time.
+- **CLI identities.** `--id` accepts an Ed25519 PKCS#8 PEM file or a 32-byte hex
+  secret and authenticates with a 60-second CWT, so the server must trust its
+  public key; running the CLI with `--id` and no command prints it. Secp256k1 PEM
+  files and `--host` are no longer supported.
+- **Persisted data is unchanged.** `Principal` is the same type, now imported from
+  `ic_principal`, and `Resource::hash` is still SHA3-256.
+
+### Removed
+
+- `anda_core`: `KeysFeatures`, `HttpFeatures::https_signed_call`,
+  `HttpFeatures::https_signed_rpc`, `canister_rpc`, `CanisterRequestRef`, and
+  `derivation_path_with`. `BaseContext` no longer requires `KeysFeatures`.
+- `anda_engine`: `Web3SDK`, `Web3ClientFeatures`, and `Engine::challenge`, so
+  engines can no longer register with the Anda Cloud registry canisters.
+- `AgentInfo::handle_canister`. Existing JSON and CBOR that carries the field still
+  deserializes.
+
+### Changed
+
+- `anda_core` defines `UpdateVersion` itself, with the same fields, and exports
+  `check_http_url`.
+- `anda_engine` defines `AgentInfo`, `AgentProtocol`, and `AgentProvider`, with the
+  validation rules they had in `anda_cloud_cdk` 0.7, and exports them from
+  `anda_engine::engine`.
+
 ## [anda_engine 0.21.1] — 2026-12-21
 
 - `CompletionRunner::set_text_observer` lets hosts install a single-use

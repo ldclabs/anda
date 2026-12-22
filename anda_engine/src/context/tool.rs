@@ -1863,9 +1863,8 @@ fn select_requested_definitions(
 mod tests {
     use anda_core::{
         Agent, AgentOutput, BoxError, BoxFut, CompletionRequest, FunctionDefinition, Json,
-        Resource, Tool, ToolGroup, ToolGroupInfo, ToolInput, ToolOutput, ToolProvider,
+        Principal, Resource, Tool, ToolGroup, ToolGroupInfo, ToolInput, ToolOutput, ToolProvider,
     };
-    use candid::Principal;
     use serde::Deserialize;
     use serde_json::json;
     use std::sync::Arc;

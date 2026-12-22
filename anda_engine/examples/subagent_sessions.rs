@@ -85,7 +85,7 @@ async fn main() -> Result<(), BoxError> {
         .await?;
     let session = worker
         .subsessions
-        .get_session_in_scope(&candid::Principal::anonymous(), &scope, "review")
+        .get_session_in_scope(&anda_core::Principal::anonymous(), &scope, "review")
         .ok_or("session missing")?;
     let targets = vec![session.execution().id.clone()];
     let first = scope

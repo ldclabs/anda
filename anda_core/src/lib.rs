@@ -11,7 +11,7 @@
 //! - [`BaseContext`] and [`AgentContext`] for execution capabilities.
 //! - [`Message`], [`ContentPart`], [`CompletionRequest`], and related model
 //!   types for LLM provider adapters.
-//! - HTTP and CBOR/Candid RPC helpers for remote engine and canister calls.
+//! - HTTP and CBOR RPC helpers for remote engine calls.
 
 use object_store::path::DELIMITER;
 use std::{future::Future, pin::Pin};

@@ -1,13 +1,13 @@
 //! Shared fixtures for anda_core's own tests.
 
-use candid::Principal;
+use ic_principal::Principal;
 use serde::Serialize;
 use std::{future::Future, time::Duration};
 
 use crate::{
     AgentContext, AgentInput, AgentOutput, BaseContext, BoxError, CacheExpiry, CacheFeatures,
     CancellationToken, CompletionFeatures, CompletionRequest, FunctionDefinition, HttpFeatures,
-    Json, KeysFeatures, ObjectMeta, Path, PutMode, PutResult, RequestMeta, Resource, StateFeatures,
+    Json, ObjectMeta, Path, PutMode, PutResult, RequestMeta, Resource, StateFeatures,
     StoreFeatures, ToolInput, ToolOutput,
 };
 
@@ -68,85 +68,6 @@ impl StateFeatures for MockContext {
 
     fn time_elapsed(&self) -> Duration {
         Duration::ZERO
-    }
-}
-
-impl KeysFeatures for MockContext {
-    async fn a256gcm_key(&self, _derivation_path: Vec<Vec<u8>>) -> Result<[u8; 32], BoxError> {
-        Ok([0; 32])
-    }
-
-    async fn ed25519_sign_message(
-        &self,
-        _derivation_path: Vec<Vec<u8>>,
-        _message: &[u8],
-    ) -> Result<[u8; 64], BoxError> {
-        Ok([0; 64])
-    }
-
-    async fn ed25519_verify(
-        &self,
-        _derivation_path: Vec<Vec<u8>>,
-        _message: &[u8],
-        _signature: &[u8],
-    ) -> Result<(), BoxError> {
-        Ok(())
-    }
-
-    async fn ed25519_public_key(
-        &self,
-        _derivation_path: Vec<Vec<u8>>,
-    ) -> Result<[u8; 32], BoxError> {
-        Ok([0; 32])
-    }
-
-    async fn secp256k1_sign_message_bip340(
-        &self,
-        _derivation_path: Vec<Vec<u8>>,
-        _message: &[u8],
-    ) -> Result<[u8; 64], BoxError> {
-        Ok([0; 64])
-    }
-
-    async fn secp256k1_verify_bip340(
-        &self,
-        _derivation_path: Vec<Vec<u8>>,
-        _message: &[u8],
-        _signature: &[u8],
-    ) -> Result<(), BoxError> {
-        Ok(())
-    }
-
-    async fn secp256k1_sign_message_ecdsa(
-        &self,
-        _derivation_path: Vec<Vec<u8>>,
-        _message: &[u8],
-    ) -> Result<[u8; 64], BoxError> {
-        Ok([0; 64])
-    }
-
-    async fn secp256k1_sign_digest_ecdsa(
-        &self,
-        _derivation_path: Vec<Vec<u8>>,
-        _message_hash: &[u8],
-    ) -> Result<[u8; 64], BoxError> {
-        Ok([0; 64])
-    }
-
-    async fn secp256k1_verify_ecdsa(
-        &self,
-        _derivation_path: Vec<Vec<u8>>,
-        _message_hash: &[u8],
-        _signature: &[u8],
-    ) -> Result<(), BoxError> {
-        Ok(())
-    }
-
-    async fn secp256k1_public_key(
-        &self,
-        _derivation_path: Vec<Vec<u8>>,
-    ) -> Result<[u8; 33], BoxError> {
-        Ok([0; 33])
     }
 }
 
@@ -227,29 +148,6 @@ impl HttpFeatures for MockContext {
         _headers: Option<http::HeaderMap>,
         _body: Option<Vec<u8>>,
     ) -> Result<reqwest::Response, BoxError> {
-        Err("not implemented".into())
-    }
-
-    async fn https_signed_call(
-        &self,
-        _url: &str,
-        _method: http::Method,
-        _message_digest: [u8; 32],
-        _headers: Option<http::HeaderMap>,
-        _body: Option<Vec<u8>>,
-    ) -> Result<reqwest::Response, BoxError> {
-        Err("not implemented".into())
-    }
-
-    async fn https_signed_rpc<T>(
-        &self,
-        _endpoint: &str,
-        _method: &str,
-        _args: impl Serialize + Send,
-    ) -> Result<T, BoxError>
-    where
-        T: serde::de::DeserializeOwned,
-    {
         Err("not implemented".into())
     }
 }

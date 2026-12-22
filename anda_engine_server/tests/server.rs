@@ -1,28 +1,32 @@
 use anda_core::{
-    AgentInput, AgentOutput, BoxError, FunctionDefinition, Json, RPCRequest, RPCResponse, Resource,
-    Tool, ToolInput, ToolOutput, http_rpc,
+    AgentInput, AgentOutput, BoxError, ByteBufB64, CONTENT_TYPE_CBOR, CONTENT_TYPE_JSON,
+    FunctionDefinition, Json, Principal, RPCRequest, RPCResponse, Resource, Tool, ToolInput,
+    ToolOutput, http_rpc,
 };
-use anda_core::{CONTENT_TYPE_CBOR, CONTENT_TYPE_JSON, HttpFeatures};
-use anda_engine::context::{BaseCtx, Web3SDK};
+use anda_engine::context::BaseCtx;
 use anda_engine::engine::{AgentInfo, EchoEngineInfo, Engine, EngineCard};
 use anda_engine::management::{BaseManagement, Visibility};
 use anda_engine_server::{ServerBuilder, middleware::ApiKeyMiddleware, types::AppInformation};
-use anda_web3_client::client::Client as Web3Client;
-use candid::Principal;
-use ic_auth_types::ByteBufB64;
+use cose2::{Label, Sign1Message, cwt::Claims, iana};
+use ed25519_dalek::{Signer, SigningKey};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
 async fn build_engine() -> Arc<Engine> {
-    build_configured_engine(Visibility::Public, Principal::anonymous(), None).await
+    build_configured_engine(
+        Visibility::Public,
+        Principal::anonymous(),
+        Principal::anonymous(),
+    )
+    .await
 }
 
 async fn build_configured_engine(
     visibility: Visibility,
     controller: Principal,
-    web3: Option<Arc<Web3Client>>,
+    id: Principal,
 ) -> Arc<Engine> {
     let info = AgentInfo {
         handle: "anda".to_string(),
@@ -31,7 +35,8 @@ async fn build_configured_engine(
         endpoint: "https://localhost:8443/default".to_string(),
         ..Default::default()
     };
-    let mut builder = Engine::builder()
+    let engine = Engine::builder()
+        .with_id(id)
         .with_info(info.clone())
         .with_management(Arc::new(BaseManagement {
             controller,
@@ -44,11 +49,10 @@ async fn build_configured_engine(
         .unwrap()
         .export_tools(vec!["echo_tool".into()])
         .register_agent(Arc::new(EchoEngineInfo::new(info)), None)
+        .unwrap()
+        .build("anda".to_string())
+        .await
         .unwrap();
-    if let Some(web3) = web3 {
-        builder = builder.with_web3_client(Arc::new(Web3SDK::from_web3(web3)));
-    }
-    let engine = builder.build("anda".to_string()).await.unwrap();
     Arc::new(engine)
 }
 
@@ -85,16 +89,32 @@ impl Tool<BaseCtx> for EchoTool {
     }
 }
 
-async fn web3_client(seed: u8) -> Arc<Web3Client> {
-    Arc::new(
-        Web3Client::builder()
-            .with_root_secret([seed; 48])
-            .with_allow_http(true)
-            .with_http_client(http_client())
-            .build()
-            .await
-            .unwrap(),
-    )
+fn principal(seed: u8) -> Principal {
+    Principal::self_authenticating([seed; 32])
+}
+
+fn claims(subject: Principal) -> Claims {
+    Claims {
+        subject: Some(subject.to_text()),
+        expiration: Some((structured_logger::unix_ms() / 1000 + 3600).into()),
+        ..Default::default()
+    }
+}
+
+fn token(key: &SigningKey, claims: &Claims) -> String {
+    token_with(key, claims, |_| {})
+}
+
+/// Signs `claims` after `edit` had a chance to change the message headers.
+fn token_with(key: &SigningKey, claims: &Claims, edit: impl FnOnce(&mut Sign1Message)) -> String {
+    let mut message = Sign1Message::new(Some(claims.to_vec().unwrap()));
+    message.protected.set_alg(iana::AlgorithmEdDSA);
+    edit(&mut message);
+    let signature = key.sign(&message.prepare_signature(None, None, None).unwrap());
+    message
+        .set_signature(signature.to_bytes().to_vec())
+        .unwrap();
+    ByteBufB64::from(message.to_vec().unwrap()).to_string()
 }
 
 fn encode(json: bool, value: &impl serde::Serialize) -> Vec<u8> {
@@ -118,7 +138,7 @@ async fn call_rpc(
     json: bool,
     method: &str,
     args: &impl serde::Serialize,
-    signer: Option<&Web3Client>,
+    bearer: Option<&str>,
 ) -> RPCResponse {
     let body = encode(
         json,
@@ -128,13 +148,8 @@ async fn call_rpc(
         },
     );
     let mut headers = http::HeaderMap::new();
-    if let Some(signer) = signer {
-        signer
-            .sign_envelope(ic_cose_types::cose::sha3_256(&body))
-            .await
-            .unwrap()
-            .to_authorization(&mut headers)
-            .unwrap();
+    if let Some(token) = bearer {
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
     }
     let content_type = if json {
         CONTENT_TYPE_JSON
@@ -202,18 +217,10 @@ async fn build_router_validates_engines() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn multiple_engines_resolve_the_selected_default_and_principal_paths() {
-    let first = build_configured_engine(
-        Visibility::Public,
-        Principal::anonymous(),
-        Some(web3_client(11).await),
-    )
-    .await;
-    let second = build_configured_engine(
-        Visibility::Public,
-        Principal::anonymous(),
-        Some(web3_client(12).await),
-    )
-    .await;
+    let first =
+        build_configured_engine(Visibility::Public, Principal::anonymous(), principal(11)).await;
+    let second =
+        build_configured_engine(Visibility::Public, Principal::anonymous(), principal(12)).await;
     let default = second.id();
     let ids = [first.id(), second.id()];
     let endpoint = spawn_server(ServerBuilder::new().with_engines(
@@ -431,26 +438,29 @@ async fn tool_rpc_preserves_success_errors_and_visibility_in_both_formats() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn private_engine_rejects_anonymous_and_other_users_but_accepts_controller() {
-    let controller = web3_client(21).await;
-    let user = web3_client(22).await;
+    let issuer = SigningKey::from_bytes(&[20; 32]);
+    let controller = token(&issuer, &claims(principal(21)));
+    let user = token(&issuer, &claims(principal(22)));
     let engine =
-        build_configured_engine(Visibility::Private, controller.get_principal(), None).await;
+        build_configured_engine(Visibility::Private, principal(21), Principal::anonymous()).await;
     let endpoint = spawn_server(
-        ServerBuilder::new().with_engines(BTreeMap::from([(engine.id(), engine)]), None),
+        ServerBuilder::new()
+            .with_engines(BTreeMap::from([(engine.id(), engine)]), None)
+            .with_ed25519_pubkeys(vec![issuer.verifying_key()]),
     )
     .await;
     for json in [false, true] {
-        for (signer, allowed) in [
+        for (bearer, allowed) in [
             (None, false),
-            (Some(user.as_ref()), false),
-            (Some(controller.as_ref()), true),
+            (Some(user.as_str()), false),
+            (Some(controller.as_str()), true),
         ] {
             let result = call_rpc(
                 &format!("{endpoint}/default"),
                 json,
                 "agent_run",
                 &(AgentInput::new("".into(), "hello".into()),),
-                signer,
+                bearer,
             )
             .await;
             assert_eq!(result.is_ok(), allowed);
@@ -462,7 +472,7 @@ async fn private_engine_rejects_anonymous_and_other_users_but_accepts_controller
                     "echo_tool".into(),
                     serde_json::json!("hello"),
                 ),),
-                signer,
+                bearer,
             )
             .await;
             assert_eq!(result.is_ok(), allowed);
@@ -484,113 +494,14 @@ async fn private_engine_rejects_anonymous_and_other_users_but_accepts_controller
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn signed_rpc_accepts_scheme_variants_and_rejects_tampered_bodies() {
-    let (endpoint, _) = spawn_default_server().await;
-    let signer = web3_client(31).await;
-    for json in [false, true] {
-        let body = encode(
-            json,
-            &RPCRequest {
-                method: "information".into(),
-                params: encode(json, &()).into(),
-            },
-        );
-        let envelope = signer
-            .sign_envelope(ic_cose_types::cose::sha3_256(&body))
-            .await
-            .unwrap();
-        for scheme in ["ICP", "icp", "IcP "] {
-            let content_type = if json {
-                CONTENT_TYPE_JSON
-            } else {
-                CONTENT_TYPE_CBOR
-            };
-            let response = http_client()
-                .post(format!("{endpoint}/default"))
-                .header("content-type", content_type)
-                .header(
-                    "authorization",
-                    format!("{scheme} {}", envelope.to_base64()),
-                )
-                .body(body.clone())
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), 200);
-            let result: RPCResponse = decode(json, &response.bytes().await.unwrap());
-            assert!(result.is_ok());
-        }
-        let tampered = encode(
-            json,
-            &RPCRequest {
-                method: "agent_run".into(),
-                params: encode(json, &(AgentInput::new("".into(), "tampered".into()),)).into(),
-            },
-        );
-        let response = http_client()
-            .post(format!("{endpoint}/default"))
-            .header(
-                "content-type",
-                if json {
-                    CONTENT_TYPE_JSON
-                } else {
-                    CONTENT_TYPE_CBOR
-                },
-            )
-            .header("authorization", format!("ICP {}", envelope.to_base64()))
-            .body(tampered)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 401);
-        assert!(response.text().await.unwrap().contains("digest"));
-    }
-    // Custom authentication headers must also identify the caller without caching it.
-    let mut headers = http::HeaderMap::new();
-    signer
-        .sign_envelope([0; 32])
-        .await
-        .unwrap()
-        .to_headers(&mut headers)
-        .unwrap();
-    let response = http_client()
-        .get(format!("{endpoint}/"))
-        .headers(headers)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.headers()["cache-control"], "no-store");
-    assert_eq!(
-        response.json::<AppInformation>().await.unwrap().caller,
-        signer.get_principal()
-    );
-}
-
-#[tokio::test(flavor = "current_thread")]
 async fn cwt_authentication_checks_signatures_subjects_and_validity() {
-    use ic_cose_types::cose::{
-        cwt::ClaimsSet,
-        ed25519::{Signer, SigningKey},
-        sign1::{EdDSA, cose_sign1},
-    };
-    fn token(key: &SigningKey, claims: &ClaimsSet) -> String {
-        let mut message = cose_sign1(claims.to_vec().unwrap(), EdDSA, None).unwrap();
-        let signature = key.sign(&message.prepare_signature(None, None, None).unwrap());
-        message
-            .set_signature(signature.to_bytes().to_vec())
-            .unwrap();
-        ByteBufB64::from(message.to_vec().unwrap()).to_string()
-    }
     let key = SigningKey::from_bytes(&[41; 32]);
     let other = SigningKey::from_bytes(&[42; 32]);
-    let subject = Principal::self_authenticating([43; 32]);
+    let subject = principal(43);
     let now = structured_logger::unix_ms() / 1000;
-    let valid = ClaimsSet {
-        subject: Some(subject.to_text()),
-        expiration: Some((now + 3600).into()),
-        ..Default::default()
-    };
-    let engine = build_configured_engine(Visibility::Private, subject, None).await;
+    let valid = claims(subject);
+    let engine =
+        build_configured_engine(Visibility::Private, subject, Principal::anonymous()).await;
     let endpoint = spawn_server(
         ServerBuilder::new()
             .with_engines(BTreeMap::from([(engine.id(), engine)]), None)
@@ -636,39 +547,67 @@ async fn cwt_authentication_checks_signatures_subjects_and_validity() {
         assert_eq!(response.status(), 200);
         assert!(decode::<RPCResponse>(json, &response.bytes().await.unwrap()).is_ok());
     }
+    // Tokens just inside the five-minute clock skew are still accepted.
+    for skewed in [
+        Claims {
+            expiration: Some((now - 240).into()),
+            ..valid.clone()
+        },
+        Claims {
+            not_before: Some((now + 240).into()),
+            ..valid.clone()
+        },
+    ] {
+        let response = http_client()
+            .get(format!("{endpoint}/"))
+            .bearer_auth(token(&key, &skewed))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    }
     let invalid = [
+        "not-a-token".to_string(),
         token(&other, &valid),
+        // Correctly signed, but with headers the server must not ignore.
+        token_with(&key, &valid, |message| {
+            message.protected.set_alg(iana::AlgorithmES256K);
+        }),
+        token_with(&key, &valid, |message| {
+            message.protected.set_crit(vec![Label::Int(1000)]);
+            message.protected.insert(1000, true);
+        }),
         token(
             &key,
-            &ClaimsSet {
+            &Claims {
                 expiration: None,
                 ..valid.clone()
             },
         ),
         token(
             &key,
-            &ClaimsSet {
+            &Claims {
                 expiration: Some((now - 600).into()),
                 ..valid.clone()
             },
         ),
         token(
             &key,
-            &ClaimsSet {
+            &Claims {
                 not_before: Some((now + 600).into()),
                 ..valid.clone()
             },
         ),
         token(
             &key,
-            &ClaimsSet {
+            &Claims {
                 subject: None,
                 ..valid.clone()
             },
         ),
         token(
             &key,
-            &ClaimsSet {
+            &Claims {
                 subject: Some("not-a-principal".into()),
                 ..valid
             },
@@ -961,137 +900,68 @@ async fn rpc_body_codec_follows_content_type() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn signed_requests_identify_the_caller() {
-    let (endpoint, _id) = spawn_default_server().await;
-    let web3 = Web3Client::builder()
-        .with_allow_http(true)
-        .with_http_client(http_client())
-        .with_root_secret([7; 48])
-        .build()
-        .await
-        .unwrap();
-    let principal = web3.get_principal();
-    assert_ne!(principal, Principal::anonymous());
-
-    // signed GET: the server verifies the envelope and reports the caller
-    let res = web3
-        .https_signed_call(
-            &format!("{endpoint}/"),
-            http::Method::GET,
-            [0; 32],
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(res.status(), 200);
-    let info: AppInformation = res.json().await.unwrap();
-    assert_eq!(info.caller, principal);
-
-    // signed RPC: body digest is bound to the envelope
-    let output: AgentOutput = web3
-        .https_signed_rpc(
-            &format!("{endpoint}/default"),
-            "agent_run",
-            &(AgentInput::new("".to_string(), "hello".to_string()),),
-        )
-        .await
-        .unwrap();
-    assert!(output.content.contains("anda"));
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn signed_rpc_rejects_envelope_without_digest() {
-    use ic_auth_verifier::envelope::SignedEnvelope;
-
-    let (endpoint, _id) = spawn_default_server().await;
+async fn unsupported_credential_is_rejected_not_downgraded_to_anonymous() {
+    let issuer = SigningKey::from_bytes(&[51; 32]);
+    let valid = token(&issuer, &claims(principal(52)));
     let client = http_client();
-
-    // An envelope that carries no committed digest must be rejected on the RPC
-    // path (before signature verification), so a signature can never be bound
-    // to a server-computed body hash instead of the body the client signed.
-    let envelope = SignedEnvelope {
-        pubkey: ByteBufB64::from(vec![1u8; 32]),
-        signature: ByteBufB64::from(vec![2u8; 64]),
-        digest: None,
-        delegation: None,
-    };
-    let mut auth_headers = http::HeaderMap::new();
-    envelope.to_authorization(&mut auth_headers).unwrap();
-    let auth = auth_headers
-        .get(http::header::AUTHORIZATION)
-        .unwrap()
-        .clone();
-
-    let body = cbor2::to_canonical_vec(&RPCRequest {
-        method: "information".to_string(),
-        params: ByteBufB64::default(),
-    })
-    .unwrap();
-    let res = client
-        .post(format!("{endpoint}/default"))
-        .header(http::header::CONTENT_TYPE, CONTENT_TYPE_CBOR)
-        .header(http::header::AUTHORIZATION, auth)
-        .body(body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), 401);
-    assert!(
-        res.text()
-            .await
-            .unwrap()
-            .contains("missing the content digest")
-    );
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn unparseable_credential_is_rejected_not_downgraded_to_anonymous() {
-    let (endpoint, _id) = spawn_default_server().await;
-    let client = http_client();
-
     let body = cbor2::to_canonical_vec(&RPCRequest {
         method: "information".to_string(),
         params: ByteBufB64::default(),
     })
     .unwrap();
 
-    // A credential that is present but does not parse must be rejected. Both envelope
-    // parsers return `None` for malformed input exactly as they do for an absent header, so
-    // falling through to anonymous would let an on-path attacker strip or corrupt one header
-    // to launder an authenticated call into an unattributable anonymous one that still runs.
-    for credential in [
-        // Malformed `ICP` envelope: base64 that is not a valid CBOR envelope.
+    // Falling through to anonymous would turn a call the client believes to be
+    // authenticated into an unattributable one that a public engine still runs.
+    // This includes the signed envelopes that servers before 0.22 accepted.
+    let credentials = [
         ("authorization", "ICP bm90LWFuLWVudmVsb3Bl"),
-        // A bearer token when no trusted CWT key is configured.
-        ("authorization", "Bearer some-token"),
-        // A partial `ic-auth-*` credential (pubkey without signature or digest).
+        ("authorization", "Basic dXNlcjpwYXNz"),
+        ("authorization", "Bearer"),
         ("ic-auth-pubkey", "AQEBAQ"),
-    ] {
-        let res = client
-            .post(format!("{endpoint}/default"))
-            .header(http::header::CONTENT_TYPE, CONTENT_TYPE_CBOR)
-            .header(credential.0, credential.1)
-            .body(body.clone())
-            .send()
-            .await
-            .unwrap();
+        ("ic-auth-signature", "AQEBAQ"),
+        ("ic-auth-content-digest", "AQEBAQ"),
+        ("ic-auth-delegation", "AQEBAQ"),
+    ];
+    for trusted in [vec![], vec![issuer.verifying_key()]] {
+        let has_trusted_key = !trusted.is_empty();
+        let engine = build_engine().await;
+        let endpoint = spawn_server(
+            ServerBuilder::new()
+                .with_engines(BTreeMap::from([(engine.id(), engine)]), None)
+                .with_ed25519_pubkeys(trusted),
+        )
+        .await;
+        let status = async |name: &str, value: &str| {
+            let rpc = client
+                .post(format!("{endpoint}/default"))
+                .header(http::header::CONTENT_TYPE, CONTENT_TYPE_CBOR)
+                .header(name, value)
+                .body(body.clone())
+                .send()
+                .await
+                .unwrap()
+                .status();
+            let info = client
+                .get(format!("{endpoint}/"))
+                .header(name, value)
+                .send()
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(rpc, info, "{name}: {value}");
+            rpc.as_u16()
+        };
+        for (name, value) in credentials {
+            assert_eq!(status(name, value).await, 401, "{name}: {value}");
+        }
+        // A valid token is only usable once its issuer is trusted.
         assert_eq!(
-            res.status(),
-            401,
-            "credential {credential:?} must be rejected, not downgraded to anonymous"
+            status("authorization", &format!("Bearer {valid}")).await,
+            if has_trusted_key { 200 } else { 401 }
         );
+        // An unrelated header is no credential: anonymous access still works.
+        assert_eq!(status("x-request-id", "1").await, 200);
     }
-
-    // No credential at all is still anonymous, which the public engine accepts.
-    let res = client
-        .post(format!("{endpoint}/default"))
-        .header(http::header::CONTENT_TYPE, CONTENT_TYPE_CBOR)
-        .body(body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), 200);
 }
 
 #[tokio::test(flavor = "current_thread")]

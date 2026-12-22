@@ -1,8 +1,7 @@
 //! Response payload types for the engine server.
 
-use anda_core::Json;
+use anda_core::{Json, Principal};
 use anda_engine::engine::AgentInfo;
-use candid::Principal;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

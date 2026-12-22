@@ -613,8 +613,8 @@ mod tests {
     use crate::engine::EngineBuilder;
     use axum::{Router, routing::get};
     use parking_lot::Mutex;
-    use serde::de::DeserializeOwned;
     use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, BufReader};
 
     #[derive(Clone, Default)]
     struct ErrorHttp {
@@ -634,29 +634,6 @@ mod tests {
             assert!(body.is_none());
             self.calls.lock().push(url.to_string());
             Err("http disabled".into())
-        }
-
-        async fn https_signed_call(
-            &self,
-            _url: &str,
-            _method: http::Method,
-            _message_digest: [u8; 32],
-            _headers: Option<header::HeaderMap>,
-            _body: Option<Vec<u8>>,
-        ) -> Result<reqwest::Response, BoxError> {
-            Err("not used".into())
-        }
-
-        async fn https_signed_rpc<T>(
-            &self,
-            _endpoint: &str,
-            _method: &str,
-            _args: impl Serialize + Send,
-        ) -> Result<T, BoxError>
-        where
-            T: DeserializeOwned,
-        {
-            Err("not used".into())
         }
     }
 
@@ -689,29 +666,6 @@ mod tests {
                 request = request.body(body);
             }
             Ok(request.send().await?)
-        }
-
-        async fn https_signed_call(
-            &self,
-            _url: &str,
-            _method: http::Method,
-            _message_digest: [u8; 32],
-            _headers: Option<header::HeaderMap>,
-            _body: Option<Vec<u8>>,
-        ) -> Result<reqwest::Response, BoxError> {
-            Err("not used".into())
-        }
-
-        async fn https_signed_rpc<T>(
-            &self,
-            _endpoint: &str,
-            _method: &str,
-            _args: impl Serialize + Send,
-        ) -> Result<T, BoxError>
-        where
-            T: DeserializeOwned,
-        {
-            Err("not used".into())
         }
     }
 
@@ -832,23 +786,42 @@ mod tests {
             ]
         );
 
-        // A public IP literal passes SSRF validation without DNS and reaches the mock http layer,
-        // which is not implemented for the mock context.
-        let ctx = EngineBuilder::new().mock_ctx().base;
-        assert!(
-            tool.call(
-                ctx,
-                FetchWebResourcesArgs {
-                    url: "https://1.1.1.1/data".to_string(),
-                    ..Default::default()
-                },
-                Vec::new(),
-            )
+        // A public IP literal passes SSRF validation without DNS and reaches the engine's HTTP
+        // client. A local proxy stub observes the attempt so the test never leaves the machine.
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let attempt = tokio::spawn(async move {
+            let (mut stream, _) = proxy.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            line
+        });
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(proxy_url).unwrap())
+            .build()
+            .unwrap();
+        let ctx = EngineBuilder::new()
+            .with_http_client(client)
+            .mock_ctx()
+            .base;
+        tool.call(
+            ctx,
+            FetchWebResourcesArgs {
+                url: "https://1.1.1.1/data".to_string(),
+                ..Default::default()
+            },
+            Vec::new(),
+        )
+        .await
+        .unwrap_err();
+        let request_line = tokio::time::timeout(std::time::Duration::from_secs(5), attempt)
             .await
-            .unwrap_err()
-            .to_string()
-            .contains("not implemented")
-        );
+            .expect("the request never reached the HTTP client")
+            .unwrap();
+        assert_eq!(request_line.trim_end(), "CONNECT 1.1.1.1:443 HTTP/1.1");
 
         // Model-controlled fetches to internal/metadata targets are rejected before any request.
         for url in [

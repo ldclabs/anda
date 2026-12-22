@@ -1862,7 +1862,7 @@ mod tests {
             for (key, value) in extra {
                 meta.extra.insert(key.to_string(), value);
             }
-            ctx.child_base_with(candid::Principal::anonymous(), "tester", "shell", meta)
+            ctx.child_base_with(anda_core::Principal::anonymous(), "tester", "shell", meta)
                 .unwrap()
         };
 

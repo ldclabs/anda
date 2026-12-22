@@ -1,17 +1,16 @@
 [package]
 name = "anda_engine"
-description = "Agents engine for Anda -- an AI agent framework built with Rust, powered by ICP and TEEs."
+description = "Agents engine for Anda -- an AI agent framework built with Rust."
 repository = "https://github.com/ldclabs/anda/tree/main/anda_engine"
 publish = true
-version = "0.21.1"
+version = "0.22.0"
 edition.workspace = true
 keywords.workspace = true
 categories.workspace = true
 license.workspace = true
 
 [dependencies]
-anda_core = { path = "../anda_core", version = "0.18.0" }
-anda_cloud_cdk = { workspace = true }
+anda_core = { path = "../anda_core", version = "0.19.0" }
 anda_cognitive_nexus = { workspace = true }
 anda_kip = { workspace = true }
 async-trait = { workspace = true }
@@ -19,7 +18,6 @@ anda_db_schema = { workspace = true }
 anda_db = { workspace = true }
 anda_db_tfs = { workspace = true }
 arc-swap = { workspace = true }
-candid = { workspace = true }
 bytes = { workspace = true }
 cbor2 = { workspace = true }
 jiff = { workspace = true, features = [
@@ -39,8 +37,6 @@ hex = { workspace = true }
 http = { workspace = true }
 object_store = { workspace = true }
 ic_auth_types = { workspace = true, features = ["xid"] }
-ic_auth_verifier = { workspace = true, features = ["envelope"] }
-ic_cose_types = { workspace = true }
 infer2 = { workspace = true }
 parking_lot = { workspace = true }
 tokio-util = { workspace = true }

@@ -6,7 +6,6 @@
 //! - creating scoped [`AgentCtx`] and [`BaseCtx`] values;
 //! - dispatching local agent runs and direct tool calls;
 //! - exporting selected agents and tools to non-manager callers;
-//! - signing challenge responses when Web3 or TEE clients are configured.
 //!
 //! Engines are created with [`EngineBuilder`]. A built engine is private by
 //! default; configure [`Management`] to expose it to additional callers.
@@ -56,25 +55,22 @@
 //! # }
 //! ```
 
-use anda_cloud_cdk::{ChallengeEnvelope, ChallengeRequest};
 use anda_core::{
     Agent, AgentContext, AgentInput, AgentOutput, AgentSet, BoxError, DynAgent, Function, Json,
-    RequestMeta, Resource, Tool, ToolInput, ToolOutput, ToolProvider, ToolProviderSet, ToolSet,
+    Principal, RequestMeta, Resource, Tool, ToolInput, ToolOutput, ToolProvider, ToolProviderSet,
+    ToolSet,
 };
-use candid::Principal;
-use cbor2::to_canonical_vec_into;
 use object_store::memory::InMemory;
 use std::{
     collections::BTreeSet,
     sync::{Arc, OnceLock, Weak},
 };
-use structured_logger::unix_ms;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
 
 use crate::{
     context::{
-        AgentCtx, BaseCtx, TOOLS_CALL_NAME, ToolsCall, ToolsGroups, ToolsSearch, ToolsSelect,
-        Web3SDK, is_reserved_builtin_name,
+        AgentCtx, BaseCtx, HttpClient, TOOLS_CALL_NAME, ToolsCall, ToolsGroups, ToolsSearch,
+        ToolsSelect, is_reserved_builtin_name,
     },
     hook::{Hook, Hooks},
     management::{BaseManagement, Management, Visibility},
@@ -84,7 +80,7 @@ use crate::{
     subagent::{SubAgentConversationRecorder, SubAgentManager, SubAgentSetManager},
 };
 
-pub use crate::context::{AgentInfo, EngineCard};
+pub use crate::context::{AgentInfo, AgentProtocol, AgentProvider, EngineCard};
 
 /// Top-level runtime for a configured set of Anda agents and tools.
 ///
@@ -388,54 +384,6 @@ impl Engine {
         self.ctx.subagents.clone()
     }
 
-    /// Signs a challenge request with the configured Web3 or TEE identity.
-    ///
-    /// TEE-backed engines include attestation data in the returned envelope.
-    ///
-    /// # Security
-    /// The engine only endorses a challenge whose [`AgentInfo`] matches its own
-    /// published [`Engine::information`] payload. Without this check the engine
-    /// would sign, with its on-chain identity, an attacker-supplied `AgentInfo`
-    /// carrying a forged handle/endpoint that could then be submitted to the
-    /// registry to hijack the engine's registry entry. Challenge-code freshness
-    /// only guards against replay, not against endorsing content the engine
-    /// never authored. This method performs no caller authorization; hosts that
-    /// expose it should still verify the challenger belongs to the registry the
-    /// engine intends to register with.
-    pub async fn challenge(
-        &self,
-        request: ChallengeRequest,
-    ) -> Result<ChallengeEnvelope, BoxError> {
-        let now_ms = unix_ms();
-        request.verify(now_ms, request.registry)?;
-
-        // Endorse only agent info identical to this engine's own info.
-        // `AgentInfo` does not implement `PartialEq`, so compare deterministic
-        // CBOR encodings, appended to one buffer to avoid a second allocation.
-        let mut encoded = Vec::new();
-        to_canonical_vec_into(&self.info, &mut encoded)
-            .map_err(|err| format!("failed to serialize engine info: {err}"))?;
-        let expected_len = encoded.len();
-        to_canonical_vec_into(&request.agent, &mut encoded)
-            .map_err(|err| format!("failed to serialize challenge agent info: {err}"))?;
-        let (expected, got) = encoded.split_at(expected_len);
-        if expected != got {
-            return Err("challenge agent info does not match this engine".into());
-        }
-
-        let message_digest = request.digest();
-        let web3 = self.ctx.base.web3.as_ref();
-        let authentication = web3.sign_envelope(message_digest).await?;
-        let tee = web3
-            .tee_attestation(authentication.pubkey.clone(), request.code.to_vec())
-            .await?;
-        Ok(ChallengeEnvelope {
-            request,
-            authentication,
-            tee,
-        })
-    }
-
     /// Returns the public engine card served to discovery clients.
     ///
     /// Only exported agents and tools are included.
@@ -463,8 +411,8 @@ impl Engine {
 
 /// Builder for assembling an [`Engine`].
 ///
-/// The builder starts with in-memory object storage, a non-implemented Web3
-/// client, no external model provider, the built-in `tools_search` and
+/// The builder starts with in-memory object storage, an anonymous identity, an
+/// HTTPS-only outbound client, no external model provider, the built-in `tools_search` and
 /// `tools_select` discovery agents, and private management visibility.
 #[non_exhaustive]
 pub struct EngineBuilder {
@@ -475,7 +423,9 @@ pub struct EngineBuilder {
     subagents: SubAgentSetManager,
     models: Arc<Models>,
     store: Store,
-    web3: Arc<Web3SDK>,
+    id: Principal,
+    http_client: Option<reqwest::Client>,
+    allow_http: bool,
     hooks: Arc<Hooks>,
     subagent_conversation_recorder: Option<SubAgentConversationRecorder>,
     cancellation_token: CancellationToken,
@@ -525,7 +475,9 @@ impl EngineBuilder {
             subagents,
             models: Arc::new(Models::default()),
             store: Store::new(mstore),
-            web3: Arc::new(Web3SDK::not_implemented()),
+            id: Principal::anonymous(),
+            http_client: None,
+            allow_http: false,
             hooks: Arc::new(Hooks::new()),
             subagent_conversation_recorder: None,
             cancellation_token: CancellationToken::new(),
@@ -547,9 +499,33 @@ impl EngineBuilder {
         self
     }
 
-    /// Sets the Web3 or TEE client used for identity, signing, and challenges.
-    pub fn with_web3_client(mut self, web3: Arc<Web3SDK>) -> Self {
-        self.web3 = web3;
+    /// Sets the engine principal.
+    ///
+    /// It identifies the engine in its public card and in
+    /// [`RequestMeta::engine`](anda_core::RequestMeta::engine), and is the
+    /// controller of the default management policy. Without one the engine is
+    /// anonymous, and the anonymous principal never has manager access: a private
+    /// engine then needs an explicit [`Self::with_management`] policy to be callable.
+    pub fn with_id(mut self, id: Principal) -> Self {
+        self.id = id;
+        self
+    }
+
+    /// Sets the HTTP client behind `https_call` on agent and tool contexts.
+    ///
+    /// The client controls timeouts, redirects, proxies, and TLS. Without one, an
+    /// HTTPS-only client with a 10 second connect and a 120 second total timeout is
+    /// built on first use. Model providers use their own clients.
+    pub fn with_http_client(mut self, http_client: reqwest::Client) -> Self {
+        self.http_client = Some(http_client);
+        self
+    }
+
+    /// Accepts plain `http://` URLs in `https_call`. Default is `false`.
+    ///
+    /// Intended for local development and tests.
+    pub fn with_allow_http(mut self, allow_http: bool) -> Self {
+        self.allow_http = allow_http;
         self
     }
 
@@ -767,14 +743,14 @@ impl EngineBuilder {
     /// agent is selected.
     async fn assemble(self, default_agent: String) -> Result<Engine, BoxError> {
         self.check_exports()?;
-        let id = self.web3.as_ref().get_principal();
+        let id = self.id;
 
         let ctx = BaseCtx::new(
             id,
             self.info.name.clone(),
             default_agent.clone(),
             self.cancellation_token,
-            self.web3,
+            HttpClient::new(self.http_client, self.allow_http),
             self.store,
         );
 
@@ -841,15 +817,15 @@ impl EngineBuilder {
     ///
     /// This is the supported way for agent and tool authors to obtain an
     /// execution context in their own test suites without standing up a full
-    /// engine: anonymous identity and in-memory store. Not intended for
-    /// production paths.
+    /// engine: in-memory store, anonymous caller, and the configured engine id.
+    /// Not intended for production paths.
     pub fn mock_ctx(self) -> AgentCtx {
         let ctx = BaseCtx::new(
-            Principal::anonymous(),
+            self.id,
             "Mocker".to_string(),
             "Mocker".to_string(),
             self.cancellation_token,
-            self.web3,
+            HttpClient::new(self.http_client, self.allow_http),
             self.store,
         );
 
@@ -1503,7 +1479,6 @@ mod tests {
 
         let engine = Engine::builder()
             .with_cancellation_token(CancellationToken::new())
-            .with_web3_client(Arc::new(Web3SDK::not_implemented()))
             .with_model(Model::mock_implemented())
             .with_models(Arc::new(Models::default()))
             .with_store(Store::new(Arc::new(InMemory::new())))
@@ -1520,6 +1495,47 @@ mod tests {
                 .agents
                 .iter()
                 .any(|f| f.definition.name == "tools_search")
+        );
+    }
+
+    #[tokio::test]
+    async fn engine_id_identifies_the_engine_and_controls_a_private_one() {
+        let id = Principal::self_authenticating([7; 32]);
+        let build = |builder: EngineBuilder| async move {
+            builder
+                .with_info(info())
+                .register_agent(Arc::new(EchoAgent), None)
+                .unwrap()
+                .build("echo_agent".to_string())
+                .await
+                .unwrap()
+        };
+        let input = || AgentInput::new(String::new(), "hello".to_string());
+
+        let engine = build(Engine::builder().with_id(id)).await;
+        assert_eq!(engine.id(), id);
+        assert_eq!(engine.information().id, id);
+        assert_eq!(
+            Engine::builder().with_id(id).mock_ctx().base.id,
+            id,
+            "test contexts report the configured id"
+        );
+        assert!(engine.agent_run(id, input()).await.is_ok());
+        for caller in [
+            Principal::anonymous(),
+            Principal::self_authenticating([8; 32]),
+        ] {
+            assert!(engine.agent_run(caller, input()).await.is_err());
+        }
+
+        // Without an id nobody controls the default private engine.
+        let engine = build(Engine::builder()).await;
+        assert_eq!(engine.id(), Principal::anonymous());
+        assert!(
+            engine
+                .agent_run(Principal::anonymous(), input())
+                .await
+                .is_err()
         );
     }
 

@@ -20,8 +20,8 @@ type Input = Box<dyn AsyncWrite + Send + Unpin>;
 
 #[derive(Clone, PartialEq, Eq)]
 struct Owner {
-    engine: candid::Principal,
-    caller: candid::Principal,
+    engine: anda_core::Principal,
+    caller: anda_core::Principal,
     agent: String,
     scope: u128,
 }

@@ -152,13 +152,10 @@ impl VectorSearchFeaturesDyn for MockImplemented {
 /// which isolates data for each registered component.
 ///
 /// Any [`ObjectStore`] implementation can be used, including in-memory,
-/// filesystem, cloud, and IC-COSE-backed stores.
+/// filesystem, and cloud stores.
 ///
 /// You can find various implementations of [`ObjectStore`] at:
 /// <https://github.com/apache/arrow-rs/tree/main/object_store>
-///
-/// Alternatively, you can use [IC-COSE](https://github.com/ldclabs/ic-cose)'s
-/// [`ObjectStore`] implementation, which stores data on the ICP blockchain.
 #[derive(Clone)]
 pub struct Store {
     store: Arc<dyn ObjectStore>,
@@ -223,8 +220,8 @@ impl Store {
         val: bytes::Bytes,
     ) -> Result<PutResult, BoxError> {
         let full_path = path_join(namespace, path);
-        // Reject oversized objects early. Some backends (e.g. IC-COSE on ICP) hard-cap object size
-        // near this limit, so enforcing it here yields a clear error instead of a backend failure.
+        // Reject oversized objects early. Some backends hard-cap object size near this limit, so
+        // enforcing it here yields a clear error instead of a backend failure.
         if val.len() > MAX_STORE_OBJECT_SIZE {
             return Err(format!(
                 "object size {} bytes exceeds the {} byte limit (path: {})",

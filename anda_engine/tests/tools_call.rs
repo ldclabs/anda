@@ -351,7 +351,7 @@ fn call(id: &str, name: &str, args: Json) -> ToolCall {
 
 fn public_management() -> Arc<BaseManagement> {
     Arc::new(BaseManagement {
-        controller: candid::Principal::anonymous(),
+        controller: anda_core::Principal::anonymous(),
         managers: Default::default(),
         visibility: Visibility::Public,
     })
@@ -441,7 +441,7 @@ async fn wildcard_listings_omit_tools_call_and_reserved_names_cannot_be_shadowed
 
     let ctx = engine
         .ctx_with(
-            candid::Principal::anonymous(),
+            anda_core::Principal::anonymous(),
             "prompt_agent",
             "prompt_agent",
             Default::default(),
@@ -1139,7 +1139,7 @@ async fn proxy_routes_media_agents_subagents_discovery_and_reserves_resources_in
 
     let ctx = engine
         .ctx_with(
-            candid::Principal::anonymous(),
+            anda_core::Principal::anonymous(),
             "prompt_agent",
             "prompt_agent",
             Default::default(),
@@ -1403,7 +1403,7 @@ async fn tools_call_survives_model_switch_neutral_replay_and_steering_interrupti
         .unwrap();
     let ctx = engine
         .ctx_with(
-            candid::Principal::anonymous(),
+            anda_core::Principal::anonymous(),
             "prompt_agent",
             "prompt_agent",
             Default::default(),

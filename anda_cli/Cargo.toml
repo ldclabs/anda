@@ -3,27 +3,29 @@ name = "anda_cli"
 description = "The command line interface for Anda engine server."
 repository = "https://github.com/ldclabs/anda/tree/main/anda_cli"
 publish = true
-version = "0.17.5"
+version = "0.18.0"
 edition.workspace = true
 keywords.workspace = true
 categories.workspace = true
 license.workspace = true
 
 [dependencies]
-anda_core = { path = "../anda_core", version = "0.18.0" }
-anda_web3_client = { path = "../anda_web3_client", version = "0.22.0", features = [
-  "client",
-] }
-ic_cose_types = { workspace = true }
+anda_core = { path = "../anda_core", version = "0.19.0" }
+cose2 = { workspace = true }
+ed25519-dalek = { workspace = true, features = ["pem"] }
 base64 = { workspace = true }
 clap = { workspace = true }
 dotenv = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 hex = { workspace = true }
 rand = { workspace = true }
 cbor2 = { workspace = true }
+reqwest = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
+anda_engine = { path = "../anda_engine" }
+anda_engine_server = { path = "../anda_engine_server" }
 axum = { workspace = true }

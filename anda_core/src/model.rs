@@ -8,7 +8,7 @@
 //! - request metadata and usage accounting ([`RequestMeta`], [`Usage`]);
 //! - prompt documents and completion requests ([`Document`], [`Documents`], [`CompletionRequest`]).
 
-use candid::Principal;
+use ic_principal::Principal;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, json};
 use std::collections::HashMap;

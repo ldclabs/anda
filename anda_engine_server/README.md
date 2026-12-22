@@ -1,24 +1,23 @@
 # `anda_engine_server`
 
 A thin, stateless HTTP front-end that exposes one or more Anda engines over a
-signed CBOR/JSON RPC endpoint plus `.well-known` discovery routes. Agent logic,
+CBOR/JSON RPC endpoint plus `.well-known` discovery routes. Agent logic,
 tools, and any session/persistence state live in the [`anda_engine`](../anda_engine)
 runtime; this crate only authenticates callers and forwards typed requests to
 the target engine.
 
-Use `anda_engine` 0.21 to construct the `Engine` values passed to this server.
+Use `anda_engine` 0.22 to construct the `Engine` values passed to this server.
 
 ## Features
 
 - **Multi-Engine Support**: Serve multiple Anda engine instances behind one
   server, addressed by engine principal or the `default` alias.
-- **Signed RPC**: `POST /{id}` dispatches `agent_run` / `tool_call` / `information`,
+- **RPC**: `POST /{id}` dispatches `agent_run` / `tool_call` / `information`,
   with CBOR or JSON negotiated from the request `Content-Type`.
 - **Discovery**: `.well-known` routes advertise each engine's public
   `EngineCard` (only exported agents/tools) to anonymous callers.
-- **Authentication**: ICP `SignedEnvelope` verification of the request body
-  and optional bearer CWT tokens; unauthenticated callers
-  are treated as anonymous and gated by each engine's visibility policy.
+- **Authentication**: Bearer CWTs signed by trusted Ed25519 keys; unauthenticated
+  callers are treated as anonymous and gated by each engine's visibility policy.
 - **Pluggable middleware**: Compression, an optional `x-api-key` guard, and
   arbitrary axum/tower layers.
 
@@ -62,38 +61,48 @@ wrapping the previous router: registering A then B runs requests as
 
 ## Authentication contract
 
-`Bearer` and `ICP` scheme names are case-insensitive and accept one or more
-spaces before the token. Token bytes are preserved. With trusted Ed25519 keys
-configured, a bearer attempt must verify as a CWT with a valid principal in
-`sub` and an `exp` claim. The CWT verifier also checks `nbf` when present and
-allows five minutes of clock skew. Trusted keys are server-wide: bearer tokens
-are not bound to the request body or a particular engine, and this server does
-not enforce `aud` or scope claims. Engine access still depends on the resolved
+A bearer CWT is the only supported credential. It is a COSE_Sign1 message signed
+with EdDSA by one of the keys passed to `ServerBuilder::with_ed25519_pubkeys`:
+
+```rust,ignore
+let server = ServerBuilder::new()
+    .with_engines(engines, None)
+    .with_ed25519_pubkeys(vec![issuer_key]); // ed25519_dalek::VerifyingKey
+```
+
+- `sub` must be a valid principal in text form; it becomes the caller.
+- `exp` is required and `nbf` is checked when present, both with five minutes of
+  clock skew.
+- The `Bearer` scheme name is case-insensitive and accepts one or more spaces
+  before the token.
+
+Trusted keys are server-wide, and a trusted key can sign a token for **any**
+principal, so trust only issuers that may act as every caller. Tokens are **not**
+bound to the request body or to a particular engine, and this server does not
+enforce `aud` or scope claims: a captured token can be replayed until it expires.
+Issue short-lived tokens, use TLS, and set `RequestMeta::engine`, which both
+`agent_run` and `tool_call` validate. Engine access still depends on the resolved
 principal's permissions.
 
-Signed envelopes are read from `Authorization: ICP ...` or legacy `ic-auth-*`
-headers. On RPC calls the client must provide an envelope digest equal to the
-SHA3-256 hash of the received body. A malformed credential is rejected rather
-than becoming anonymous. The public engine-card GET endpoint does not use
-credentials, even when supplied; it returns no caller-specific information.
+A request without any credential is anonymous. A credential that does not verify,
+an `Authorization` scheme other than `Bearer`, and any credential sent to a server
+without trusted keys are rejected with `401` rather than becoming anonymous. The
+public engine-card GET endpoint does not use credentials, even when supplied; it
+returns no caller-specific information.
 
-Direct-key signatures authenticate the body hash but **do not provide freshness
-or automatic engine binding**. `expect_target` restricts only delegations that
-carry target lists; `now_ms` is used for delegation expiry and canister-signature
-certificates. Clients should set `RequestMeta::engine`, which both `agent_run`
-and `tool_call` validate, and use TLS. A captured direct-key request can otherwise
-be replayed, including against another engine where that principal has access.
+### Migrating from signed envelopes
 
-Requiring an explicit digest does not add cryptographic domain separation: the
-signature is still over the same body hash. Preventing replay or signatures
-obtained from another use of the same key requires a coordinated protocol change
-with freshness and domain binding across the signing library and clients.
+Servers before 0.22 also accepted ICP signed envelopes, sent as
+`Authorization: ICP ...` or `ic-auth-*` headers. These requests now return `401`.
+Envelopes let any key holder authenticate as its own principal; with CWTs, the
+server must trust the signing key first. Principals do not change, so `managers`,
+stored conversations, and other principal-keyed data keep working.
 
 ## Architecture
 
 The server is a stateless forwarder in front of the Anda engine, handling:
 - HTTP request routing and CBOR/JSON codec negotiation
-- Authentication (ICP signature verification and bearer CWT)
+- Authentication (bearer CWT)
 - Agent and tool dispatch into the target engine
 
 Session management, tool integrations (shell, filesystem, fetch, etc.), and
@@ -103,8 +112,6 @@ by this crate.
 RPC handlers release encoded parameter buffers after decoding, before awaiting
 the engine. Server discovery borrows static metadata during serialization;
 engine cards are rebuilt so refreshed dynamic tool definitions remain visible.
-Skipping SHA3 for anonymous/CWT calls remains a profiling candidate; request
-extraction and signature verification continue to use the existing body hash.
 
 ## License
 

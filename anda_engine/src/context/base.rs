@@ -4,7 +4,6 @@
 //! for all operations in the system. The [`BaseCtx`] struct implements various traits
 //! that provide access to:
 //! - [`StateFeatures`]: Context state management;
-//! - [`KeysFeatures`]: Cryptographic key operations;
 //! - [`StoreFeatures`]: Persistent storage operations;
 //! - [`CacheFeatures`]: Caching mechanisms;
 //! - [`HttpFeatures`]: HTTPs communication features.
@@ -17,17 +16,14 @@
 //!
 //! Key features:
 //! - Context depth limiting to prevent infinite nesting;
-//! - TEE (Trusted Execution Environment) integration for secure operations;
-//! - Unified interface for cryptographic operations with multiple algorithms;
 //! - Consistent error handling through BoxError;
 //! - Time tracking for operation duration.
 
 use anda_core::{
     BaseContext, BoxError, CacheExpiry, CacheFeatures, CacheStoreFeatures, CancellationToken,
-    HttpFeatures, KeysFeatures, ObjectMeta, Path, PutMode, PutResult, RequestMeta, StateFeatures,
-    StoreFeatures, derivation_path_with,
+    HttpFeatures, ObjectMeta, Path, Principal, PutMode, PutResult, RequestMeta, StateFeatures,
+    StoreFeatures,
 };
-use candid::Principal;
 use http::Extensions;
 use parking_lot::RwLock;
 use serde::{Serialize, de::DeserializeOwned};
@@ -41,13 +37,13 @@ use std::{
 const CONTEXT_MAX_DEPTH: u8 = 42;
 const CACHE_MAX_CAPACITY: u64 = 1000000;
 
-use super::{cache::CacheService, web3::Web3SDK};
+use super::{cache::CacheService, http_client::HttpClient};
 use crate::store::Store;
 
 /// Runtime context shared by engine tools and nested agent calls.
 ///
 /// `BaseCtx` owns the current agent namespace and request metadata while
-/// sharing storage, cache, Web3, and cancellation services with child contexts.
+/// sharing storage, cache, HTTP, and cancellation services with child contexts.
 #[derive(Clone)]
 pub struct BaseCtx {
     /// Agent namespace that owns this context's storage and cache view.
@@ -61,12 +57,12 @@ pub struct BaseCtx {
     // The shared start instant also identifies the request across child contexts.
     start_at: Arc<Instant>,
     pub(crate) depth: u8,
-    pub(crate) web3: Arc<Web3SDK>,
     pub(crate) state: Arc<RwLock<Extensions>>,
     pub(crate) meta: RequestMeta,
 
     cache: Arc<CacheService>,
     store: Store,
+    http: HttpClient,
 }
 
 /// Base context [`BaseContext`] implementation providing core functionality for the engine.
@@ -74,7 +70,6 @@ pub struct BaseCtx {
 /// This struct serves as the foundation for all operations in the system,
 /// providing access to:
 /// - User authentication and authorization;
-/// - Cryptographic operations;
 /// - Storage operations;
 /// - Caching mechanisms;
 /// - HTTP operations.
@@ -88,7 +83,7 @@ impl BaseCtx {
         name: String,
         agent: String,
         cancellation_token: CancellationToken,
-        web3: Arc<Web3SDK>,
+        http: HttpClient,
         store: Store,
     ) -> Self {
         let caller = Principal::anonymous();
@@ -102,7 +97,7 @@ impl BaseCtx {
             start_at: Arc::new(Instant::now()),
             cache: Arc::new(CacheService::new(CACHE_MAX_CAPACITY)),
             store,
-            web3,
+            http,
             depth: 0,
             state: Arc::new(RwLock::new(Extensions::default())),
             meta: RequestMeta::default(),
@@ -170,7 +165,7 @@ impl BaseCtx {
             start_at,
             cache: self.cache.clone(),
             store: self.store.clone(),
-            web3: self.web3.clone(),
+            http: self.http.clone(),
             depth: self.depth + 1,
             state: Arc::new(RwLock::new(state)),
             meta,
@@ -268,147 +263,6 @@ impl StateFeatures for BaseCtx {
 
     fn time_elapsed(&self) -> Duration {
         self.start_at.elapsed()
-    }
-}
-
-impl KeysFeatures for BaseCtx {
-    /// Derives a 256-bit AES-GCM key from the given derivation path.
-    async fn a256gcm_key(&self, derivation_path: Vec<Vec<u8>>) -> Result<[u8; 32], BoxError> {
-        self.web3
-            .as_ref()
-            .a256gcm_key(derivation_path_with(&self.path, derivation_path))
-            .await
-    }
-
-    /// Signs a message using Ed25519 signature scheme from the given derivation path.
-    async fn ed25519_sign_message(
-        &self,
-        derivation_path: Vec<Vec<u8>>,
-        message: &[u8],
-    ) -> Result<[u8; 64], BoxError> {
-        self.web3
-            .as_ref()
-            .ed25519_sign_message(derivation_path_with(&self.path, derivation_path), message)
-            .await
-    }
-
-    /// Verifies an Ed25519 signature from the given derivation path.
-    async fn ed25519_verify(
-        &self,
-        derivation_path: Vec<Vec<u8>>,
-        message: &[u8],
-        signature: &[u8],
-    ) -> Result<(), BoxError> {
-        self.web3
-            .as_ref()
-            .ed25519_verify(
-                derivation_path_with(&self.path, derivation_path),
-                message,
-                signature,
-            )
-            .await
-    }
-
-    /// Gets the public key for Ed25519 from the given derivation path.
-    async fn ed25519_public_key(
-        &self,
-        derivation_path: Vec<Vec<u8>>,
-    ) -> Result<[u8; 32], BoxError> {
-        self.web3
-            .as_ref()
-            .ed25519_public_key(derivation_path_with(&self.path, derivation_path))
-            .await
-    }
-
-    /// Signs a message using Secp256k1 BIP340 Schnorr signature from the given derivation path.
-    async fn secp256k1_sign_message_bip340(
-        &self,
-        derivation_path: Vec<Vec<u8>>,
-        message: &[u8],
-    ) -> Result<[u8; 64], BoxError> {
-        self.web3
-            .as_ref()
-            .secp256k1_sign_message_bip340(
-                derivation_path_with(&self.path, derivation_path),
-                message,
-            )
-            .await
-    }
-
-    /// Verifies a Secp256k1 BIP340 Schnorr signature from the given derivation path.
-    async fn secp256k1_verify_bip340(
-        &self,
-        derivation_path: Vec<Vec<u8>>,
-        message: &[u8],
-        signature: &[u8],
-    ) -> Result<(), BoxError> {
-        self.web3
-            .as_ref()
-            .secp256k1_verify_bip340(
-                derivation_path_with(&self.path, derivation_path),
-                message,
-                signature,
-            )
-            .await
-    }
-
-    /// Signs a message using Secp256k1 ECDSA signature from the given derivation path.
-    /// The message will be hashed with SHA-256 before signing.
-    async fn secp256k1_sign_message_ecdsa(
-        &self,
-        derivation_path: Vec<Vec<u8>>,
-        message: &[u8],
-    ) -> Result<[u8; 64], BoxError> {
-        self.web3
-            .as_ref()
-            .secp256k1_sign_message_ecdsa(
-                derivation_path_with(&self.path, derivation_path),
-                message,
-            )
-            .await
-    }
-
-    /// Signs a message hash using Secp256k1 ECDSA signature from the given derivation path.
-    async fn secp256k1_sign_digest_ecdsa(
-        &self,
-        derivation_path: Vec<Vec<u8>>,
-        message_hash: &[u8],
-    ) -> Result<[u8; 64], BoxError> {
-        self.web3
-            .as_ref()
-            .secp256k1_sign_digest_ecdsa(
-                derivation_path_with(&self.path, derivation_path),
-                message_hash,
-            )
-            .await
-    }
-
-    /// Verifies a Secp256k1 ECDSA signature from the given derivation path.
-    async fn secp256k1_verify_ecdsa(
-        &self,
-        derivation_path: Vec<Vec<u8>>,
-        message_hash: &[u8],
-        signature: &[u8],
-    ) -> Result<(), BoxError> {
-        self.web3
-            .as_ref()
-            .secp256k1_verify_ecdsa(
-                derivation_path_with(&self.path, derivation_path),
-                message_hash,
-                signature,
-            )
-            .await
-    }
-
-    /// Gets the compressed SEC1-encoded public key for Secp256k1 from the given derivation path.
-    async fn secp256k1_public_key(
-        &self,
-        derivation_path: Vec<Vec<u8>>,
-    ) -> Result<[u8; 33], BoxError> {
-        self.web3
-            .as_ref()
-            .secp256k1_public_key(derivation_path_with(&self.path, derivation_path))
-            .await
     }
 }
 
@@ -549,60 +403,13 @@ impl HttpFeatures for BaseCtx {
         headers: Option<http::HeaderMap>,
         body: Option<Vec<u8>>,
     ) -> Result<reqwest::Response, BoxError> {
-        self.web3
-            .as_ref()
-            .https_call(url, method, headers, body)
-            .await
-    }
-
-    /// Makes a signed HTTPs request with message authentication.
-    ///
-    /// # Arguments
-    /// * `url` - Target URL;
-    /// * `method` - HTTP method (GET, POST, etc.);
-    /// * `message_digest` - 32-byte message digest for signing;
-    /// * `headers` - Optional HTTP headers;
-    /// * `body` - Optional request body (default empty).
-    async fn https_signed_call(
-        &self,
-        url: &str,
-        method: http::Method,
-        message_digest: [u8; 32],
-        headers: Option<http::HeaderMap>,
-        body: Option<Vec<u8>>, // default is empty
-    ) -> Result<reqwest::Response, BoxError> {
-        self.web3
-            .as_ref()
-            .https_signed_call(url, method, message_digest, headers, body)
-            .await
-    }
-
-    /// Makes a signed CBOR-encoded RPC call.
-    ///
-    /// # Arguments
-    /// * `endpoint` - URL endpoint to send the request to;
-    /// * `method` - RPC method name to call;
-    /// * `args` - Arguments to serialize as CBOR and send with the request.
-    async fn https_signed_rpc<T>(
-        &self,
-        endpoint: &str,
-        method: &str,
-        args: impl Serialize + Send,
-    ) -> Result<T, BoxError>
-    where
-        T: DeserializeOwned,
-    {
-        self.web3
-            .as_ref()
-            .https_signed_rpc(endpoint, method, args)
-            .await
+        self.http.call(url, method, headers, body).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anda_core::AgentOutput;
     use bytes::Bytes;
 
     use crate::store::{InMemory, Store};
@@ -613,7 +420,7 @@ mod tests {
             "EngineName".to_string(),
             "root_agent".to_string(),
             CancellationToken::new(),
-            Arc::new(Web3SDK::not_implemented()),
+            HttpClient::default(),
             Store::new(Arc::new(InMemory::new())),
         )
     }
@@ -761,60 +568,14 @@ mod tests {
         assert!(ctx.cache_delete("c").await);
         assert!(!ctx.cache_delete("c").await);
 
-        assert!(ctx.a256gcm_key(Vec::new()).await.is_err());
-        assert!(ctx.ed25519_sign_message(Vec::new(), b"m").await.is_err());
-        assert!(
-            ctx.ed25519_verify(Vec::new(), b"m", &[0; 64])
+        // Child contexts share the root URL policy.
+        let child = ctx.child("worker".into(), "worker".into()).unwrap();
+        for ctx in [&ctx, &child] {
+            let err = ctx
+                .https_call("http://example.test", http::Method::GET, None, None)
                 .await
-                .is_err()
-        );
-        assert!(ctx.ed25519_public_key(Vec::new()).await.is_err());
-        assert!(
-            ctx.secp256k1_sign_message_bip340(Vec::new(), b"m")
-                .await
-                .is_err()
-        );
-        assert!(
-            ctx.secp256k1_verify_bip340(Vec::new(), b"m", &[0; 64])
-                .await
-                .is_err()
-        );
-        assert!(
-            ctx.secp256k1_sign_message_ecdsa(Vec::new(), b"m")
-                .await
-                .is_err()
-        );
-        assert!(
-            ctx.secp256k1_sign_digest_ecdsa(Vec::new(), &[0; 32])
-                .await
-                .is_err()
-        );
-        assert!(
-            ctx.secp256k1_verify_ecdsa(Vec::new(), &[0; 32], &[0; 64])
-                .await
-                .is_err()
-        );
-        assert!(ctx.secp256k1_public_key(Vec::new()).await.is_err());
-
-        assert!(
-            ctx.https_call("https://example.test", http::Method::GET, None, None)
-                .await
-                .is_err()
-        );
-        assert!(
-            ctx.https_signed_call(
-                "https://example.test",
-                http::Method::POST,
-                [0; 32],
-                None,
-                None,
-            )
-            .await
-            .is_err()
-        );
-        let rpc: Result<AgentOutput, BoxError> = ctx
-            .https_signed_rpc("https://example.test/rpc", "agent_run", &())
-            .await;
-        assert!(rpc.is_err());
+                .unwrap_err();
+            assert!(err.to_string().contains("scheme must be https"));
+        }
     }
 }

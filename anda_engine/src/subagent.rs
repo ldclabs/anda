@@ -7,11 +7,10 @@
 
 use anda_core::{
     Agent, AgentContext, AgentOutput, BoxError, CompletionRequest, ContentPart, FunctionDefinition,
-    Json, Message, ModelEffort, Path, PromptCommand, PutMode, Resource, StateFeatures,
+    Json, Message, ModelEffort, Path, Principal, PromptCommand, PutMode, Resource, StateFeatures,
     StoreFeatures, ToolOutput, Usage, select_resources, validate_function_name,
 };
 use async_trait::async_trait;
-use candid::Principal;
 use cbor2::{from_slice, to_canonical_vec};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};

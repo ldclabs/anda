@@ -26,7 +26,7 @@ The core engine lets developers register agents and tools, route model requests 
    `CompletionRunner` handles iterative model turns, tool calls, agent calls, usage accounting, artifacts, steering messages, follow-up messages, cancellation, and compact continuation handoffs for long-running sessions, which the model can also trigger itself at a task boundary with a handoff it writes. Subagents add root-scoped identity, turn-completion events, bounded messaging and shared budgets, with opt-in idle checkpoints and explicit context handoffs. See [subagent lifecycle](./docs/subagents.md).
 
 4. **Scoped execution context**
-   `BaseCtx` and `AgentCtx` provide isolated state, cache, object storage, HTTP calls, signed calls, cancellation, and child contexts for each agent or tool.
+   `BaseCtx` and `AgentCtx` provide isolated state, cache, object storage, HTTP calls, cancellation, and child contexts for each agent or tool.
 
 5. **Extensible memory and skills**
    Optional extensions provide conversation storage, KIP-based memory tools, filesystem access, shell execution, fetch, notes, todos, and file-backed skills. Coding agents can opt into a shell/session/patch bundle with bounded output, supervised processes, and optional macOS/Linux process sandboxing; restricted file agents can register filesystem tools without granting shell access. File-backed skills include bounded catalogs, stable identities, paginated package resource reads, explicit-use policies, and host-owned dependency preflight.
@@ -50,8 +50,7 @@ anda/
 ├── anda_cli/              # Command-line interface for Anda engine servers
 ├── anda_core/             # Core traits, types, and runtime contracts
 ├── anda_engine/           # Agent runtime, orchestration, contexts, models, and extensions
-├── anda_engine_server/    # HTTP server for serving one or more Anda engines
-└── anda_web3_client/      # Web3 client for non-TEE environments
+└── anda_engine_server/    # HTTP server for serving one or more Anda engines
 ```
 
 ### How to Use and Contribute

@@ -1,8 +1,8 @@
-use candid::Principal;
 use ic_auth_types::{ByteArrayB64, ByteBufB64};
-use ic_cose_types::cose::sha3_256;
+use ic_principal::Principal;
 use jiff::{Timestamp, tz::Offset};
 use serde::Serialize;
+use sha3::{Digest, Sha3_256};
 
 use anda_db_schema::{Json, Map};
 
@@ -80,7 +80,8 @@ pub fn update_resources(user: &Principal, resources: Vec<Resource>) -> Vec<Resou
         .into_iter()
         .map(|mut r| {
             if let Some(blob) = &r.blob {
-                r.hash = Some(sha3_256(blob).into());
+                let hash: [u8; 32] = Sha3_256::digest(blob.as_slice()).into();
+                r.hash = Some(hash.into());
             }
 
             if r._id == 0 {
@@ -232,7 +233,13 @@ mod tests {
                     |value| value.ends_with("+00:00") && value.parse::<Timestamp>().is_ok()
                 )
         );
-        assert_eq!(updated[1].hash, Some(sha3_256(&[1, 2, 3]).into()));
+        // SHA3-256 of `[1, 2, 3]`: persisted hashes must stay comparable.
+        let expected: [u8; 32] = [
+            0xfd, 0x17, 0x80, 0xa6, 0xfc, 0x9e, 0xe0, 0xda, 0xb2, 0x6c, 0xeb, 0x4b, 0x39, 0x41,
+            0xab, 0x03, 0xe6, 0x6c, 0xcd, 0x97, 0x0d, 0x1d, 0xb9, 0x16, 0x12, 0xc6, 0x6d, 0xf4,
+            0x51, 0x5b, 0x0a, 0x0a,
+        ];
+        assert_eq!(updated[1].hash, Some(expected.into()));
     }
 
     #[test]

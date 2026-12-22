@@ -5,8 +5,8 @@
 //! implementations keep CBOR byte strings intact, so RPC bodies round-trip
 //! without a lossy `serde_json::Value` intermediate.
 
-use candid::Principal;
 use ic_auth_types::ByteBufB64;
+use ic_principal::Principal;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use std::str::FromStr;
@@ -417,7 +417,7 @@ pub fn inline_data_from_data_url(data_url: &str) -> Option<(ByteBufB64, String)>
 /// buffering exposes.
 ///
 /// Serde's buffering deserializes fields with `is_human_readable() == true`
-/// regardless of the wire format, which drives `candid::Principal` into its
+/// regardless of the wire format, which drives `Principal` into its
 /// Candid-framed byte path and rejects raw CBOR principal bytes. Decoding via
 /// `deserialize_any` with a visitor that accepts both text and raw bytes avoids
 /// that mismatch.

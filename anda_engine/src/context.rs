@@ -2,7 +2,7 @@
 //!
 //! Contexts carry the runtime capabilities exposed to [`anda_core`] agents and
 //! tools: caller identity, request metadata, cancellation, scoped cache, object
-//! storage, HTTP calls, Web3 signing, and per-session state. Contexts are
+//! storage, HTTP calls, and per-session state. Contexts are
 //! hierarchical so each agent or tool receives a scoped namespace while sharing
 //! the same underlying runtime resources.
 
@@ -12,9 +12,9 @@ mod cache;
 mod compaction;
 mod dispatch;
 mod engine;
+mod http_client;
 mod runner;
 mod tool;
-mod web3;
 
 #[cfg(test)]
 pub(crate) mod test_fixtures;
@@ -26,6 +26,6 @@ pub use compaction::{
 };
 pub use dispatch::{CallableDispatch, RequestCatalog, RequestToolCatalog};
 pub use engine::*;
+pub(crate) use http_client::HttpClient;
 pub use runner::*;
 pub use tool::*;
-pub use web3::*;

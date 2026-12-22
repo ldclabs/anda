@@ -1,29 +1,23 @@
-//! HTTP utilities for CBOR and Candid RPC calls.
-//!
-//! This module provides functionality for:
-//! - Making CBOR-encoded RPC calls;
-//! - Making Candid-encoded canister calls;
-//! - Handling HTTP requests and responses;
-//! - Error handling for RPC operations.
+//! HTTP utilities for CBOR RPC calls.
 //!
 //! The main types are:
 //! - [`RPCRequest`]: Represents a generic RPC request with CBOR-encoded parameters;
-//! - [`CanisterRequestRef`]: Represents a canister-specific request with Candid-encoded parameters;
 //! - [`RPCResponse`]: Represents a response from an RPC call;
 //! - [`HttpRPCError`]: Represents possible errors during RPC operations.
 //!
 //! The main functions are:
 //! - [`http_rpc`]: Makes a generic CBOR-encoded RPC call;
-//! - [`canister_rpc`]: Makes a canister-specific RPC call with Candid encoding;
-//! - [`cbor_rpc`]: Sends a raw CBOR-encoded request and returns the remote payload.
+//! - [`cbor_rpc`]: Sends a raw CBOR-encoded request and returns the remote payload;
+//! - [`check_http_url`]: Validates an outbound HTTP(S) endpoint.
 
-use candid::{CandidType, Principal, decode_args, encode_args, utils::ArgumentEncoder};
 use cbor2::{from_slice, to_canonical_vec};
 use http::header;
 use ic_auth_types::ByteBufB64;
 use reqwest::Client;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fmt::{Debug, Display};
+
+use crate::BoxError;
 
 /// MIME type used for CBOR-encoded RPC request and response bodies.
 pub const CONTENT_TYPE_CBOR: &str = "application/cbor";
@@ -35,8 +29,8 @@ pub const CONTENT_TYPE_TEXT: &str = "text/plain";
 /// Maximum size, in bytes, accepted for a CBOR RPC success response body.
 ///
 /// `reqwest` does not bound response bodies by default, so this cap protects the
-/// calling process (including memory-constrained TEEs) against a hostile or
-/// misbehaving remote returning an unbounded payload.
+/// calling process against a hostile or misbehaving remote returning an unbounded
+/// payload.
 pub const MAX_RPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum number of bytes retained from a remote error response body.
@@ -81,25 +75,9 @@ pub struct RPCRequestRef<'a> {
     pub params: &'a ByteBufB64,
 }
 
-/// Borrowed request to an ICP canister with Candid-encoded parameters.
-#[derive(Clone, Debug, Serialize)]
-pub struct CanisterRequestRef<'a> {
-    /// The target canister's principal ID
-    pub canister: &'a Principal,
-    /// The method name to call on the canister
-    pub method: &'a str,
-    /// Candid-encoded parameters for the canister call.
-    /// Parameters should be provided as a tuple, where each element represents a single argument.
-    /// Examples:
-    /// - `()`: No arguments;
-    /// - `(1,)`: Single argument;
-    /// - `(1, "hello", 3.14)`: Three arguments.
-    pub params: &'a ByteBufB64,
-}
-
 /// RPC response payload returned by remote engines.
 ///
-/// `Ok` contains the CBOR or Candid encoded success payload. `Err` contains a
+/// `Ok` contains the encoded success payload. `Err` contains a
 /// remote error message.
 pub type RPCResponse = Result<ByteBufB64, String>;
 
@@ -118,7 +96,7 @@ pub struct ListObject<T> {
     pub next_page_token: Option<String>,
 }
 
-/// Errors returned by [`http_rpc`], [`canister_rpc`], and [`cbor_rpc`].
+/// Errors returned by [`http_rpc`] and [`cbor_rpc`].
 #[derive(Debug, thiserror::Error)]
 pub enum HttpRPCError {
     /// The request body could not be encoded or the HTTP request failed.
@@ -126,7 +104,7 @@ pub enum HttpRPCError {
     RequestError {
         /// Remote endpoint URL used for the RPC request.
         endpoint: String,
-        /// RPC path, method, or canister identifier associated with the request.
+        /// RPC path or method associated with the request.
         path: String,
         /// Underlying request or encoding error.
         error: String,
@@ -137,7 +115,7 @@ pub enum HttpRPCError {
     ResponseError {
         /// Remote endpoint URL used for the RPC request.
         endpoint: String,
-        /// RPC path, method, or canister identifier associated with the response.
+        /// RPC path or method associated with the response.
         path: String,
         /// HTTP status code returned by the remote endpoint.
         status: u16,
@@ -153,7 +131,7 @@ pub enum HttpRPCError {
     RemoteError {
         /// Remote endpoint URL used for the RPC request.
         endpoint: String,
-        /// RPC path, method, or canister identifier associated with the request.
+        /// RPC path or method associated with the request.
         path: String,
         /// Error message reported by the remote endpoint.
         error: String,
@@ -164,7 +142,7 @@ pub enum HttpRPCError {
     ResultError {
         /// Remote endpoint URL used for the RPC request.
         endpoint: String,
-        /// RPC path, method, or canister identifier associated with the result.
+        /// RPC path or method associated with the result.
         path: String,
         /// Underlying payload decoding error.
         error: String,
@@ -219,42 +197,33 @@ where
     from_slice(&res[..]).map_err(|e| HttpRPCError::result(endpoint, &method, e))
 }
 
-/// Calls a canister method through a remote endpoint using Candid-encoded arguments.
+/// Validates that `url` is a well-formed HTTP(S) endpoint and returns it parsed.
 ///
-/// Errors report `endpoint` as given and `path` as `{canister}/{method}`.
+/// Only the `https` scheme is accepted unless `allow_http` is set, which is meant
+/// for local development. Every other scheme (`file`, `ftp`, `data`, ...) is
+/// rejected, and the URL must carry a host.
 ///
-/// # Arguments
-/// * `client` - HTTP client to use for the request.
-/// * `endpoint` - URL endpoint to send the request to.
-/// * `canister` - Target canister's principal ID.
-/// * `method` - Method name to call on the canister.
-/// * `args` - Arguments to encode using Candid.
+/// Embedded userinfo is rejected: in `https://api.trusted.example@evil.tld/` the
+/// authority is `evil.tld`, but the text reads as the trusted host. That mismatch
+/// would send the request, and any credential it carries, to the attacker's host.
 ///
-/// # Returns
-/// Result with either the deserialized response or an [`HttpRPCError`].
-pub async fn canister_rpc<In, Out>(
-    client: &Client,
-    endpoint: &str,
-    canister: &Principal,
-    method: &str,
-    args: In,
-) -> Result<Out, HttpRPCError>
-where
-    In: ArgumentEncoder,
-    Out: CandidType + for<'a> candid::Deserialize<'a>,
-{
-    let path = format!("{canister}/{method}");
-    let args = encode_args(args).map_err(|e| HttpRPCError::request(endpoint, &path, e))?;
-    let req = to_canonical_vec(&CanisterRequestRef {
-        canister,
-        method,
-        params: &ByteBufB64::from(args),
-    })
-    .map_err(|e| HttpRPCError::request(endpoint, &path, e))?;
-
-    let res = cbor_rpc(client, endpoint, &path, None, req).await?;
-    let (out,): (Out,) = decode_args(&res).map_err(|e| HttpRPCError::result(endpoint, &path, e))?;
-    Ok(out)
+/// This is a syntactic guard, not an SSRF firewall: it does not block private,
+/// loopback, or link-local hosts (e.g. cloud metadata at `169.254.169.254`), and
+/// it does not re-validate redirect hops.
+pub fn check_http_url(url: &str, allow_http: bool) -> Result<reqwest::Url, BoxError> {
+    let parsed = reqwest::Url::parse(url).map_err(|err| format!("Invalid url: {err}"))?;
+    let scheme = parsed.scheme();
+    if scheme != "https" && !(allow_http && scheme == "http") {
+        let expected = if allow_http { "http or https" } else { "https" };
+        return Err(format!("Invalid url: scheme must be {expected}").into());
+    }
+    if !parsed.has_host() {
+        return Err("Invalid url: missing host".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Invalid url: embedded userinfo is not allowed".into());
+    }
+    Ok(parsed)
 }
 
 /// Sends a raw CBOR RPC request and returns the remote payload.
@@ -396,18 +365,6 @@ mod tests {
         }
     }
 
-    struct FailingArgs;
-
-    impl ArgumentEncoder for FailingArgs {
-        fn encode(self, _ser: &mut candid::ser::IDLBuilder) -> candid::Result<()> {
-            Err(candid::Error::msg("encode failed"))
-        }
-
-        fn encode_ref(&self, _ser: &mut candid::ser::IDLBuilder) -> candid::Result<()> {
-            Err(candid::Error::msg("encode failed"))
-        }
-    }
-
     async fn handler(
         State(state): State<SharedState>,
         headers: HeaderMap,
@@ -514,24 +471,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn canister_rpc_sends_cbor_wrapped_candid_and_decodes_response() {
-        let encoded = encode_args(("hello".to_string(),)).unwrap();
-        let (endpoint, state) =
-            spawn_server(StatusCode::OK, rpc_response(Ok(ByteBufB64::from(encoded)))).await;
-        let canister = Principal::anonymous();
-
-        let output: String = canister_rpc(&client(), &endpoint, &canister, "greet", ("anda",))
-            .await
-            .unwrap();
-        assert_eq!(output, "hello");
-
-        let req = recorded(&state);
-        let value: cbor2::Value = from_slice(&req.body[..]).unwrap();
-        let text = format!("{value:?}");
-        assert!(text.contains("greet"));
-    }
-
-    #[tokio::test]
     async fn cbor_rpc_reports_http_remote_and_decode_errors() {
         let (endpoint, _) = spawn_server(StatusCode::BAD_REQUEST, b"bad request".to_vec()).await;
         let err = cbor_rpc(&client(), &endpoint, "path", None, Vec::new())
@@ -581,17 +520,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_and_canister_rpc_report_payload_decode_errors() {
+    async fn http_rpc_reports_payload_decode_errors() {
         let (endpoint, _) = spawn_server(StatusCode::OK, rpc_success(&"not a number")).await;
         let err = http_rpc::<u64>(&client(), &endpoint, "number", &()).await;
-        assert!(matches!(err, Err(HttpRPCError::ResultError { .. })));
-
-        let encoded = encode_args(("not a number".to_string(),)).unwrap();
-        let (endpoint, _) =
-            spawn_server(StatusCode::OK, rpc_response(Ok(ByteBufB64::from(encoded)))).await;
-        let err =
-            canister_rpc::<_, u64>(&client(), &endpoint, &Principal::anonymous(), "number", ())
-                .await;
         assert!(matches!(err, Err(HttpRPCError::ResultError { .. })));
     }
 
@@ -613,52 +544,29 @@ mod tests {
                 ..
             } if path == "serialize" && error.contains("serialize failed")
         ));
-
-        let err = canister_rpc::<_, String>(
-            &client(),
-            "http://127.0.0.1:1",
-            &Principal::anonymous(),
-            "encode",
-            FailingArgs,
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            HttpRPCError::RequestError {
-                endpoint,
-                path,
-                error,
-            } if endpoint == "http://127.0.0.1:1"
-                && path == format!("{}/encode", Principal::anonymous())
-                && error.contains("encode failed")
-        ));
     }
 
-    #[tokio::test]
-    async fn canister_rpc_reports_canister_and_method_in_every_error() {
-        let canister = Principal::anonymous();
-        let expected_path = format!("{canister}/greet");
+    #[test]
+    fn check_http_url_limits_schemes_hosts_and_userinfo() {
+        assert_eq!(
+            check_http_url("https://engine.example/default", false)
+                .unwrap()
+                .as_str(),
+            "https://engine.example/default"
+        );
+        assert!(check_http_url("http://127.0.0.1:8042/default", true).is_ok());
 
-        // Transport failures carry the same context as encode/decode failures.
-        let err =
-            canister_rpc::<_, String>(&client(), "http://127.0.0.1:1", &canister, "greet", ())
-                .await
-                .unwrap_err();
-        assert!(matches!(
-            err,
-            HttpRPCError::RequestError { ref endpoint, ref path, .. }
-                if endpoint == "http://127.0.0.1:1" && *path == expected_path
-        ));
-
-        let (endpoint, _) = spawn_server(StatusCode::BAD_REQUEST, b"nope".to_vec()).await;
-        let err = canister_rpc::<_, String>(&client(), &endpoint, &canister, "greet", ())
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            HttpRPCError::ResponseError { ref path, status: 400, .. } if *path == expected_path
-        ));
+        for (url, allow_http, expected) in [
+            ("http://engine.example", false, "scheme must be https"),
+            ("file:///etc/passwd", true, "scheme must be http or https"),
+            ("not-a-url", true, "Invalid url"),
+            ("https://trusted@evil.example/", false, "userinfo"),
+            ("https://trusted:pw@evil.example/", false, "userinfo"),
+            ("http://:pw@evil.example/", true, "userinfo"),
+        ] {
+            let err = check_http_url(url, allow_http).unwrap_err().to_string();
+            assert!(err.contains(expected), "{url}: {err}");
+        }
     }
 
     #[tokio::test]

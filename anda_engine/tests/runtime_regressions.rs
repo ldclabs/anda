@@ -177,7 +177,7 @@ async fn subagent_session_status_is_caller_scoped() {
     };
     agent
         .run(
-            ctx.with_caller(candid::Principal::self_authenticating([1])),
+            ctx.with_caller(anda_core::Principal::self_authenticating([1])),
             json!({"prompt":"caller A private text", "session":"shared"}).to_string(),
             vec![],
         )
@@ -188,7 +188,7 @@ async fn subagent_session_status_is_caller_scoped() {
         tokio::task::yield_now().await;
         let out = agent
             .run(
-                ctx.with_caller(candid::Principal::self_authenticating([2])),
+                ctx.with_caller(anda_core::Principal::self_authenticating([2])),
                 json!({"prompt":"/status", "session":"shared"}).to_string(),
                 vec![],
             )
@@ -220,7 +220,7 @@ impl Hook for RejectEnd {
 async fn end_hook_failure_still_releases_later_lease() {
     let ctx = Engine::builder()
         .mock_ctx()
-        .with_caller(candid::Principal::self_authenticating([1]));
+        .with_caller(anda_core::Principal::self_authenticating([1]));
     let mut hooks = Hooks::new();
     hooks.add(Box::new(RejectEnd));
     hooks.add(Box::new(SingleThreadHook::new(Duration::from_secs(60))));
@@ -702,8 +702,8 @@ async fn callers_with_the_same_session_id_remain_independent() {
         name: "worker".into(),
         ..Default::default()
     };
-    let a = candid::Principal::self_authenticating([1]);
-    let b = candid::Principal::self_authenticating([2]);
+    let a = anda_core::Principal::self_authenticating([1]);
+    let b = anda_core::Principal::self_authenticating([2]);
     // Each verified caller retains its own host-created root context across follow-up calls.
     let contexts = [
         (ctx.with_caller(a), "private-a"),
