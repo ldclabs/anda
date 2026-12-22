@@ -160,6 +160,10 @@ pub struct AgentOutput {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub tools_usage: HashMap<String, Usage>,
 
+    /// Outcome statistics for each tool or agent this agent called directly.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub tools_stats: HashMap<String, ToolStats>,
+
     /// Failure reason if execution failed. `None` indicates success.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failed_reason: Option<String>,
@@ -421,6 +425,40 @@ impl Usage {
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.cached_tokens = self.cached_tokens.saturating_add(other.cached_tokens);
         self.requests = self.requests.saturating_add(other.requests);
+    }
+}
+
+/// How the calls to one tool or agent went, to find those that fail, truncate, or stall.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ToolStats {
+    /// Number of calls.
+    pub calls: u64,
+
+    /// Calls that returned an error to the model.
+    pub errors: u64,
+
+    /// Calls whose output reached the model incomplete.
+    pub truncated: u64,
+
+    /// Bytes of output text sent to the model.
+    pub output_bytes: u64,
+
+    /// Total execution time in milliseconds.
+    pub elapsed_ms: u64,
+
+    /// Execution time of the slowest call in milliseconds.
+    pub max_elapsed_ms: u64,
+}
+
+impl ToolStats {
+    /// Adds the statistics of other calls to the same tool.
+    pub fn accumulate(&mut self, other: &ToolStats) {
+        self.calls = self.calls.saturating_add(other.calls);
+        self.errors = self.errors.saturating_add(other.errors);
+        self.truncated = self.truncated.saturating_add(other.truncated);
+        self.output_bytes = self.output_bytes.saturating_add(other.output_bytes);
+        self.elapsed_ms = self.elapsed_ms.saturating_add(other.elapsed_ms);
+        self.max_elapsed_ms = self.max_elapsed_ms.max(other.max_elapsed_ms);
     }
 }
 

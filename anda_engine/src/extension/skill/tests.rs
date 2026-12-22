@@ -1,10 +1,22 @@
 use super::*;
 use crate::{context::BaseCtx, engine::EngineBuilder, subagent::SubAgentSet};
+use anda_core::{Json, Tool, ToolOutput};
 use serde_json::json;
 use std::sync::Arc;
 
 fn mock_ctx() -> BaseCtx {
     EngineBuilder::new().mock_ctx().base
+}
+
+/// Reads a skill the way the model does.
+async fn read_skill(mgr: &Arc<SkillManager>, args: Json) -> Result<ToolOutput<Json>, BoxError> {
+    SkillsReadTool::new(mgr.clone())
+        .call_raw(mock_ctx(), args, Vec::new())
+        .await
+}
+
+fn skill(name: &str) -> Json {
+    json!({"skill": name, "resource": null, "cursor": null})
 }
 
 /// Builds a `SKILL.md`; `frontmatter` holds extra raw YAML lines such as
@@ -26,14 +38,19 @@ fn skill_md(name: &str, description: &str, body: &str, frontmatter: &[&str]) -> 
 // -- Tool definition --
 
 #[test]
-fn skill_manager_tool_definition_schema() {
-    let mgr = SkillManager::new(PathBuf::from("/tmp/skills"));
-    let def = mgr.definition();
-    assert_eq!(def.name, "skills_manager");
+fn skills_read_tool_definition_schema() {
+    let mgr = Arc::new(SkillManager::new(PathBuf::from("/tmp/skills")));
+    let def = SkillsReadTool::new(mgr.clone()).definition();
+    assert_eq!(def.name, "skills_read");
     assert!(def.description.contains("Agent Skills specification"));
     assert_eq!(def.parameters["additionalProperties"], json!(false));
-    assert_eq!(def.parameters["required"], json!(["name"]));
-    assert!(def.parameters["properties"].get("action").is_none());
+    assert_eq!(
+        def.parameters["required"],
+        json!(["skill", "resource", "cursor"])
+    );
+    // One tool reads skills; it does not come with a second one under another name.
+    let tools = mgr.tools().unwrap();
+    assert_eq!(tools.definitions(None).len(), 2);
 }
 
 // -- integration: load and read --
@@ -77,7 +94,7 @@ Beta instructions.
     .await
     .unwrap();
 
-    let mgr = SkillManager::new(tmp.clone());
+    let mgr = Arc::new(SkillManager::new(tmp.clone()));
     mgr.load().await.unwrap();
 
     // Alpha declares no execution mode, so it stays inline: loaded and readable, never
@@ -98,17 +115,14 @@ Beta instructions.
     let beta_skill = mgr.get_skill("skill_beta_skill").unwrap();
     assert_eq!(beta_skill.frontmatter.license.as_deref(), Some("MIT"));
 
-    let beta_content = mgr
-        .call_raw(mock_ctx(), json!({ "name": "beta-skill" }), Vec::new())
-        .await
-        .unwrap();
+    let beta_content = read_skill(&mgr, skill("beta-skill")).await.unwrap();
     assert_eq!(beta_content.output["name"], json!("beta-skill"));
     assert_eq!(beta_content.output["execution"], json!("subagent"));
     assert_eq!(
         beta_content.output["callable"],
         json!("SA_skill_beta_skill")
     );
-    assert_eq!(beta_content.output["path"], json!("beta-skill/SKILL.md"));
+    assert_eq!(beta_content.output["resource"], json!("SKILL.md"));
     assert_eq!(
         beta_content.output["base_dir"],
         json!(tmp.join("beta-skill").display().to_string())
@@ -121,12 +135,9 @@ Beta instructions.
     );
 
     // An inline skill reports no callable; the agent follows the returned content itself.
-    let alpha_content = mgr
-        .call_raw(mock_ctx(), json!({ "name": "alpha" }), Vec::new())
-        .await
-        .unwrap();
+    let alpha_content = read_skill(&mgr, skill("alpha")).await.unwrap();
     assert_eq!(alpha_content.output["execution"], json!("inline"));
-    assert!(alpha_content.output.get("callable").is_none());
+    assert!(alpha_content.output["callable"].is_null());
 
     // Gamma delegates without declaring tools, so it inherits the manager defaults.
     tokio::fs::create_dir_all(tmp.join("gamma")).await.unwrap();
@@ -197,12 +208,10 @@ async fn reading_a_skill_refreshes_the_materialized_subagent() {
     .await
     .unwrap();
 
-    let mgr = SkillManager::new(root.clone());
+    let mgr = Arc::new(SkillManager::new(root.clone()));
 
     // A direct read loads a newly created skill without requiring a separate full reload.
-    mgr.call_raw(mock_ctx(), json!({"name": "alpha"}), Vec::new())
-        .await
-        .unwrap();
+    read_skill(&mgr, skill("alpha")).await.unwrap();
     let before = mgr
         .get_lowercase("skill_alpha")
         .expect("the directly read skill must be callable");
@@ -219,9 +228,7 @@ async fn reading_a_skill_refreshes_the_materialized_subagent() {
     )
     .await
     .unwrap();
-    mgr.call_raw(mock_ctx(), json!({"name": "alpha"}), Vec::new())
-        .await
-        .unwrap();
+    read_skill(&mgr, skill("alpha")).await.unwrap();
 
     let after = mgr
         .get_lowercase("skill_alpha")
@@ -249,10 +256,7 @@ async fn reading_a_skill_refreshes_the_materialized_subagent() {
     )
     .await
     .unwrap();
-    let output = mgr
-        .call_raw(mock_ctx(), json!({"name": "alpha"}), Vec::new())
-        .await
-        .unwrap();
+    let output = read_skill(&mgr, skill("alpha")).await.unwrap();
     assert_eq!(output.output["execution"], json!("inline"));
     assert!(mgr.get_lowercase("skill_alpha").is_none());
     assert!(mgr.list().contains_key("skill_alpha"));
@@ -304,17 +308,14 @@ async fn load_and_read_platform_encoded_skill_file_when_available() {
         .await
         .unwrap();
 
-    let mgr = SkillManager::new(tmp.clone());
+    let mgr = Arc::new(SkillManager::new(tmp.clone()));
     mgr.load().await.unwrap();
 
     assert!(mgr.contains_lowercase("skill_legacy_skill"));
     let agent = mgr.get_lowercase("skill_legacy_skill").unwrap();
     assert!(agent.instructions.contains(&body));
 
-    let output = mgr
-        .call_raw(mock_ctx(), json!({ "name": "legacy-skill" }), Vec::new())
-        .await
-        .unwrap();
+    let output = read_skill(&mgr, skill("legacy-skill")).await.unwrap();
     assert_eq!(output.output["name"], json!("legacy-skill"));
     assert!(output.output["content"].as_str().unwrap().contains(&body));
 
@@ -359,10 +360,10 @@ async fn load_and_read_from_multiple_dirs() {
     .await
     .unwrap();
 
-    let mgr = SkillManager::new_with_dirs(
+    let mgr = Arc::new(SkillManager::new_with_dirs(
         default_dir.clone(),
         vec![extra_dir.clone(), default_dir.clone()],
-    );
+    ));
     let expected_dirs = vec![default_dir.clone(), extra_dir.clone()];
     assert_eq!(mgr.default_skills_dir(), default_dir.as_path());
     assert_eq!(mgr.skills_dirs(), expected_dirs.as_slice());
@@ -372,13 +373,10 @@ async fn load_and_read_from_multiple_dirs() {
     assert!(mgr.list().contains_key("skill_alpha"));
     assert!(mgr.contains_lowercase("skill_beta"));
 
-    let beta_content = mgr
-        .call_raw(mock_ctx(), json!({ "name": "beta" }), Vec::new())
-        .await
-        .unwrap();
+    let beta_content = read_skill(&mgr, skill("beta")).await.unwrap();
     assert_eq!(beta_content.output["name"], json!("beta"));
     assert_eq!(beta_content.output["callable"], json!("SA_skill_beta"));
-    assert_eq!(beta_content.output["path"], json!("beta/SKILL.md"));
+    assert_eq!(beta_content.output["resource"], json!("SKILL.md"));
     assert!(
         beta_content.output["content"]
             .as_str()
@@ -388,7 +386,7 @@ async fn load_and_read_from_multiple_dirs() {
 
     // Creation workflows should keep using the original default directory.
     assert!(mgr.default_skills_dir().ends_with("default"));
-    let description = mgr.description();
+    let description = mgr.reader_description();
     assert!(description.contains(&format!(
         "Skill directories: {}, {}.",
         default_dir.display(),
@@ -457,7 +455,7 @@ async fn manager_custom_options_lists_subagents_and_selects_resource_paths() {
             .with_description("custom skill reader".to_string())
             .with_default_skill_tools(vec!["read_file".to_string(), "todo".to_string()]),
     );
-    assert_eq!(mgr.description(), "custom skill reader");
+    assert_eq!(mgr.reader_description(), "custom skill reader");
     assert_eq!(mgr.list().len(), 0);
 
     mgr.load().await.unwrap();
@@ -465,7 +463,7 @@ async fn manager_custom_options_lists_subagents_and_selects_resource_paths() {
 
     // Inline skills are in no tool list, so the description carries the resident catalog:
     // without it the model would have to guess that `inline-one` exists.
-    let description = mgr.description();
+    let description = mgr.reader_description();
     assert!(
         description.starts_with("custom skill reader"),
         "{description}"
@@ -561,33 +559,24 @@ async fn manager_finds_frontmatter_names_and_reports_duplicates_or_bad_files() {
         .await
         .unwrap();
 
-    let mgr = SkillManager::new_with_dirs(default_dir.clone(), vec![extra_dir.clone()]);
+    let mgr = Arc::new(SkillManager::new_with_dirs(
+        default_dir.clone(),
+        vec![extra_dir.clone()],
+    ));
     mgr.load().await.unwrap();
     assert!(mgr.contains_lowercase("skill_frontmatter_name"));
 
-    let read = mgr
-        .call_raw(mock_ctx(), json!({"name": "frontmatter-name"}), Vec::new())
-        .await
-        .unwrap();
+    let read = read_skill(&mgr, skill("frontmatter-name")).await.unwrap();
     assert_eq!(read.output["callable"], json!("SA_skill_frontmatter_name"));
-    assert_eq!(read.output["path"], json!("folder-name/SKILL.md"));
+    assert_eq!(read.output["resource"], json!("SKILL.md"));
 
-    let duplicate = mgr
-        .call_raw(mock_ctx(), json!({"name": "dupe"}), Vec::new())
-        .await
-        .unwrap_err();
+    let duplicate = read_skill(&mgr, skill("dupe")).await.unwrap_err();
     assert!(duplicate.to_string().contains("multiple skills named"));
 
-    let missing = mgr
-        .call_raw(mock_ctx(), json!({"name": "missing"}), Vec::new())
-        .await
-        .unwrap_err();
+    let missing = read_skill(&mgr, skill("missing")).await.unwrap_err();
     assert!(missing.to_string().contains("skill \"missing\" not found"));
 
-    let invalid = mgr
-        .call_raw(mock_ctx(), json!({"name": "Bad"}), Vec::new())
-        .await
-        .unwrap_err();
+    let invalid = read_skill(&mgr, skill("Bad")).await.unwrap_err();
     assert!(invalid.to_string().contains("invalid character"));
 
     let _ = tokio::fs::remove_dir_all(&root).await;
@@ -612,11 +601,8 @@ async fn manager_read_rejects_unsafe_large_non_utf8_or_mismatched_skill_files() 
     .await
     .unwrap();
 
-    let mgr = SkillManager::new(root.clone());
-    let mismatch = mgr
-        .call_raw(mock_ctx(), json!({"name": "mismatch"}), Vec::new())
-        .await
-        .unwrap_err();
+    let mgr = Arc::new(SkillManager::new(root.clone()));
+    let mismatch = read_skill(&mgr, skill("mismatch")).await.unwrap_err();
     assert!(
         mismatch
             .to_string()
@@ -629,10 +615,7 @@ async fn manager_read_rejects_unsafe_large_non_utf8_or_mismatched_skill_files() 
     tokio::fs::write(root.join("binary/SKILL.md"), vec![0x81, 0x00])
         .await
         .unwrap();
-    let binary = mgr
-        .call_raw(mock_ctx(), json!({"name": "binary"}), Vec::new())
-        .await
-        .unwrap_err();
+    let binary = read_skill(&mgr, skill("binary")).await.unwrap_err();
     assert!(
         binary
             .to_string()
@@ -646,10 +629,7 @@ async fn manager_read_rejects_unsafe_large_non_utf8_or_mismatched_skill_files() 
     )
     .await
     .unwrap();
-    let large = mgr
-        .call_raw(mock_ctx(), json!({"name": "large"}), Vec::new())
-        .await
-        .unwrap_err();
+    let large = read_skill(&mgr, skill("large")).await.unwrap_err();
     assert!(large.to_string().contains("exceeds maximum"));
 
     let missing_dirs = SkillManager::new(root.join("missing-default"));
@@ -683,7 +663,7 @@ Body.
     .await
     .unwrap();
 
-    let mgr = SkillManager::new(tmp.clone());
+    let mgr = Arc::new(SkillManager::new(tmp.clone()));
     mgr.load().await.unwrap();
 
     assert!(mgr.list().contains_key("skill_correct_name"));
@@ -697,14 +677,11 @@ async fn tool_requires_name() {
         "anda-skills-requires-name-{:016x}",
         rand::random::<u64>()
     ));
-    let mgr = SkillManager::new(tmp.clone());
+    let mgr = Arc::new(SkillManager::new(tmp.clone()));
 
-    let err = mgr
-        .call_raw(mock_ctx(), json!({}), Vec::new())
-        .await
-        .unwrap_err();
+    let err = read_skill(&mgr, json!({})).await.unwrap_err();
 
-    assert!(err.to_string().contains("missing field `name`"));
+    assert!(err.to_string().contains("missing field `skill`"));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -713,17 +690,9 @@ async fn tool_rejects_mutation_fields() {
         "anda-skills-rejects-action-{:016x}",
         rand::random::<u64>()
     ));
-    let mgr = SkillManager::new(tmp.clone());
+    let mgr = Arc::new(SkillManager::new(tmp.clone()));
 
-    let err = mgr
-        .call_raw(
-            mock_ctx(),
-            json!({
-                "action": "create",
-                "name": "golf"
-            }),
-            Vec::new(),
-        )
+    let err = read_skill(&mgr, json!({"action": "create", "skill": "golf"}))
         .await
         .unwrap_err();
 
@@ -731,7 +700,7 @@ async fn tool_rejects_mutation_fields() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn sub_agents_manager_register_skills_manager() {
+async fn sub_agents_manager_registers_a_skill_manager() {
     let tmp = std::env::temp_dir().join(format!("anda-skills-val-{:016x}", rand::random::<u64>()));
     let tool = SkillManager::new(tmp.clone());
     let engine = EngineBuilder::new().empty().await.unwrap();
@@ -745,13 +714,10 @@ async fn reads_refresh_changed_files_and_retire_renamed_callables() {
         rand::random::<u64>()
     ));
     write_subagent_skill(&root, "worker", "worker", "First instructions.").await;
-    let mgr = SkillManager::new(root.clone());
+    let mgr = Arc::new(SkillManager::new(root.clone()));
     mgr.load().await.unwrap();
 
-    let read = mgr
-        .call_raw(mock_ctx(), json!({ "name": "worker" }), Vec::new())
-        .await
-        .unwrap();
+    let read = read_skill(&mgr, skill("worker")).await.unwrap();
     assert!(
         read.output["content"]
             .as_str()
@@ -762,20 +728,14 @@ async fn reads_refresh_changed_files_and_retire_renamed_callables() {
 
     // A name miss refreshes membership and removes the old callable for this path.
     write_subagent_skill(&root, "worker", "renamed-worker", "Second, longer text.").await;
-    let read = mgr
-        .call_raw(mock_ctx(), json!({ "name": "renamed-worker" }), Vec::new())
-        .await
-        .unwrap();
+    let read = read_skill(&mgr, skill("renamed-worker")).await.unwrap();
     assert!(
         read.output["content"]
             .as_str()
             .unwrap()
             .contains("Second, longer text.")
     );
-    let err = mgr
-        .call_raw(mock_ctx(), json!({ "name": "worker" }), Vec::new())
-        .await
-        .unwrap_err();
+    let err = read_skill(&mgr, skill("worker")).await.unwrap_err();
     assert!(err.to_string().contains("renamed-worker"), "{err}");
 
     let _ = tokio::fs::remove_dir_all(&root).await;
@@ -805,7 +765,7 @@ async fn a_rejected_skill_is_invisible_everywhere() {
     write_subagent_skill(&root, "kept", "kept", "Kept instructions.").await;
     write_subagent_skill(&root, "hidden", "hidden", "Hidden instructions.").await;
 
-    let mgr = SkillManager::new(root.clone());
+    let mgr = Arc::new(SkillManager::new(root.clone()));
     mgr.set_skill_filter(Some(Arc::new(|skill: &Skill| {
         skill.frontmatter.name != "hidden"
     })));
@@ -819,11 +779,8 @@ async fn a_rejected_skill_is_invisible_everywhere() {
     assert!(!mgr.list().contains_key("skill_hidden"));
     assert!(!mgr.contains_lowercase("skill_hidden"));
     assert!(mgr.get_skill("skill_hidden").is_none());
-    assert!(!mgr.description().contains("hidden"));
-    let err = mgr
-        .call_raw(mock_ctx(), json!({ "name": "hidden" }), Vec::new())
-        .await
-        .unwrap_err();
+    assert!(!mgr.reader_description().contains("hidden"));
+    let err = read_skill(&mgr, skill("hidden")).await.unwrap_err();
     assert!(err.to_string().contains("not found"), "{err}");
     // A rejected read must not sneak the skill back in through `upsert_skill`.
     assert!(!mgr.contains_lowercase("skill_hidden"));
@@ -842,7 +799,10 @@ async fn rejecting_the_winning_copy_promotes_the_next_directory() {
     write_subagent_skill(&personal, "dup", "dup", "Personal instructions.").await;
     write_subagent_skill(&bundled, "dup", "dup", "Bundled instructions.").await;
 
-    let mgr = SkillManager::new_with_dirs(personal.clone(), vec![bundled.clone()]);
+    let mgr = Arc::new(SkillManager::new_with_dirs(
+        personal.clone(),
+        vec![bundled.clone()],
+    ));
     mgr.load().await.unwrap();
     assert!(
         mgr.get_lowercase("skill_dup")
@@ -879,15 +839,15 @@ async fn reading_a_shadowed_name_resolves_by_directory_priority() {
     write_subagent_skill(&personal, "dup", "dup", "Personal instructions.").await;
     write_subagent_skill(&bundled, "dup", "dup", "Bundled instructions.").await;
 
-    let mgr = SkillManager::new_with_dirs(personal.clone(), vec![bundled.clone()]);
+    let mgr = Arc::new(SkillManager::new_with_dirs(
+        personal.clone(),
+        vec![bundled.clone()],
+    ));
     mgr.load().await.unwrap();
 
     // The same name in two roots is what shadowing *is*; `load` already resolves it by
     // priority, so reading it by name must not report it as an unresolvable duplicate.
-    let read = mgr
-        .call_raw(mock_ctx(), json!({ "name": "dup" }), Vec::new())
-        .await
-        .unwrap();
+    let read = read_skill(&mgr, skill("dup")).await.unwrap();
     assert!(
         read.output["content"]
             .as_str()
@@ -898,10 +858,7 @@ async fn reading_a_shadowed_name_resolves_by_directory_priority() {
     // Two copies inside one root stay ambiguous: there is no priority to break the tie.
     write_subagent_skill(&personal, "dup-alias", "dup", "Second personal copy.").await;
     mgr.invalidate();
-    let err = mgr
-        .call_raw(mock_ctx(), json!({ "name": "dup" }), Vec::new())
-        .await
-        .unwrap_err();
+    let err = read_skill(&mgr, skill("dup")).await.unwrap_err();
     assert!(err.to_string().contains("multiple skills named"), "{err}");
 
     let _ = tokio::fs::remove_dir_all(&root).await;
@@ -915,7 +872,7 @@ async fn installing_a_filter_drops_what_it_rejects_without_a_reload() {
     ));
     write_subagent_skill(&root, "alpha", "alpha", "Alpha instructions.").await;
 
-    let mgr = SkillManager::new(root.clone());
+    let mgr = Arc::new(SkillManager::new(root.clone()));
     mgr.load().await.unwrap();
     assert!(mgr.contains_lowercase("skill_alpha"));
 

@@ -4,7 +4,7 @@
 //! changes through existing typed hooks; model-facing writes return counts only.
 //! Active tasks are reinjected after runner handoff within a fixed context budget.
 
-use anda_core::{BoxError, FunctionDefinition, Resource, Tool, ToolOutput};
+use anda_core::{BoxError, FunctionDefinition, Json, Resource, Tool, ToolEffect, ToolOutput};
 use parking_lot::RwLock;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -407,6 +407,17 @@ impl Tool<BaseCtx> for TodoTool {
     fn definition(&self) -> FunctionDefinition {
         tool_definition::<Self::Args>(self.name(), self.description())
     }
+    fn effect(&self, args: &Json) -> ToolEffect {
+        if args.is_null() {
+            return ToolEffect::Mutating;
+        }
+        let op = args["op"].as_str().unwrap_or(TODO_OP_READ).trim();
+        match op.to_ascii_lowercase().as_str() {
+            "" | TODO_OP_READ => ToolEffect::ReadOnly,
+            _ => ToolEffect::Mutating,
+        }
+    }
+
     async fn call(
         &self,
         ctx: BaseCtx,

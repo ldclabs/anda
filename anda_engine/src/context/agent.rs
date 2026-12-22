@@ -25,8 +25,8 @@ use anda_core::{
     Agent, AgentContext, AgentInput, AgentOutput, AgentSet, BaseContext, BoxError, CacheExpiry,
     CacheFeatures, CacheStoreFeatures, CancellationToken, CompletionFeatures, CompletionRequest,
     FunctionDefinition, HttpFeatures, Json, ObjectMeta, Path, Principal, PutMode, PutResult,
-    RequestMeta, Resource, StateFeatures, StoreFeatures, ToolGroup, ToolInput, ToolOutput,
-    ToolProvider, ToolProviderSet, ToolSet,
+    RequestMeta, Resource, StateFeatures, StoreFeatures, ToolEffect, ToolGroup, ToolInput,
+    ToolOutput, ToolProvider, ToolProviderSet, ToolSet,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
@@ -256,6 +256,27 @@ impl AgentCtx {
             || self
                 .request_provider()
                 .is_some_and(|p| p.contains_lowercase(lowercase_name))
+    }
+
+    /// Declares what a call to the named tool does to state.
+    ///
+    /// Agents and unknown names are [`ToolEffect::Undeclared`]. The proxy `tools_call` is
+    /// resolved by the runner; ask about its target here.
+    pub fn tool_effect(&self, name: &str, args: &Json) -> ToolEffect {
+        let name = name.to_ascii_lowercase();
+        if is_reserved_builtin_name(&name) {
+            return ToolEffect::Undeclared;
+        }
+        if let Some(tool) = self.tools.get_lowercase(&name) {
+            return tool.effect(args);
+        }
+        if !self.tool_providers.contains_lowercase(&name)
+            && let Some(provider) = self.request_provider()
+            && provider.contains_lowercase(&name)
+        {
+            return provider.effect(&name, args);
+        }
+        self.tool_providers.effect(&name, args)
     }
 
     pub(super) fn scoped_tool_definitions(

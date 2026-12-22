@@ -17,7 +17,8 @@ use anda_cognitive_nexus::{
 };
 use anda_core::{
     BoxError, ContentPart, Document, Documents, FunctionDefinition, Message, Principal, Resource,
-    ResourceRef, StateFeatures, Tool, ToolGroupInfo, ToolOutput, ToolPresentation, Usage, Xid,
+    ResourceRef, StateFeatures, Tool, ToolEffect, ToolGroupInfo, ToolOutput, ToolPresentation,
+    Usage, Xid,
 };
 use anda_db::{
     collection::{Collection, CollectionConfig},
@@ -47,12 +48,18 @@ use std::{
 };
 
 use crate::{
-    context::BaseCtx,
+    context::{BaseCtx, shorten_for_model},
     extension::{
         deserialize_null_default, fetch::FetchWebResourcesTool, inline_media_presentation,
-        is_supported_inline_media_mime, presented_call, shell::preview_output, tool_definition,
+        is_supported_inline_media_mime, presented_call, tool_definition,
     },
     rfc3339_datetime, unix_ms,
+};
+
+mod reader;
+pub use reader::{
+    ConversationControlArgs, ConversationControlTool, ConversationPage, ReadConversationArgs,
+    ReadConversationTool,
 };
 
 const MAX_MEMORY_MODEL_OUTPUT_BYTES: usize = 32 * 1024;
@@ -73,7 +80,7 @@ pub fn memory_tool_group_info() -> ToolGroupInfo {
         title: "Persistent memory".to_string(),
         description: "Store and recall long-term knowledge and past conversations from the agent's persistent memory (Cognitive Nexus + conversation store).".to_string(),
         instructions: Some(
-            "These tools share one persistent memory backend. Use the KIP execution tool (`execute_kip` / `execute_kip_readonly`) to query or update the Cognitive Nexus knowledge graph; prefer the read-only variant for retrieval. Use `list_previous_conversations` and `search_conversations` to recall past dialogue, `get_resource_content` to fetch a stored resource by id, and `memory_api` for unified conversation management (stop/steer/follow-up/delete, logs). Retrieve context before acting, and write durable facts back so they survive across sessions.".to_string(),
+            "These tools share one persistent memory backend. Use the KIP execution tool (`execute_kip` / `execute_kip_readonly`) to query or update the Cognitive Nexus knowledge graph; prefer the read-only variant for retrieval. To recall past dialogue, find it with `search_conversations` or `list_previous_conversations`, then read around a match with `read_conversation`; `get_resource_content` fetches a stored resource by id. `control_conversation` stops, steers, follows up on, or deletes a conversation. Retrieve context before acting, and write durable facts back so they survive across sessions.".to_string(),
         ),
     }
 }
@@ -1584,14 +1591,19 @@ impl Tool<BaseCtx> for MemoryManagement {
         self.kip_function_definitions.clone()
     }
 
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::Mutating
+    }
+
     async fn call(
         &self,
         ctx: BaseCtx,
         request: Self::Args,
         _resources: Vec<Resource>,
     ) -> Result<ToolOutput<Self::Output>, BoxError> {
+        let ctx = &ctx;
         let caller = *ctx.caller();
-        presented_call(&ctx, request, |request| async move {
+        presented_call(ctx, request, |request| async move {
             let res = match request.into_request() {
                 Ok(mut request) => match self.session_for(&caller, &mut request).await {
                     Ok(session) => execute_request(&session, &request).await,
@@ -1599,7 +1611,7 @@ impl Tool<BaseCtx> for MemoryManagement {
                 },
                 Err(err) => Response::from(err),
             };
-            Ok(kip_output(res))
+            Ok(kip_output(ctx, res))
         })
         .await
     }
@@ -1613,10 +1625,11 @@ impl Tool<BaseCtx> for MemoryManagement {
 ///
 /// Oversized KIP responses retain their full payload in `output` for hosts and
 /// hooks while exposing a bounded head+tail presentation in `model_output`.
-fn kip_output(res: Response) -> ToolOutput<Response> {
+fn kip_output(ctx: &BaseCtx, res: Response) -> ToolOutput<Response> {
     let model_output = serde_json::to_string(&res).ok().and_then(|serialized| {
         if serialized.len() > MAX_KIP_MODEL_OUTPUT_BYTES {
             Some(bounded_text_presentation(
+                ctx,
                 serialized,
                 MAX_KIP_MODEL_OUTPUT_BYTES,
                 "[KIP response truncated; narrow your query with LIMIT or specific fields]",
@@ -1639,18 +1652,14 @@ fn kip_output(res: Response) -> ToolOutput<Response> {
     }
 }
 
-fn bounded_text_presentation(text: String, max_bytes: usize, hint: &str) -> ToolPresentation {
-    if text.len() <= max_bytes {
-        return ToolPresentation {
-            text,
-            media: Vec::new(),
-        };
-    }
-    let footer = format!("\n{hint}");
-    let budget = max_bytes.saturating_sub(footer.len());
-    let preview = preview_output(&text, budget.max(64)).text;
+fn bounded_text_presentation(
+    ctx: &BaseCtx,
+    text: String,
+    max_bytes: usize,
+    hint: &str,
+) -> ToolPresentation {
     ToolPresentation {
-        text: format!("{preview}{footer}"),
+        text: shorten_for_model(Some(ctx), text, max_bytes, hint),
         media: Vec::new(),
     }
 }
@@ -1701,10 +1710,14 @@ fn message_text_excerpt(msg: &Json) -> Option<Json> {
     }))
 }
 
+/// Summarizes conversations. For a search, `query` adds the messages that match it, with
+/// their numbers for `read_conversation`.
 fn present_conversation_summaries(
     conversations: &[Conversation],
     next_cursor: Option<&str>,
+    query: Option<&str>,
 ) -> ToolPresentation {
+    let terms = query.map(reader::query_terms).unwrap_or_default();
     let summaries: Vec<Json> = conversations
         .iter()
         .map(|conv| {
@@ -1726,7 +1739,10 @@ fn present_conversation_summaries(
             if let Some(first) = conv.messages.first().and_then(message_text_excerpt) {
                 obj.insert("first_message".to_string(), first);
             }
-            if conv.messages.len() > 1
+            let matches = reader::find_matches(&conv.messages, &terms);
+            if !matches.is_empty() {
+                obj.insert("matches".to_string(), Json::Array(matches));
+            } else if conv.messages.len() > 1
                 && let Some(last) = conv.messages.last().and_then(message_text_excerpt)
             {
                 obj.insert("last_message".to_string(), last);
@@ -1742,12 +1758,16 @@ fn present_conversation_summaries(
     // The next cursor advances past the entire page. Drop excerpts before
     // dropping IDs, otherwise the model can never reach the omitted rows.
     let mut text = serde_json::to_string(&payload).unwrap_or_default();
-    if text.len() > MAX_MEMORY_MODEL_OUTPUT_BYTES {
+    for fields in [
+        &["first_message", "last_message", "label"][..],
+        &["matches"],
+    ] {
+        if text.len() <= MAX_MEMORY_MODEL_OUTPUT_BYTES {
+            break;
+        }
         if let Some(Json::Array(rows)) = payload.get_mut("conversations") {
             for row in rows.iter_mut().filter_map(Json::as_object_mut) {
-                row.remove("first_message");
-                row.remove("last_message");
-                row.remove("label");
+                row.retain(|key, _| !fields.contains(&key.as_str()));
             }
         }
         payload.insert("excerpts_omitted".into(), Json::Bool(true));
@@ -1759,13 +1779,30 @@ fn present_conversation_summaries(
     }
 }
 
-fn present_conversation_payload(payload: &Json) -> ToolPresentation {
-    let serialized = serde_json::to_string(payload).unwrap_or_default();
-    bounded_text_presentation(
-        serialized,
-        MAX_MEMORY_MODEL_OUTPUT_BYTES,
-        "Use memory_api GetConversationDelta with messages_offset/artifacts_offset to page through large conversations.",
-    )
+/// Shows a window of `total` messages starting at `offset`, with the field that continues it.
+fn present_messages(
+    ctx: &BaseCtx,
+    id: u64,
+    status: &ConversationStatus,
+    messages: &[Json],
+    offset: usize,
+    total: usize,
+) -> ToolPresentation {
+    let page = reader::render_messages(ctx, messages, offset);
+    let end = offset + page.shown;
+    let mut text = format!(
+        "[conversation {id} | {status} | {} of {total} messages]\n{}",
+        page.shown, page.text
+    );
+    if end < total {
+        text.push_str(&format!(
+            "[more messages; use GetConversationDelta with messages_offset={end}]"
+        ));
+    }
+    ToolPresentation {
+        text,
+        media: Vec::new(),
+    }
 }
 
 fn present_conversation_ack(conv: &Conversation, action: &str) -> ToolPresentation {
@@ -1783,7 +1820,7 @@ fn present_conversation_ack(conv: &Conversation, action: &str) -> ToolPresentati
     }
 }
 
-fn present_resource(res: &Resource, fetched_text: Option<&str>) -> ToolPresentation {
+fn present_resource(ctx: &BaseCtx, res: &Resource) -> ToolPresentation {
     if let Some(blob) = &res.blob {
         let detected_mime = res
             .mime_type
@@ -1810,6 +1847,7 @@ fn present_resource(res: &Resource, fetched_text: Option<&str>) -> ToolPresentat
             && !text.contains('\0')
         {
             return bounded_text_presentation(
+                ctx,
                 text.to_string(),
                 MAX_MEMORY_MODEL_OUTPUT_BYTES,
                 "[resource text truncated; full content retained in host output]",
@@ -1826,14 +1864,8 @@ fn present_resource(res: &Resource, fetched_text: Option<&str>) -> ToolPresentat
             media: Vec::new(),
         };
     }
-    if let Some(text) = fetched_text {
-        return bounded_text_presentation(
-            text.to_string(),
-            MAX_MEMORY_MODEL_OUTPUT_BYTES,
-            "[fetched resource text truncated; full content retained in host output]",
-        );
-    }
     bounded_text_presentation(
+        ctx,
         serde_json::to_string(res).unwrap_or_default(),
         MAX_MEMORY_MODEL_OUTPUT_BYTES,
         "[resource metadata truncated; full payload retained in host output]",
@@ -1886,6 +1918,10 @@ impl Tool<BaseCtx> for MemoryReadonly {
         self.kip_function_definitions.clone()
     }
 
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
     async fn call(
         &self,
         ctx: BaseCtx,
@@ -1897,8 +1933,9 @@ impl Tool<BaseCtx> for MemoryReadonly {
         // hook that must tell them apart can compare `BaseCtx::path()`, whose
         // last segment is `t_execute_kip_readonly` here and `t_execute_kip`
         // there.
+        let ctx = &ctx;
         let caller = *ctx.caller();
-        presented_call(&ctx, request, |request| async move {
+        presented_call(ctx, request, |request| async move {
             let res = match request.into_readonly_request() {
                 Ok(mut request) => match self.memory.session_for(&caller, &mut request).await {
                     Ok(session) => execute_request_readonly(&session, &request).await,
@@ -1906,7 +1943,7 @@ impl Tool<BaseCtx> for MemoryReadonly {
                 },
                 Err(err) => Response::from(err),
             };
-            Ok(kip_output(res))
+            Ok(kip_output(ctx, res))
         })
         .await
     }
@@ -1957,6 +1994,10 @@ impl Tool<BaseCtx> for GetResourceContentTool {
         tool_definition::<Self::Args>(self.name(), self.description())
     }
 
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
     async fn call(
         &self,
         ctx: BaseCtx,
@@ -1990,7 +2031,7 @@ impl Tool<BaseCtx> for GetResourceContentTool {
                     None => Err(format!("Invalid resource {}, no blob or uri", args._id))?,
                 }
             }
-            let presentation = present_resource(&res, None);
+            let presentation = present_resource(ctx, &res);
             let blob = res.blob.unwrap_or_default();
             let text = match String::from_utf8(blob.0) {
                 Ok(s) => s,
@@ -2029,7 +2070,7 @@ impl ListConversationsTool {
 
     /// Creates a new ListConversationsTool instance
     pub fn new(conversations: Conversations) -> Self {
-        Self { conversations, description: "List previous conversations newest first, with IDs, status, timestamps and short excerpts when space permits. Pass next_cursor as cursor for older conversations.".to_string() }
+        Self { conversations, description: "List previous conversations newest first, with IDs, status, timestamps and short excerpts when space permits. Pass next_cursor as cursor for older conversations, and an ID to read_conversation to read one.".to_string() }
     }
 
     /// Overrides the function description exposed to the model.
@@ -2059,6 +2100,10 @@ impl Tool<BaseCtx> for ListConversationsTool {
         tool_definition::<Self::Args>(self.name(), self.description())
     }
 
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
     async fn call(
         &self,
         ctx: BaseCtx,
@@ -2084,7 +2129,7 @@ impl Tool<BaseCtx> for ListConversationsTool {
                 )
                 .await?;
             let presentation =
-                present_conversation_summaries(&conversations, next_cursor.as_deref());
+                present_conversation_summaries(&conversations, next_cursor.as_deref(), None);
             let docs: Vec<Document> = conversations.into_iter().map(Document::from).collect();
             let mut out = ToolOutput::new(kip_page(
                 Documents::from(docs).to_string().into(),
@@ -2120,7 +2165,7 @@ impl SearchConversationsTool {
 
     /// Creates a new SearchConversationsTool instance
     pub fn new(conversations: Conversations) -> Self {
-        Self { conversations, description: "Performs a full-text search across the current user's conversation history using a query string. Searches through messages, resources, and artifacts to find relevant past conversations. Use this to recall specific topics, instructions, or context from previous interactions.".to_string() }
+        Self { conversations, description: "Full-text search over your previous conversations, including their resources and artifacts. Each result lists the matching messages; pass a match's `message` number as offset to read_conversation to read on from there.".to_string() }
     }
 
     /// Overrides the function description exposed to the model.
@@ -2150,6 +2195,10 @@ impl Tool<BaseCtx> for SearchConversationsTool {
         tool_definition::<Self::Args>(self.name(), self.description())
     }
 
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
     async fn call(
         &self,
         ctx: BaseCtx,
@@ -2162,7 +2211,7 @@ impl Tool<BaseCtx> for SearchConversationsTool {
                 .conversations
                 .search_conversations(
                     ctx.caller(),
-                    args.query,
+                    args.query.clone(),
                     if args.limit == 0 {
                         None
                     } else {
@@ -2171,7 +2220,8 @@ impl Tool<BaseCtx> for SearchConversationsTool {
                 )
                 .await?;
 
-            let presentation = present_conversation_summaries(&conversations, None);
+            let presentation =
+                present_conversation_summaries(&conversations, None, Some(&args.query));
             let docs: Vec<Document> = conversations.into_iter().map(Document::from).collect();
             let mut out = ToolOutput::new(kip_page(Documents::from(docs).to_string().into(), None));
             out.model_output = Some(presentation);
@@ -2205,6 +2255,9 @@ pub enum MemoryToolArgs {
         messages_offset: usize,
         /// The artifacts offset for the conversation delta
         artifacts_offset: usize,
+        /// The most messages to return; all remaining ones by default
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
     },
     /// Stop an in-progress conversation.
     StopConversation {
@@ -2246,7 +2299,11 @@ pub enum MemoryToolArgs {
     },
 }
 
-/// A tool for conversation API
+/// The whole conversation API behind one function, for client applications.
+///
+/// Hosts export it to user interfaces that manage conversations over RPC. Give an agent the
+/// narrower [`ListConversationsTool`], [`SearchConversationsTool`], [`ReadConversationTool`]
+/// and, only if it should change conversations, [`ConversationControlTool`].
 #[derive(Debug, Clone)]
 pub struct MemoryTool {
     memory: Arc<MemoryManagement>,
@@ -2256,9 +2313,217 @@ impl MemoryTool {
     /// Function name used when registering the unified memory API tool.
     pub const NAME: &'static str = "memory_api";
 
-    /// Creates a new SearchConversationsTool instance
+    /// Creates a new MemoryTool instance
     pub fn new(memory: Arc<MemoryManagement>) -> Self {
         Self { memory }
+    }
+
+    async fn run(
+        &self,
+        ctx: &BaseCtx,
+        args: MemoryToolArgs,
+    ) -> Result<ToolOutput<Response>, BoxError> {
+        match args {
+            MemoryToolArgs::GetResource { _id, conversation } => {
+                let mut res = self
+                    .memory
+                    .get_resource_for(ctx.caller(), conversation, _id)
+                    .await?;
+                // Caller-supplied URIs get the fetch tool's public-address guard (including
+                // redirect validation); a rejected URI is treated like any other failed fetch.
+                if res.blob.is_none()
+                    && let Some(uri) = res.uri.clone()
+                    && let Ok((headers, fetched)) =
+                        FetchWebResourcesTool::fetch_public_bytes(ctx, &uri).await
+                {
+                    if res.mime_type.as_deref().is_none_or(|m| m.trim().is_empty())
+                        && let Some(content_type) = headers
+                            .get(http::header::CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .map(|v| v.split(';').next().unwrap_or(v).trim().to_string())
+                            .filter(|v| !v.is_empty())
+                    {
+                        res.mime_type = Some(content_type);
+                    }
+                    res.blob = Some(fetched);
+                }
+
+                let presentation = present_resource(ctx, &res);
+                let mut out = ToolOutput::new(kip_page(json!(res), None));
+                out.model_output = Some(presentation);
+                Ok(out)
+            }
+            MemoryToolArgs::GetConversation { _id } => {
+                let conversation = self.memory.get_conversation(_id).await?;
+                if &conversation.user != ctx.caller() {
+                    return Err("permission denied".into());
+                }
+
+                let presentation = present_messages(
+                    ctx,
+                    _id,
+                    &conversation.status,
+                    &conversation.messages,
+                    0,
+                    conversation.messages.len(),
+                );
+                let mut out = ToolOutput::new(kip_page(json!(conversation), None));
+                out.model_output = Some(presentation);
+                Ok(out)
+            }
+            MemoryToolArgs::GetConversationDelta {
+                _id,
+                messages_offset,
+                artifacts_offset,
+                limit,
+            } => {
+                let conversation = self.memory.get_conversation(_id).await?;
+                if &conversation.user != ctx.caller() {
+                    return Err("permission denied".into());
+                }
+
+                let total = conversation.messages.len();
+                let mut delta = conversation.into_delta(messages_offset, artifacts_offset);
+                let offset = messages_offset.min(total);
+                delta.messages.truncate(limit.unwrap_or(usize::MAX).max(1));
+                let end = offset + delta.messages.len();
+                let presentation =
+                    present_messages(ctx, _id, &delta.status, &delta.messages, offset, total);
+                let mut payload = json!(delta);
+                // Clients that poll without a limit always get the rest.
+                if end < total {
+                    payload["next_messages_offset"] = json!(end);
+                }
+                let mut out = ToolOutput::new(kip_page(payload, None));
+                out.model_output = Some(presentation);
+                Ok(out)
+            }
+            MemoryToolArgs::StopConversation { _id } => {
+                let mut conversation = self.memory.get_conversation(_id).await?;
+                if &conversation.user != ctx.caller() {
+                    return Err("permission denied".into());
+                }
+
+                if conversation.status == ConversationStatus::Working
+                    || conversation.status == ConversationStatus::Submitted
+                {
+                    conversation.status = ConversationStatus::Cancelled;
+                    conversation.updated_at = unix_ms();
+                    let changes = BTreeMap::from([
+                        (
+                            "status".to_string(),
+                            Fv::Text(conversation.status.to_string()),
+                        ),
+                        ("updated_at".to_string(), Fv::U64(conversation.updated_at)),
+                    ]);
+                    self.memory.update_conversation(_id, changes).await?;
+                }
+
+                let presentation = present_conversation_ack(&conversation, "stopped");
+                let mut out = ToolOutput::new(kip_page(json!(conversation), None));
+                out.model_output = Some(presentation);
+                Ok(out)
+            }
+            MemoryToolArgs::SteerConversation { _id, message } => {
+                if message.trim().is_empty() {
+                    return Err("steering message cannot be empty".into());
+                }
+
+                let mut conversation = self.memory.get_conversation(_id).await?;
+                if &conversation.user != ctx.caller() {
+                    return Err("permission denied".into());
+                }
+
+                let steering_messages = if let Some(msg) = conversation.steering_messages.clone() {
+                    let mut msgs = msg;
+                    msgs.push(message.clone());
+                    msgs
+                } else {
+                    vec![message.clone()]
+                };
+                conversation.steering_messages = Some(steering_messages.clone());
+                conversation.updated_at = unix_ms();
+                let changes = BTreeMap::from([
+                    ("steering_messages".to_string(), steering_messages.into()),
+                    ("updated_at".to_string(), Fv::U64(conversation.updated_at)),
+                ]);
+                self.memory.update_conversation(_id, changes).await?;
+
+                let presentation = present_conversation_ack(&conversation, "steered");
+                let mut out = ToolOutput::new(kip_page(json!(conversation), None));
+                out.model_output = Some(presentation);
+                Ok(out)
+            }
+            MemoryToolArgs::FollowUpConversation { _id, message } => {
+                if message.trim().is_empty() {
+                    return Err("follow-up message cannot be empty".into());
+                }
+
+                let mut conversation = self.memory.get_conversation(_id).await?;
+                if &conversation.user != ctx.caller() {
+                    return Err("permission denied".into());
+                }
+
+                let follow_up_messages = if let Some(msg) = conversation.follow_up_messages.clone()
+                {
+                    let mut msgs = msg;
+                    msgs.push(message.clone());
+                    msgs
+                } else {
+                    vec![message.clone()]
+                };
+                conversation.follow_up_messages = Some(follow_up_messages.clone());
+                conversation.updated_at = unix_ms();
+                let changes = BTreeMap::from([
+                    ("follow_up_messages".to_string(), follow_up_messages.into()),
+                    ("updated_at".to_string(), Fv::U64(conversation.updated_at)),
+                ]);
+                self.memory.update_conversation(_id, changes).await?;
+
+                let presentation = present_conversation_ack(&conversation, "follow_up_queued");
+                let mut out = ToolOutput::new(kip_page(json!(conversation), None));
+                out.model_output = Some(presentation);
+                Ok(out)
+            }
+            MemoryToolArgs::DeleteConversation { _id } => {
+                let conversation = self.memory.get_conversation(_id).await?;
+                if &conversation.user != ctx.caller() {
+                    return Err("permission denied".into());
+                }
+
+                let deleted = self.memory.delete_conversation(_id).await?;
+                Ok(ToolOutput::new(kip_page(
+                    json!({ "deleted": deleted }),
+                    None,
+                )))
+            }
+            MemoryToolArgs::ListPrevConversations { cursor, limit } => {
+                // Models often send "" instead of null for the first page.
+                let cursor = cursor.filter(|cursor| !cursor.is_empty());
+                let (conversations, next_cursor) = self
+                    .memory
+                    .list_conversations_by_user(ctx.caller(), cursor, limit)
+                    .await?;
+
+                let presentation =
+                    present_conversation_summaries(&conversations, next_cursor.as_deref(), None);
+                let mut out = ToolOutput::new(kip_page(json!(conversations), next_cursor));
+                out.model_output = Some(presentation);
+                Ok(out)
+            }
+            MemoryToolArgs::SearchConversations { query, limit } => {
+                let conversations = self
+                    .memory
+                    .search_conversations(ctx.caller(), query.clone(), limit)
+                    .await?;
+
+                let presentation =
+                    present_conversation_summaries(&conversations, None, Some(&query));
+                let mut out = ToolOutput::new(kip_page(json!(conversations), None));
+                out.model_output = Some(presentation);
+                Ok(out)
+            }
+        }
     }
 }
 
@@ -2315,7 +2580,7 @@ fn memory_tool_schema() -> Json {
             },
             "limit": {
                 "type": ["integer", "null"],
-                "description": "Maximum results for listing or searching conversations. Use null for the default."
+                "description": "Maximum results for listing or searching conversations, or maximum messages for GetConversationDelta. Use null for the default."
             },
             "query": {
                 "type": ["string", "null"],
@@ -2362,6 +2627,19 @@ impl Tool<BaseCtx> for MemoryTool {
         }
     }
 
+    fn effect(&self, args: &Json) -> ToolEffect {
+        match args["type"].as_str() {
+            Some(
+                "GetResource"
+                | "GetConversation"
+                | "GetConversationDelta"
+                | "ListPrevConversations"
+                | "SearchConversations",
+            ) => ToolEffect::ReadOnly,
+            _ => ToolEffect::Mutating,
+        }
+    }
+
     async fn call(
         &self,
         ctx: BaseCtx,
@@ -2369,193 +2647,7 @@ impl Tool<BaseCtx> for MemoryTool {
         _resources: Vec<Resource>,
     ) -> Result<ToolOutput<Self::Output>, BoxError> {
         let ctx = &ctx;
-        presented_call(ctx, args, |args| async move {
-            match args {
-                MemoryToolArgs::GetResource { _id, conversation } => {
-                    let mut res = self
-                        .memory
-                        .get_resource_for(ctx.caller(), conversation, _id)
-                        .await?;
-                    // Caller-supplied URIs get the fetch tool's public-address guard (including
-                    // redirect validation); a rejected URI is treated like any other failed fetch.
-                    if res.blob.is_none()
-                        && let Some(uri) = res.uri.clone()
-                        && let Ok((headers, fetched)) =
-                            FetchWebResourcesTool::fetch_public_bytes(ctx, &uri).await
-                    {
-                        if res.mime_type.as_deref().is_none_or(|m| m.trim().is_empty())
-                            && let Some(content_type) = headers
-                                .get(http::header::CONTENT_TYPE)
-                                .and_then(|v| v.to_str().ok())
-                                .map(|v| v.split(';').next().unwrap_or(v).trim().to_string())
-                                .filter(|v| !v.is_empty())
-                        {
-                            res.mime_type = Some(content_type);
-                        }
-                        res.blob = Some(fetched);
-                    }
-
-                    let presentation = present_resource(&res, None);
-                    let mut out = ToolOutput::new(kip_page(json!(res), None));
-                    out.model_output = Some(presentation);
-                    Ok(out)
-                }
-                MemoryToolArgs::GetConversation { _id } => {
-                    let conversation = self.memory.get_conversation(_id).await?;
-                    if &conversation.user != ctx.caller() {
-                        return Err("permission denied".into());
-                    }
-
-                    let payload = json!(conversation);
-                    let presentation = present_conversation_payload(&payload);
-                    let mut out = ToolOutput::new(kip_page(payload, None));
-                    out.model_output = Some(presentation);
-                    Ok(out)
-                }
-                MemoryToolArgs::GetConversationDelta {
-                    _id,
-                    messages_offset,
-                    artifacts_offset,
-                } => {
-                    let conversation = self.memory.get_conversation(_id).await?;
-                    if &conversation.user != ctx.caller() {
-                        return Err("permission denied".into());
-                    }
-
-                    let payload = json!(conversation.into_delta(messages_offset, artifacts_offset));
-                    let presentation = present_conversation_payload(&payload);
-                    let mut out = ToolOutput::new(kip_page(payload, None));
-                    out.model_output = Some(presentation);
-                    Ok(out)
-                }
-                MemoryToolArgs::StopConversation { _id } => {
-                    let mut conversation = self.memory.get_conversation(_id).await?;
-                    if &conversation.user != ctx.caller() {
-                        return Err("permission denied".into());
-                    }
-
-                    if conversation.status == ConversationStatus::Working
-                        || conversation.status == ConversationStatus::Submitted
-                    {
-                        conversation.status = ConversationStatus::Cancelled;
-                        conversation.updated_at = unix_ms();
-                        let changes = BTreeMap::from([
-                            (
-                                "status".to_string(),
-                                Fv::Text(conversation.status.to_string()),
-                            ),
-                            ("updated_at".to_string(), Fv::U64(conversation.updated_at)),
-                        ]);
-                        self.memory.update_conversation(_id, changes).await?;
-                    }
-
-                    let presentation = present_conversation_ack(&conversation, "stopped");
-                    let mut out = ToolOutput::new(kip_page(json!(conversation), None));
-                    out.model_output = Some(presentation);
-                    Ok(out)
-                }
-                MemoryToolArgs::SteerConversation { _id, message } => {
-                    if message.trim().is_empty() {
-                        return Err("steering message cannot be empty".into());
-                    }
-
-                    let mut conversation = self.memory.get_conversation(_id).await?;
-                    if &conversation.user != ctx.caller() {
-                        return Err("permission denied".into());
-                    }
-
-                    let steering_messages =
-                        if let Some(msg) = conversation.steering_messages.clone() {
-                            let mut msgs = msg;
-                            msgs.push(message.clone());
-                            msgs
-                        } else {
-                            vec![message.clone()]
-                        };
-                    conversation.steering_messages = Some(steering_messages.clone());
-                    conversation.updated_at = unix_ms();
-                    let changes = BTreeMap::from([
-                        ("steering_messages".to_string(), steering_messages.into()),
-                        ("updated_at".to_string(), Fv::U64(conversation.updated_at)),
-                    ]);
-                    self.memory.update_conversation(_id, changes).await?;
-
-                    let presentation = present_conversation_ack(&conversation, "steered");
-                    let mut out = ToolOutput::new(kip_page(json!(conversation), None));
-                    out.model_output = Some(presentation);
-                    Ok(out)
-                }
-                MemoryToolArgs::FollowUpConversation { _id, message } => {
-                    if message.trim().is_empty() {
-                        return Err("follow-up message cannot be empty".into());
-                    }
-
-                    let mut conversation = self.memory.get_conversation(_id).await?;
-                    if &conversation.user != ctx.caller() {
-                        return Err("permission denied".into());
-                    }
-
-                    let follow_up_messages =
-                        if let Some(msg) = conversation.follow_up_messages.clone() {
-                            let mut msgs = msg;
-                            msgs.push(message.clone());
-                            msgs
-                        } else {
-                            vec![message.clone()]
-                        };
-                    conversation.follow_up_messages = Some(follow_up_messages.clone());
-                    conversation.updated_at = unix_ms();
-                    let changes = BTreeMap::from([
-                        ("follow_up_messages".to_string(), follow_up_messages.into()),
-                        ("updated_at".to_string(), Fv::U64(conversation.updated_at)),
-                    ]);
-                    self.memory.update_conversation(_id, changes).await?;
-
-                    let presentation = present_conversation_ack(&conversation, "follow_up_queued");
-                    let mut out = ToolOutput::new(kip_page(json!(conversation), None));
-                    out.model_output = Some(presentation);
-                    Ok(out)
-                }
-                MemoryToolArgs::DeleteConversation { _id } => {
-                    let conversation = self.memory.get_conversation(_id).await?;
-                    if &conversation.user != ctx.caller() {
-                        return Err("permission denied".into());
-                    }
-
-                    let deleted = self.memory.delete_conversation(_id).await?;
-                    Ok(ToolOutput::new(kip_page(
-                        json!({ "deleted": deleted }),
-                        None,
-                    )))
-                }
-                MemoryToolArgs::ListPrevConversations { cursor, limit } => {
-                    // Models often send "" instead of null for the first page.
-                    let cursor = cursor.filter(|cursor| !cursor.is_empty());
-                    let (conversations, next_cursor) = self
-                        .memory
-                        .list_conversations_by_user(ctx.caller(), cursor, limit)
-                        .await?;
-
-                    let presentation =
-                        present_conversation_summaries(&conversations, next_cursor.as_deref());
-                    let mut out = ToolOutput::new(kip_page(json!(conversations), next_cursor));
-                    out.model_output = Some(presentation);
-                    Ok(out)
-                }
-                MemoryToolArgs::SearchConversations { query, limit } => {
-                    let conversations = self
-                        .memory
-                        .search_conversations(ctx.caller(), query, limit)
-                        .await?;
-
-                    let presentation = present_conversation_summaries(&conversations, None);
-                    let mut out = ToolOutput::new(kip_page(json!(conversations), None));
-                    out.model_output = Some(presentation);
-                    Ok(out)
-                }
-            }
-        })
-        .await
+        presented_call(ctx, args, |args| self.run(ctx, args)).await
     }
 }
 
@@ -2907,6 +2999,7 @@ mod tests {
                     _id: 3,
                     messages_offset: 1,
                     artifacts_offset: 2,
+                    limit: None,
                 },
             ),
             (
@@ -3325,7 +3418,15 @@ mod tests {
             .add(Arc::new(ListConversationsTool::new(conversations.clone())))
             .unwrap();
         tools
-            .add(Arc::new(SearchConversationsTool::new(conversations)))
+            .add(Arc::new(SearchConversationsTool::new(
+                conversations.clone(),
+            )))
+            .unwrap();
+        tools
+            .add(Arc::new(ReadConversationTool::new(conversations)))
+            .unwrap();
+        tools
+            .add(Arc::new(ConversationControlTool::new(memory.clone())))
             .unwrap();
         tools
             .add(Arc::new(MemoryTool::new(memory.clone())))
@@ -3344,10 +3445,86 @@ mod tests {
             GetResourceContentTool::NAME.to_string(),
             ListConversationsTool::NAME.to_string(),
             SearchConversationsTool::NAME.to_string(),
+            ReadConversationTool::NAME.to_string(),
+            ConversationControlTool::NAME.to_string(),
             MemoryTool::NAME.to_string(),
         ] {
             assert!(group.members.contains(&name), "missing member {name}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_search_match_leads_to_the_message_and_only_for_its_owner() {
+        let memory = test_memory().await;
+        let conversations = Conversations {
+            conversations: memory.conversations.clone(),
+        };
+        let owner = principal(5);
+        let mut stored = conversation(owner, "opening question", 1);
+        stored.append_messages(vec![
+            message("user", "please compare the zeppelin timetable"),
+            message("assistant", "a closing answer"),
+        ]);
+        let id = conversations
+            .add_conversation(ConversationRef::from(&stored))
+            .await
+            .unwrap();
+        let ctx = test_ctx(owner);
+
+        let found = SearchConversationsTool::new(conversations.clone())
+            .call(
+                ctx.clone(),
+                SearchConversationsArgs {
+                    query: "zeppelin".to_string(),
+                    limit: 0,
+                },
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let view: Json = serde_json::from_str(&found.model_output.unwrap().text).unwrap();
+        let hit = &view["conversations"][0]["matches"][0];
+        assert_eq!(hit["message"], json!(2), "{view}");
+        assert!(hit["text"].as_str().unwrap().contains("zeppelin"));
+
+        let reader = ReadConversationTool::new(conversations);
+        let args = ReadConversationArgs {
+            _id: id,
+            offset: 2,
+            limit: Some(1),
+        };
+        let page = reader
+            .call(ctx.clone(), args.clone(), Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(page.output.next_offset, Some(3));
+        let text = page.model_output.unwrap().text;
+        assert!(text.contains("zeppelin timetable"), "{text}");
+        assert!(!text.contains("closing answer"), "{text}");
+
+        let denied = reader
+            .call(test_ctx(principal(6)), args, Vec::new())
+            .await
+            .unwrap_err();
+        assert!(denied.to_string().contains("permission denied"));
+
+        // The client API pages a delta the same way.
+        let delta = MemoryTool::new(memory)
+            .call(
+                ctx,
+                MemoryToolArgs::GetConversationDelta {
+                    _id: id,
+                    messages_offset: 1,
+                    artifacts_offset: 0,
+                    limit: Some(2),
+                },
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let delta = kip_value(&delta.output);
+        assert_eq!(delta["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(delta["next_messages_offset"], json!(3));
     }
 
     #[tokio::test]
@@ -3603,6 +3780,7 @@ mod tests {
                     _id: conversation_id,
                     messages_offset: 1,
                     artifacts_offset: 0,
+                    limit: None,
                 },
                 Vec::new(),
             )
@@ -3662,6 +3840,7 @@ mod tests {
                 _id: conversation_id,
                 messages_offset: 0,
                 artifacts_offset: 0,
+                limit: None,
             },
             MemoryToolArgs::StopConversation {
                 _id: conversation_id,
@@ -4214,9 +4393,10 @@ mod tests {
         assert!(steer_view.text.len() < 512);
 
         // 3. Oversized KIP responses get bounded in model_output while keeping output intact.
-        let huge_kip = kip_output(Response::ok(json!(
-            "x".repeat(MAX_KIP_MODEL_OUTPUT_BYTES + 4096)
-        )));
+        let huge_kip = kip_output(
+            &ctx,
+            Response::ok(json!("x".repeat(MAX_KIP_MODEL_OUTPUT_BYTES + 4096))),
+        );
         let kip_view = huge_kip.model_output.expect("truncated KIP presentation");
         assert!(kip_view.text.len() <= MAX_KIP_MODEL_OUTPUT_BYTES + 128);
         assert!(kip_view.text.contains("KIP response truncated"));
@@ -4231,7 +4411,7 @@ mod tests {
                 ..Default::default()
             })
             .collect::<Vec<_>>();
-        let view = present_conversation_summaries(&rows, Some("next"));
+        let view = present_conversation_summaries(&rows, Some("next"), None);
         assert!(view.text.len() <= MAX_MEMORY_MODEL_OUTPUT_BYTES);
         let page: Json = serde_json::from_str(&view.text).unwrap();
         assert_eq!(page["next_cursor"], "next");

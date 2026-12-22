@@ -1679,3 +1679,77 @@ async fn tools_search_wildcard_omits_call_via_tools_call() {
     assert!(names.contains(&"strict_echo"));
     assert!(!names.contains(&TOOLS_CALL_NAME));
 }
+
+/// The wire result of a search must be enough to choose a tool and not enough to call one.
+#[tokio::test]
+async fn searching_then_selecting_makes_a_tool_callable() {
+    let echo = json!({"text": "hello", "count": 2});
+    let completer = ScriptedCompleter::new("directory")
+        .push_output(tool_call_output(vec![call(
+            "search",
+            TOOLS_SEARCH_NAME,
+            json!({"query": "strict echo", "limit": 5}),
+        )]))
+        .push_output(tool_call_output(vec![call(
+            "early",
+            "strict_echo",
+            echo.clone(),
+        )]))
+        .push_output(tool_call_output(vec![call(
+            "select",
+            TOOLS_SELECT_NAME,
+            json!({"tools": ["strict_echo"], "query": "", "group": "", "limit": 5}),
+        )]))
+        .push_output(tool_call_output(vec![call("late", "strict_echo", echo)]))
+        .push_output(tool_call_output(vec![call(
+            "missing",
+            "no_such_tool",
+            json!({}),
+        )]))
+        .push_output(AgentOutput {
+            content: "done".to_string(),
+            ..Default::default()
+        })
+        .into_arc();
+    let ctx = EngineBuilder::new()
+        .with_model(Model::with_completer(completer.clone()))
+        .register_tool(Arc::new(StrictEchoTool))
+        .unwrap()
+        .mock_ctx();
+    let allowed = vec![TOOLS_SEARCH_NAME.to_string(), TOOLS_SELECT_NAME.to_string()];
+    let tools = ctx.definitions(Some(&allowed)).await;
+    let mut runner = ctx
+        .completion_iter(
+            CompletionRequest {
+                prompt: "echo something".to_string(),
+                tools,
+                ..Default::default()
+            },
+            Vec::new(),
+        )
+        .with_allowed_callables(Some(allowed.into_iter().collect()));
+    while runner.next().await.unwrap().is_some() {}
+
+    let requests = completer.requests();
+    let (_, found, _) = find_tool_output(&requests[1], "search");
+    let entry = &found["tools"][0];
+    assert_eq!(entry["name"], "strict_echo");
+    assert!(!entry["description"].as_str().unwrap().is_empty());
+    assert_eq!(entry["parameters"], json!({}));
+
+    // Calling from the directory alone says what is missing.
+    let (_, early, is_error) = find_tool_output(&requests[2], "early");
+    assert_eq!(is_error, Some(true));
+    let error = early["error"].as_str().unwrap();
+    assert!(error.contains("until tools_select has returned"), "{error}");
+
+    let (_, late, is_error) = find_tool_output(&requests[4], "late");
+    assert_eq!(is_error, None, "{late}");
+    // A name nobody registered is not worth selecting.
+    let (_, missing, is_error) = find_tool_output(&requests[5], "missing");
+    assert_eq!(is_error, Some(true));
+    assert!(
+        !missing.to_string().contains("until tools_select"),
+        "{missing}"
+    );
+}

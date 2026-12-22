@@ -22,6 +22,7 @@ use std::{
 #[cfg(unix)]
 use anda_engine::extension::shell::{
     CommandArgs, CommandOutput, CommandState, Executor, SessionAction, SessionArgs, SessionLimits,
+    ShellCommandTool,
 };
 #[cfg(unix)]
 use std::time::Duration;
@@ -145,8 +146,10 @@ async fn patch_prevalidation_dry_run_versions_and_crlf() {
     assert!(preview.changes.iter().all(|change| !change.applied));
     assert!(preview.diff.contains("+gamma"));
     for change in &preview.changes {
-        assert!(view.contains(&change.original_sha256), "{view}");
-        assert!(!view.contains(&change.sha256), "{view}");
+        // The model sees the start of each digest, which is enough to name the version.
+        let shown = |digest: &str| digest[..digest.len().min(12)].to_string();
+        assert!(view.contains(&shown(&change.original_sha256)), "{view}");
+        assert!(!view.contains(&shown(&change.sha256)), "{view}");
     }
     let stale = tool
         .call(
@@ -289,6 +292,38 @@ async fn finish(
             .unwrap();
     }
     output
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_finished_command_names_its_session_only_when_output_was_cut() {
+    let dir = Directory::new();
+    let shell = ShellCommandTool::new(Arc::new(NativeRuntime::new(dir.0.clone())), vec![]);
+    let run = async |command: &str| {
+        let output = shell
+            .call(
+                context(),
+                CommandArgs {
+                    command: command.into(),
+                    max_output_bytes: Some(1024),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.output.state, CommandState::Exited);
+        // Hosts always get the session ID.
+        (output.output.task_id, output.model_output.unwrap().text)
+    };
+
+    let (task_id, view) = run("echo short").await;
+    assert!(!task_id.is_empty());
+    assert_eq!(view.trim_end(), "[state=exited | exit_code=0]\nshort");
+
+    let (task_id, view) = run("seq 1 2000").await;
+    assert!(view.contains(&format!("task_id={task_id}")), "{view}");
+    assert!(view.contains("read_log"), "{view}");
 }
 
 #[cfg(unix)]

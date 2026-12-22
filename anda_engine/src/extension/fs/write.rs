@@ -4,11 +4,13 @@
 //! shared filesystem encoding helpers.
 
 use anda_core::{
-    BoxError, FunctionDefinition, Resource, StateFeatures, Tool, ToolGroupInfo, ToolOutput,
+    BoxError, FunctionDefinition, Json, Resource, StateFeatures, Tool, ToolEffect, ToolGroupInfo,
+    ToolOutput, ToolPresentation,
 };
 use ic_auth_types::ByteBufB64;
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use sha2::{Digest, Sha256};
 use std::{path::PathBuf, str::FromStr};
 
 use super::{
@@ -17,7 +19,7 @@ use super::{
 };
 use crate::{
     context::BaseCtx,
-    extension::{hooked_call, tool_definition},
+    extension::{presented_call, tool_definition},
     hook::DynToolHook,
 };
 
@@ -29,8 +31,20 @@ pub struct WriteFileArgs {
     /// Content to write to the file. If encoding is 'base64', this should be base64-encoded data; otherwise it is text encoded with the requested encoding.
     pub content: String,
     /// Encoding of the content. Can be 'utf8', 'base64', or a supported text encoding such as 'gbk'. Defaults to 'utf8'.
-    #[serde(default = "default_write_encoding")]
+    #[serde(
+        default = "default_write_encoding",
+        deserialize_with = "deserialize_write_encoding"
+    )]
     pub encoding: String,
+}
+
+/// Reads `null` and an empty string as the default encoding.
+fn deserialize_write_encoding<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?
+        .filter(|encoding| !encoding.trim().is_empty())
+        .unwrap_or_else(default_write_encoding))
 }
 
 impl Default for WriteFileArgs {
@@ -48,6 +62,13 @@ impl Default for WriteFileArgs {
 pub struct WriteFileOutput {
     /// Number of bytes written to the target file.
     pub size: u64,
+    /// True when the file did not exist before; false when existing content was replaced.
+    #[serde(default)]
+    pub created: bool,
+    /// SHA-256 hex digest of the written bytes, usable as `edit_file.expected_sha256` or in
+    /// `apply_patch.expected_versions`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 /// Typed hook for write-file tool calls.
@@ -81,7 +102,7 @@ impl WriteFileTool {
     {
         let workspaces = normalize_workspaces(workspaces);
         let description = format!(
-            "Create or overwrite one file in the workspace directories ({}). Missing parent directories are created, and an existing file is replaced in full, atomically. content is UTF-8 text by default; set encoding to base64 for binary data or to a text encoding such as gbk. Files over 10 MiB are rejected.",
+            "Create or overwrite one file in the workspace directories ({}). Missing parent directories are created, and an existing file is replaced in full, atomically. The result says whether the file was created or overwritten and gives its new `sha256`. content is UTF-8 text by default; set encoding to base64 for binary data or to a text encoding such as gbk. Files over 10 MiB are rejected.",
             format_workspaces(&workspaces)
         );
         Self {
@@ -117,6 +138,10 @@ impl Tool<BaseCtx> for WriteFileTool {
         tool_definition::<Self::Args>(self.name(), self.description())
     }
 
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::Mutating
+    }
+
     async fn call(
         &self,
         ctx: BaseCtx,
@@ -124,7 +149,7 @@ impl Tool<BaseCtx> for WriteFileTool {
         _resources: Vec<Resource>,
     ) -> Result<ToolOutput<Self::Output>, BoxError> {
         let ctx = &ctx;
-        hooked_call(ctx, args, |args| async move {
+        presented_call(ctx, args, |args| async move {
             let scope = WorkspaceScope::for_call(ctx.meta(), &self.workspaces).await;
             let resolved =
                 super::resolve_write_path_in_workspaces(scope.roots(), &args.path).await?;
@@ -148,7 +173,25 @@ impl Tool<BaseCtx> for WriteFileTool {
             let size = data.len() as u64;
             target.write_atomic(&data).await?;
 
-            Ok(ToolOutput::new(WriteFileOutput { size }))
+            let created = target.existing.is_none();
+            let sha256 = hex::encode(Sha256::digest(&data));
+            let text = format!(
+                "{} {} ({size} bytes, sha256: {})",
+                if created { "Created" } else { "Overwrote" },
+                args.path,
+                super::short_digest(&sha256)
+            );
+            Ok(ToolOutput {
+                model_output: Some(ToolPresentation {
+                    text,
+                    media: Vec::new(),
+                }),
+                ..ToolOutput::new(WriteFileOutput {
+                    size,
+                    created,
+                    sha256: Some(sha256),
+                })
+            })
         })
         .await
     }
@@ -677,6 +720,40 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("Access to paths outside the workspace is not allowed")
+        );
+    }
+
+    #[tokio::test]
+    async fn reports_creation_and_digest_and_accepts_null_encoding() {
+        let temp_dir = TestTempDir::new().await;
+        let workspace = temp_dir.path().to_path_buf();
+        let tool = write_tool(&workspace);
+        let write = async |content: &str| {
+            let args: WriteFileArgs = serde_json::from_value(
+                json!({"path": "new.txt", "content": content, "encoding": null}),
+            )
+            .unwrap();
+            assert_eq!(args.encoding, UTF8_ENCODING);
+            tool.call(mock_ctx(), args, Vec::new()).await.unwrap()
+        };
+
+        let first = write("hello").await;
+        assert!(first.output.created);
+        let sha256 = hex::encode(Sha256::digest("hello"));
+        assert_eq!(first.output.sha256.as_deref(), Some(sha256.as_str()));
+        assert_eq!(
+            first.model_output.unwrap().text,
+            format!("Created new.txt (5 bytes, sha256: {})", &sha256[..12])
+        );
+
+        let second = write("bye").await;
+        assert!(!second.output.created);
+        assert!(
+            second
+                .model_output
+                .unwrap()
+                .text
+                .starts_with("Overwrote new.txt (3 bytes")
         );
     }
 }

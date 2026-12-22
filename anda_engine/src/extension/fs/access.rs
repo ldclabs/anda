@@ -31,19 +31,41 @@ pub(super) async fn open_read_with_limit(
     .await?
 }
 
-/// Synchronous counterpart for search workers already running on the blocking pool.
-pub(super) fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, BoxError> {
-    let file = platform::open_read(path)?;
-    let metadata = file.metadata()?;
-    ensure_file_size_within_limit(&metadata, path, limit)?;
-    let mut bytes = Vec::with_capacity((metadata.len() as usize).min(64 * 1024));
-    file.take(limit + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(format!(
-            "File exceeds maximum size of {limit} bytes: {}",
-            path.display()
-        )
-        .into());
+/// Why a search passed over a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SkippedFile {
+    Binary,
+    TooLarge { limit: u64 },
+    Unreadable,
+}
+
+impl std::fmt::Display for SkippedFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Binary => f.write_str("binary"),
+            Self::TooLarge { limit } => write!(f, "over {} MiB", limit / 1024 / 1024),
+            Self::Unreadable => f.write_str("unreadable"),
+        }
+    }
+}
+
+/// Reads a whole file for a search, telling text that was skipped from binary content.
+/// Synchronous, for callers already running on the blocking pool.
+pub(super) fn read_searchable(path: &Path, limit: u64) -> Result<Vec<u8>, SkippedFile> {
+    let file = platform::open_read(path).map_err(|_| SkippedFile::Unreadable)?;
+    let size = file.metadata().map_err(|_| SkippedFile::Unreadable)?.len();
+    // An oversized file is only probed, to tell text from media and archives.
+    let read_limit = if size > limit { 8 * 1024 } else { limit + 1 };
+    let mut bytes = Vec::with_capacity(size.min(64 * 1024) as usize);
+    file.take(read_limit)
+        .read_to_end(&mut bytes)
+        .map_err(|_| SkippedFile::Unreadable)?;
+    if size > limit || bytes.len() as u64 > limit {
+        return Err(if bytes.contains(&0) {
+            SkippedFile::Binary
+        } else {
+            SkippedFile::TooLarge { limit }
+        });
     }
     Ok(bytes)
 }

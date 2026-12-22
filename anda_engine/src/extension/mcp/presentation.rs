@@ -1,13 +1,30 @@
 //! Project remote results without sending application metadata or base64 as prose.
 
 use super::McpLimits;
-use crate::extension::shell::preview_output;
-use anda_core::{ByteBufB64, Json, ToolMedia, ToolPresentation};
+use crate::context::{BaseCtx, shorten_for_model};
+use anda_core::{ByteBufB64, Json, ToolMedia, ToolOutput, ToolPresentation};
 use std::str::FromStr;
 
-const TRUNCATION_MARKER: &str = "\n[tool output truncated; full result retained by host]";
+const TRUNCATION_MARKER: &str = "[tool output truncated; full result retained by host]";
 
-pub(super) fn present_result(result: &Json, limits: &McpLimits) -> ToolPresentation {
+/// Lets the model read the rest of a truncated result through `read_output`, when the calling
+/// runner offers it.
+pub(super) fn offer_full_text(ctx: &BaseCtx, output: &mut ToolOutput<Json>, limits: &McpLimits) {
+    let truncated = output
+        .model_output
+        .as_ref()
+        .is_some_and(|view| view.text.ends_with(TRUNCATION_MARKER));
+    if truncated {
+        output.model_output = Some(present_result(Some(ctx), &output.output, limits));
+    }
+}
+
+/// Projects a remote result for the model.
+pub(super) fn present_result(
+    ctx: Option<&BaseCtx>,
+    result: &Json,
+    limits: &McpLimits,
+) -> ToolPresentation {
     let mut view = ToolPresentation::default();
     let mut media_bytes = 0usize;
     let mut parts: Vec<String> = Vec::new();
@@ -80,16 +97,12 @@ pub(super) fn present_result(result: &Json, limits: &McpLimits) -> ToolPresentat
         }
     }
 
-    let combined = parts.join("\n");
-    if combined.len() <= limits.output_text_bytes {
-        view.text = combined;
-    } else if limits.output_text_bytes > TRUNCATION_MARKER.len() {
-        let budget = limits.output_text_bytes - TRUNCATION_MARKER.len();
-        let preview = preview_output(&combined, budget).text;
-        view.text = format!("{preview}{TRUNCATION_MARKER}");
-    } else {
-        view.text = preview_output(&combined, limits.output_text_bytes).text;
-    }
+    view.text = shorten_for_model(
+        ctx,
+        parts.join("\n"),
+        limits.output_text_bytes,
+        TRUNCATION_MARKER,
+    );
     view
 }
 

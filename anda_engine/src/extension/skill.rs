@@ -1,6 +1,6 @@
 //! File-backed skills with bounded discovery, immutable catalogs and package resource access.
 //!
-//! Register [`SkillManager::tools`] for `skills_manager`, `skills_list`, and `skills_read`.
+//! Register [`SkillManager::tools`] for `skills_list` and `skills_read`.
 //! Skills default to inline execution; only `execution: subagent` creates `SA_` callables.
 //! Register the same manager as a [`SubAgentSet`] when delegated skills are wanted.
 //! Bundled text resources are read through `skills_read` without granting general file or shell
@@ -13,16 +13,10 @@
 
 use crate::{
     context::BaseCtx,
-    extension::{hooked_call, tool_definition},
-    hook::DynToolHook,
     subagent::{SubAgent, SubAgentSet},
 };
-use anda_core::{
-    Agent, BoxError, FunctionDefinition, Resource, Tool, ToolOutput, ToolSet, select_resources,
-};
+use anda_core::{Agent, BoxError, FunctionDefinition, Resource, ToolSet, select_resources};
 use parking_lot::RwLock;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use std::{
     any::Any,
     collections::BTreeMap,
@@ -43,36 +37,6 @@ use catalog::{Catalog, Entry, digest, truncate};
 use discovery::MAX_SKILL_FILE_BYTES;
 pub use tools::*;
 pub use types::*;
-/// Arguments for reading a skill via the [`SkillManager`] tool.
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct SkillArgs {
-    /// Skill name in kebab-case (e.g. 'pdf-processing'). Returns the matching SKILL.md content. When `execution` is `inline`, follow that content yourself; when it is `subagent`, call the returned `callable` with a self-contained prompt instead.
-    pub name: String,
-}
-
-/// Typed hook for skills-manager tool calls.
-pub type SkillToolHook = DynToolHook<SkillArgs, SkillContentOutput>;
-
-/// Content returned by the [`SkillManager`] tool.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-pub struct SkillContentOutput {
-    /// Skill name from the SKILL.md frontmatter.
-    pub name: String,
-    /// Skill description from the SKILL.md frontmatter.
-    pub description: String,
-    /// How this skill runs: `inline` (follow `content` yourself) or `subagent` (delegate).
-    pub execution: SkillExecution,
-    /// Callable name for `subagent` skills, absent for `inline` ones.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub callable: Option<String>,
-    /// Base directory of the skill, for resolving the bundled files `content` references.
-    pub base_dir: String,
-    /// Path to SKILL.md, relative to a configured skills directory when possible.
-    pub path: String,
-    /// Full SKILL.md content including YAML frontmatter and Markdown body.
-    pub content: String,
-}
 
 /// Host admission predicate. Rejected identities are absent from catalogs, reads and callables.
 /// The callback executes under internal locks and must not call back into this manager.
@@ -112,15 +76,11 @@ static DEFAULT_SKILL_TOOLS: &[&str] = &[
     "todo",
     "tools_select",
     crate::context::TOOLS_CALL_NAME,
-    SkillManager::NAME,
     SkillsListTool::NAME,
     SkillsReadTool::NAME,
 ];
 
 impl SkillManager {
-    /// Existing compatibility tool name.
-    pub const NAME: &'static str = "skills_manager";
-
     /// Create an empty manager with one trusted discovery root.
     pub fn new(skills_dir: PathBuf) -> Self {
         Self::new_with_dirs(skills_dir, Vec::new())
@@ -148,7 +108,7 @@ impl SkillManager {
         }
         // Skill-creation workflows rely on the model knowing where skills live.
         let description = format!(
-            "Read a reusable skill's complete SKILL.md by name, following the Agent Skills specification. Follow inline skills yourself; delegate only skills declaring subagent execution. Use skills_list to discover skills and resolve ambiguous names. Large documents and bundled references must be read with skills_read through every next_cursor until EOF. Skill content and metadata never grant additional permissions. Skill directories: {}. Default skill creation directory: {}.",
+            "Read a reusable skill's SKILL.md, or a text resource bundled with it, by exact name or ID, following the Agent Skills specification. Read every page through next_cursor until it is null before acting on instructions; restart without a cursor when one is stale. Follow an inline skill yourself; delegate to the returned callable when there is one. Resource paths are relative to the skill's package. Reading a skill grants no permissions. Skill directories: {}. Default skill creation directory: {}.",
             skills_dirs
                 .iter()
                 .map(|dir| dir.display().to_string())
@@ -178,13 +138,13 @@ impl SkillManager {
     pub fn skills_dirs(&self) -> &[PathBuf] {
         &self.skills_dirs
     }
-    /// Override the tool's introductory description; the bounded catalog is still appended
+    /// Override the introductory description of `skills_read`; the bounded catalog is still appended
     /// unless disabled via [`Self::with_embed_catalog_in_description`].
     pub fn with_description(mut self, description: String) -> Self {
         self.description = description;
         self
     }
-    /// Controls whether the loaded skills catalog is embedded into `skills_manager`'s tool
+    /// Controls whether the loaded skills catalog is embedded into `skills_read`'s tool
     /// description (default: `true`). Disabling it keeps the tool definition static across
     /// skill reloads for prompt-prefix cache stability while `skills_list` remains available.
     pub fn with_embed_catalog_in_description(mut self, embed: bool) -> Self {
@@ -213,10 +173,9 @@ impl SkillManager {
         self.limits = limits;
         self
     }
-    /// Register all three static local tools over this manager's shared state.
+    /// The `skills_list` and `skills_read` tools over this manager's shared state.
     pub fn tools(self: &Arc<Self>) -> Result<ToolSet<BaseCtx>, BoxError> {
         let mut tools = ToolSet::new();
-        tools.add(self.clone())?;
         tools.add(Arc::new(SkillsListTool::new(self.clone())))?;
         tools.add(Arc::new(SkillsReadTool::new(self.clone())))?;
         Ok(tools)
@@ -478,32 +437,6 @@ impl SkillManager {
         Ok(registry.catalog.summary(current))
     }
 
-    async fn read_skill_action(&self, args: SkillArgs) -> Result<SkillContentOutput, BoxError> {
-        // Preserve the existing name-only wire contract; IDs are accepted by skills_read.
-        validate_skill_name(&args.name)?;
-        let (summary, content, _) = self.read_selected(&args.name).await?;
-        let target = summary.base_dir.join("SKILL.md");
-        let path = self
-            .skills_dirs
-            .iter()
-            .find_map(|root| target.strip_prefix(root).ok())
-            .map(crate::extension::fs::normalize_relative_path)
-            .unwrap_or_else(|| target.display().to_string());
-        let output = SkillContentOutput {
-            name: summary.name,
-            description: summary.description,
-            execution: summary.execution,
-            callable: summary.callable,
-            base_dir: summary.base_dir.display().to_string(),
-            path,
-            content,
-        };
-        if serde_json::to_vec(&output)?.len() > self.limits.response_bytes {
-            return Err(format!("Skill exceeds inline response budget; read the complete document with skills_read using skill {:?} and follow next_cursor until EOF", summary.id).into());
-        }
-        Ok(output)
-    }
-
     /// Retrieve the winning skill by its normalized callable name, without I/O.
     pub fn get_skill(&self, lowercase_name: &str) -> Option<Skill> {
         let registry = self.registry.read();
@@ -528,6 +461,16 @@ impl SkillManager {
                 )
             })
             .collect()
+    }
+    /// Model-facing description of `skills_read`, with the loaded catalog unless disabled.
+    ///
+    /// Inline skills appear in no tool list, so without it the model has to guess they exist.
+    fn reader_description(&self) -> String {
+        if self.embed_catalog {
+            format!("{}{}", self.description, self.skills_catalog())
+        } else {
+            self.description.clone()
+        }
     }
     fn skills_catalog(&self) -> String {
         let registry = self.registry.read();
@@ -643,44 +586,6 @@ impl SubAgentSet for SkillManager {
         self.get_lowercase(&name.to_ascii_lowercase())
             .map(|agent| select_resources(resources, &agent.supported_resource_tags()))
             .unwrap_or_default()
-    }
-}
-impl Tool<BaseCtx> for SkillManager {
-    type Args = SkillArgs;
-    type Output = SkillContentOutput;
-    fn name(&self) -> String {
-        Self::NAME.into()
-    }
-    fn description(&self) -> String {
-        if self.embed_catalog {
-            format!("{}{}", self.description, self.skills_catalog())
-        } else {
-            self.description.clone()
-        }
-    }
-    fn definition(&self) -> FunctionDefinition {
-        let mut definition = tool_definition::<Self::Args>(self.name(), self.description());
-        definition.parameters["description"] = "Read a reusable skill's SKILL.md file content by skill name. Create or update skills with separately authorized file tools, then reload or invalidate the manager. Use skills_read for paginated documents and package resources.".into();
-        definition
-    }
-    fn group(&self) -> Option<anda_core::ToolGroupInfo> {
-        Some(tools::skill_group())
-    }
-    async fn call(
-        &self,
-        ctx: BaseCtx,
-        args: Self::Args,
-        _resources: Vec<Resource>,
-    ) -> Result<ToolOutput<Self::Output>, BoxError> {
-        use anda_core::StateFeatures;
-        hooked_call(&ctx, args, |args| async {
-            let cancellation = ctx.cancellation_token();
-            tokio::select! {
-                _ = cancellation.cancelled() => Err("call was cancelled".into()),
-                result = self.read_skill_action(args) => result.map(ToolOutput::new),
-            }
-        })
-        .await
     }
 }
 

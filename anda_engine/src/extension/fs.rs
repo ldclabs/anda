@@ -53,7 +53,7 @@ pub fn fs_tool_group_info() -> ToolGroupInfo {
         title: "Filesystem workspace".to_string(),
         description: "Read, search paths or file contents, edit, patch, and write files within the agent's sandboxed workspace directories.".to_string(),
         instructions: Some(
-            "Use the registered members of this group for workspace-scoped file operations. Relative paths resolve in configured root order; request metadata can prioritize a subdirectory but does not grant access or revoke the default roots. Use `search_file` to match paths and `search_content` to search inside file contents. `read_file` returns line numbers and a `sha256` hash that can be passed to `edit_file` or `apply_patch` for optimistic concurrency control.".to_string(),
+            "Prefer these tools to shell commands for finding, reading and changing files. Relative paths resolve in configured root order. Use `search_file` to match paths and `search_content` to search inside files, then `read_file` with `start_line` and `limit` for the part you need. Change existing files with `edit_file`, or with `apply_patch` when one change spans several places or files; use `write_file` for new files and full rewrites. Pass the `sha256` a read returned to the edit when someone else may be changing the file.".to_string(),
         ),
     }
 }
@@ -67,6 +67,36 @@ pub(crate) const MAX_INLINE_CONTENT_BYTES: usize = 256 * 1024;
 /// Default inline content budget for `read_file` (64 KiB) to avoid flooding
 /// model context windows on a single unbounded read.
 pub(crate) const DEFAULT_INLINE_CONTENT_BYTES: usize = 64 * 1024;
+
+/// Hex digits of a SHA-256 digest shown to the model, and the fewest it may send back.
+///
+/// A file version only has to tell the versions of one file apart, and the full digest costs
+/// the model dozens of tokens each time it reads or repeats one.
+const SHORT_DIGEST_LEN: usize = 12;
+
+/// The part of a SHA-256 hex digest that model-facing output shows.
+pub(crate) fn short_digest(digest: &str) -> &str {
+    digest.get(..SHORT_DIGEST_LEN).unwrap_or(digest)
+}
+
+/// Whether `expected`, a full SHA-256 hex digest or a prefix of one, names `actual`.
+pub(crate) fn digest_matches(expected: &str, actual: &str) -> Result<bool, BoxError> {
+    let expected = expected.trim();
+    if expected.eq_ignore_ascii_case(actual) {
+        return Ok(true);
+    }
+    let hex = expected.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if hex && expected.len() < SHORT_DIGEST_LEN {
+        return Err(format!(
+            "sha256 {expected:?} is too short: pass at least {SHORT_DIGEST_LEN} hex digits"
+        )
+        .into());
+    }
+    Ok(hex
+        && actual
+            .get(..expected.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(expected)))
+}
 
 pub(crate) const UTF8_ENCODING: &str = "utf8";
 pub(crate) const BASE64_ENCODING: &str = "base64";
@@ -181,6 +211,7 @@ impl WorkspaceScope {
         max_size: u64,
     ) -> Result<ReadTarget, BoxError> {
         let resolved = resolve_read_path_in_workspaces(&self.workspaces, user_path).await?;
+        ensure_not_directory(&resolved.path, user_path).await?;
         let (file, metadata) = access::open_read_with_limit(&resolved.path, max_size).await?;
 
         Ok(ReadTarget {
@@ -198,19 +229,22 @@ impl WorkspaceScope {
     /// same handle checks as [`Self::open_read`].
     pub(crate) async fn open_edit(&self, user_path: &str) -> Result<ReadTarget, BoxError> {
         let resolved = resolve_write_path_in_workspaces(&self.workspaces, user_path).await?;
-        let (file, metadata) = access::open_read(&resolved.path).await.map_err(|err| {
-            let missing = err
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound);
-            if missing {
-                format!(
-                    "Path does not point to an existing file (requested_path: {user_path}): {err}"
+        ensure_not_directory(&resolved.path, user_path).await?;
+        let (file, metadata) = match access::open_read(&resolved.path).await {
+            Ok(opened) => opened,
+            Err(err)
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Err(format!(
+                    "Path does not point to an existing file: {user_path}{}",
+                    similar_paths_hint(&self.workspaces, user_path).await
                 )
-                .into()
-            } else {
-                err
+                .into());
             }
-        })?;
+            Err(err) => return Err(err),
+        };
 
         Ok(ReadTarget {
             workspace: resolved.workspace,
@@ -227,6 +261,7 @@ impl WorkspaceScope {
     /// into [`WriteTarget::write_atomic`].
     pub(crate) async fn open_write(&self, user_path: &str) -> Result<WriteTarget, BoxError> {
         let resolved = resolve_write_path_in_workspaces(&self.workspaces, user_path).await?;
+        ensure_not_directory(&resolved.path, user_path).await?;
         let existing = match tokio::fs::metadata(&resolved.path).await {
             Ok(metadata) => {
                 ensure_regular_file(
@@ -433,24 +468,125 @@ async fn resolve_read_path_in_workspaces(
     let mut errors = Vec::new();
 
     for workspace in workspaces {
-        match resolve_read_path(workspace, user_path).await {
+        match try_resolve_read_path(workspace, user_path).await {
             Ok(path) => {
                 return Ok(ResolvedFilePath {
                     workspace: workspace.clone(),
                     path,
                 });
             }
-            Err(err) => errors.push(format!("{}: {err}", workspace.display())),
+            Err(err) => errors.push((workspace.clone(), err)),
         }
     }
 
-    Err(workspace_access_error(
-        "Path",
+    Err(read_path_error("Path", user_path, workspaces, errors).await)
+}
+
+/// Reports why no workspace could serve `user_path`.
+///
+/// A path that is merely missing gets a short message with nearby names. Every other
+/// failure keeps the per-workspace detail.
+async fn read_path_error(
+    subject: &str,
+    user_path: &str,
+    workspaces: &[PathBuf],
+    errors: Vec<(PathBuf, ReadPathError)>,
+) -> BoxError {
+    let missing = errors
+        .iter()
+        .any(|(_, err)| matches!(err, ReadPathError::Missing(_)));
+    if missing
+        && !errors
+            .iter()
+            .any(|(_, err)| matches!(err, ReadPathError::Denied(_)))
+    {
+        return format!(
+            "{subject} not found: {user_path} (workspaces: {}){}",
+            format_workspaces(workspaces),
+            similar_paths_hint(workspaces, user_path).await
+        )
+        .into();
+    }
+    workspace_access_error(
+        subject,
         "requested_path",
         user_path,
         workspaces,
-        errors,
-    ))
+        errors
+            .into_iter()
+            .map(|(workspace, err)| format!("{}: {}", workspace.display(), err.into_inner()))
+            .collect(),
+    )
+}
+
+/// Suggests existing workspace files with the same or a nearly identical name.
+async fn similar_paths_hint(workspaces: &[PathBuf], user_path: &str) -> String {
+    const MAX_SCANNED: usize = 20_000;
+    const MAX_SUGGESTIONS: usize = 3;
+
+    let Some(wanted) = Path::new(user_path)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_lowercase())
+    else {
+        return String::new();
+    };
+    let workspaces = workspaces.to_vec();
+    let search = move || {
+        let mut found = std::collections::BTreeSet::new();
+        for workspace in workspaces {
+            let Ok(root) = std::fs::canonicalize(workspace) else {
+                continue;
+            };
+            let _ = walker::collect_workspace_entries(
+                &root,
+                &root,
+                walker::WalkOptions {
+                    start_rel_override: None,
+                    include_ignored: false,
+                    max_dir_slashes: None,
+                    max_scanned: MAX_SCANNED,
+                },
+                &anda_core::CancellationToken::new(),
+                |entry| {
+                    if entry.is_file && !entry.ignored {
+                        let name = entry.rel_path.rsplit('/').next().unwrap_or_default();
+                        let edits = strsim::osa_distance(&wanted, &name.to_lowercase());
+                        if edits == 0 || (edits <= 2 && wanted.chars().count() > 4) {
+                            found.insert((edits, entry.rel_path));
+                            if found.len() > MAX_SUGGESTIONS {
+                                found.pop_last();
+                            }
+                        }
+                    }
+                    Ok(true)
+                },
+            );
+        }
+        found
+    };
+    let Ok(found) = tokio::task::spawn_blocking(search).await else {
+        return String::new();
+    };
+    if found.is_empty() {
+        return String::new();
+    }
+    let names: Vec<_> = found.into_iter().map(|(_, path)| path).collect();
+    format!(". Similar paths: {}", names.join(", "))
+}
+
+/// Rejects a directory with advice, before file checks describe it as something else.
+async fn ensure_not_directory(path: &Path, user_path: &str) -> Result<(), BoxError> {
+    if tokio::fs::metadata(path)
+        .await
+        .is_ok_and(|meta| meta.is_dir())
+    {
+        return Err(format!(
+            "Path does not point to a regular file: {user_path} is a directory. List it with a glob such as \"{}/*\".",
+            user_path.trim_end_matches(['/', '\\'])
+        )
+        .into());
+    }
+    Ok(())
 }
 
 async fn resolve_write_path_in_workspaces(
@@ -528,47 +664,66 @@ fn workspace_access_error(
     .into()
 }
 
+/// Why a read target could not be resolved in one workspace.
+enum ReadPathError {
+    /// The path lies in the workspace namespace, but nothing exists there.
+    Missing(BoxError),
+    /// The path belongs to another workspace's namespace, if to any.
+    Outside(BoxError),
+    /// Anything else, including links that lead out of the workspace.
+    Denied(BoxError),
+}
+
+impl ReadPathError {
+    fn into_inner(self) -> BoxError {
+        match self {
+            Self::Missing(err) | Self::Outside(err) | Self::Denied(err) => err,
+        }
+    }
+}
+
 /// Resolves an existing read target reachable from the workspace namespace.
 pub async fn resolve_read_path(workspace: &Path, user_path: &str) -> Result<PathBuf, BoxError> {
-    let resolved_workspace = resolve_workspace_path(workspace).await?;
+    try_resolve_read_path(workspace, user_path)
+        .await
+        .map_err(ReadPathError::into_inner)
+}
+
+async fn try_resolve_read_path(
+    workspace: &Path,
+    user_path: &str,
+) -> Result<PathBuf, ReadPathError> {
+    let resolved_workspace = resolve_workspace_path(workspace)
+        .await
+        .map_err(ReadPathError::Denied)?;
     let requested_path = Path::new(user_path);
     let path = workspace.join(requested_path);
-
-    if !path_contains_parent_reference(requested_path) {
-        ensure_path_in_workspace_namespace(workspace, &resolved_workspace, &path)?;
-
-        let resolved_path = tokio::fs::canonicalize(&path)
-            .await
-            .map_err(|err| -> BoxError {
-                format!(
-                    "Failed to resolve file path (workspace: {}, requested_path: {}, candidate_path: {}): {err}",
-                    workspace.display(),
-                    requested_path.display(),
-                    path.display()
-                )
-                .into()
-            })?;
-
-        // The requested path itself stays inside the workspace, but it may pass through a
-        // symbolic link that resolves outside of it. Re-check the canonicalized target so a
-        // workspace-local symlink cannot be used to read arbitrary host files.
-        ensure_path_in_workspace(&resolved_workspace, &resolved_path)?;
-
-        return Ok(resolved_path);
+    let climbs = path_contains_parent_reference(requested_path);
+    if !climbs {
+        ensure_path_in_workspace_namespace(workspace, &resolved_workspace, &path)
+            .map_err(ReadPathError::Outside)?;
     }
 
-    let resolved_path = tokio::fs::canonicalize(&path)
-        .await
-        .map_err(|err| {
-            format!(
-                "Failed to resolve file path (workspace: {}, requested_path: {}, candidate_path: {}): {err}",
-                workspace.display(),
-                requested_path.display(),
-                path.display()
-            )
-        })?;
+    let resolved_path = tokio::fs::canonicalize(&path).await.map_err(|err| {
+        let missing = err.kind() == std::io::ErrorKind::NotFound;
+        let message = format!(
+            "Failed to resolve file path (workspace: {}, requested_path: {}, candidate_path: {}): {err}",
+            workspace.display(),
+            requested_path.display(),
+            path.display()
+        );
+        // A path with `..` may point outside, so its absence is not ours to explain.
+        if missing && !climbs {
+            ReadPathError::Missing(message.into())
+        } else {
+            ReadPathError::Denied(message.into())
+        }
+    })?;
 
-    ensure_path_in_workspace(&resolved_workspace, &resolved_path)?;
+    // The requested path itself stays inside the workspace, but it may pass through a
+    // symbolic link that resolves outside of it. Re-check the canonicalized target so a
+    // workspace-local symlink cannot be used to read arbitrary host files.
+    ensure_path_in_workspace(&resolved_workspace, &resolved_path).map_err(ReadPathError::Denied)?;
 
     Ok(resolved_path)
 }
@@ -1007,16 +1162,17 @@ pub(crate) fn ensure_regular_file(
     path: &Path,
     hard_link_error: &str,
 ) -> Result<(), BoxError> {
-    if has_multiple_hard_links(metadata) {
-        return Err(format!("{} (path: {})", hard_link_error, path.display()).into());
-    }
-
+    // Directories always have several links, so the type check comes first.
     if !metadata.is_file() {
         return Err(format!(
             "Path does not point to a regular file (path: {})",
             path.display()
         )
         .into());
+    }
+
+    if has_multiple_hard_links(metadata) {
+        return Err(format!("{} (path: {})", hard_link_error, path.display()).into());
     }
 
     Ok(())
@@ -1351,10 +1507,6 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("Path does not point to a regular file")
-                || ensure_regular_file(&dir_meta, &root, "hard links blocked")
-                    .unwrap_err()
-                    .to_string()
-                    .contains("hard links blocked")
         );
 
         #[cfg(unix)]
@@ -1534,5 +1686,50 @@ mod tests {
         }
 
         let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[tokio::test]
+    async fn missing_paths_and_directories_get_short_actionable_errors() {
+        let root = temp_dir("path-errors");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "x").unwrap();
+        let ctx = crate::engine::EngineBuilder::new().mock_ctx().base;
+        let access = WorkspaceScope::for_call(&ctx.meta, std::slice::from_ref(&root)).await;
+
+        let err = access
+            .open_read_with_limit("lib.rs", 1024)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            err,
+            format!(
+                "Path not found: lib.rs (workspaces: {}). Similar paths: src/lib.rs",
+                root.display()
+            )
+        );
+        let err = access
+            .open_read_with_limit("src", 1024)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("src is a directory"), "{err}");
+        assert!(err.contains("src/*"), "{err}");
+        assert!(!err.contains("multiply-linked"), "{err}");
+
+        // A path outside the workspace is denied, never described as missing.
+        for outside in ["../nowhere.txt", "/etc/nowhere.txt"] {
+            let err = access
+                .open_read_with_limit(outside, 1024)
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains("not accessible"), "{outside}: {err}");
+        }
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

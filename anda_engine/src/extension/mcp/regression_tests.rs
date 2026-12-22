@@ -21,6 +21,7 @@ struct ServerState {
     unblock_list: tokio::sync::Notify,
     block_list: AtomicBool,
     elicitation: AtomicBool,
+    long_result: AtomicBool,
 }
 struct TestServer {
     url: String,
@@ -81,6 +82,8 @@ impl TestServer {
                         && request["params"]["inputResponses"].is_null()
                     {
                         json!({"resultType":"input_required","requestState":"continuation","inputRequests":{"form":{"method":"elicitation/create","params":{"mode":"form","message":"Choose a value","requestedSchema":{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}}}}})
+                    } else if state.long_result.load(Ordering::SeqCst) {
+                        json!({"resultType":"complete","content":[{"type":"text","text":long_text()}],"isError":false})
                     } else {
                         json!({"resultType":"complete","content":[{"type":"text","text":"done"}],"isError":false})
                     }
@@ -123,6 +126,9 @@ impl TestServer {
         config.lifecycle = McpLifecycle::Discover;
         config
     }
+}
+fn long_text() -> String {
+    (0..500).map(|n| format!("record {n} value\n")).collect()
 }
 fn remote_tool(name: &str) -> McpTool {
     serde_json::from_value(json!({"name":name,"inputSchema":{"type":"object"}})).unwrap()
@@ -299,7 +305,7 @@ fn presentation_preserves_media_and_raw_data_but_excludes_private_metadata() {
         ..Default::default()
     };
     let raw = json!({"structured_content":{"value":42},"_meta":{"secret":"private"},"content":[{"type":"image","mimeType":"image/png","data":"AQID"},{"type":"text","text":"中".repeat(500),"_meta":{"secret":"private"}}]});
-    let view = presentation::present_result(&raw, &limits);
+    let view = presentation::present_result(None, &raw, &limits);
     assert!(view.text.len() <= limits.output_text_bytes);
     assert!(view.text.contains("truncated"));
     assert!(!view.text.contains("private"));
@@ -321,14 +327,14 @@ fn presentation_shows_structured_content_once_but_keeps_distinct_text() {
         {"type":"text","text":"Found 1 item."},
         {"type":"text","text":"{\"value\":43}"}
     ]});
-    let view = presentation::present_result(&raw, &limits);
+    let view = presentation::present_result(None, &raw, &limits);
     assert_eq!(view.text.matches("42").count(), 1);
     assert!(view.text.contains("Found 1 item."));
     assert!(view.text.contains("{\"value\":43}"));
     // Without structured content, JSON text is the only copy and stays visible.
     let raw = json!({"content":[{"type":"text","text":"{\"value\":42}"}]});
     assert_eq!(
-        presentation::present_result(&raw, &limits).text,
+        presentation::present_result(None, &raw, &limits).text,
         "{\"value\":42}"
     );
 }
@@ -355,6 +361,117 @@ async fn concurrency_policy_serializes_writes_and_allows_opted_in_reads() {
         b.unwrap();
         assert_eq!(server.state.max_active.load(Ordering::SeqCst), expected);
     }
+}
+
+#[tokio::test]
+async fn annotations_order_calls_only_when_the_host_trusts_them() {
+    for (policy, expected) in [
+        (McpConcurrency::Serial, ToolEffect::Undeclared),
+        (McpConcurrency::Parallel, ToolEffect::Undeclared),
+        (McpConcurrency::ReadOnlyParallel, ToolEffect::ReadOnly),
+    ] {
+        let server = TestServer::start().await;
+        let mut config = server.config();
+        config.concurrency = policy;
+        let provider = McpToolProvider::new(vec![config]).unwrap();
+        provider.refresh_server("test").await.unwrap();
+        let name = provider.routes().remove(0).name;
+        assert_eq!(provider.effect(&name, &json!({})), expected);
+        assert_eq!(provider.effect(&name.to_uppercase(), &json!({})), expected);
+        assert_eq!(
+            provider.effect("unknown", &json!({})),
+            ToolEffect::Undeclared
+        );
+
+        // A tool that does not say it only reads counts as one that writes.
+        let mut index = provider.inner.index.write();
+        index.routes.get_mut(&name).unwrap().tool.annotations = None;
+        drop(index);
+        let unannotated = match policy {
+            McpConcurrency::ReadOnlyParallel => ToolEffect::Mutating,
+            _ => ToolEffect::Undeclared,
+        };
+        assert_eq!(provider.effect(&name, &json!({})), unannotated);
+    }
+}
+
+#[tokio::test]
+async fn a_truncated_remote_result_can_be_read_back_without_calling_again() {
+    use crate::{
+        engine::EngineBuilder,
+        extension::output::ReadOutputTool,
+        model::{Model, testing::ScriptedCompleter},
+    };
+    use anda_core::{AgentContext, AgentOutput, CompletionRequest, ContentPart, ToolCall};
+
+    fn received(request: &CompletionRequest) -> String {
+        let Some(ContentPart::ToolOutput { output, .. }) = request.content.last() else {
+            panic!("no tool output");
+        };
+        ToolPresentation::from_output(output).unwrap().text
+    }
+    fn call(name: &str, args: Json) -> AgentOutput {
+        AgentOutput {
+            tool_calls: vec![ToolCall {
+                name: name.into(),
+                args,
+                call_id: Some(name.into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    let server = TestServer::start().await;
+    server.state.long_result.store(true, Ordering::SeqCst);
+    let mut config = server.config();
+    config.limits.output_text_bytes = 1024;
+    let provider = Arc::new(McpToolProvider::new(vec![config]).unwrap());
+    provider.refresh_server("test").await.unwrap();
+    let remote = provider.routes().remove(0).name;
+
+    let completer = ScriptedCompleter::new("mcp")
+        .push_output(call(&remote, json!({})))
+        .push_with(|request| {
+            let view = received(request);
+            assert!(
+                view.len() <= 1024 && !view.contains("record 250 "),
+                "{view}"
+            );
+            let id = view.split("with id \"").nth(1).unwrap();
+            let id = id.split('"').next().unwrap();
+            Ok(call(
+                "read_output",
+                json!({"id": id, "offset": 0, "query": "record 250 "}),
+            ))
+        })
+        .push_with(|request| {
+            let view = received(request);
+            assert!(view.contains("record 250 value"), "{view}");
+            Ok(AgentOutput::default())
+        })
+        .into_arc();
+    let ctx = EngineBuilder::new()
+        .with_model(Model::with_completer(completer))
+        .register_tool_provider(provider)
+        .unwrap()
+        .register_tool(Arc::new(ReadOutputTool::new()))
+        .unwrap()
+        .mock_ctx();
+    let tools = ctx
+        .definitions(Some(&[remote, "read_output".to_string()]))
+        .await;
+    let mut runner = ctx.completion_iter(
+        CompletionRequest {
+            prompt: "go".into(),
+            tools,
+            ..Default::default()
+        },
+        Vec::new(),
+    );
+    let output = runner.run_to_end().await.unwrap();
+    assert!(output.failed_reason.is_none());
+    assert_eq!(server.state.calls.lock().len(), 1);
 }
 
 struct FormHandler;
@@ -591,7 +708,7 @@ fn presentation_preserves_head_and_tail_when_truncating_long_mcp_text() {
         "line\n".repeat(120)
     );
     let raw = json!({"content":[{"type":"text","text":body}]});
-    let view = presentation::present_result(&raw, &limits);
+    let view = presentation::present_result(None, &raw, &limits);
     assert!(view.text.len() <= limits.output_text_bytes);
     assert!(view.text.contains("HEADER_START"));
     assert!(view.text.contains("TAIL_FAILURE_REASON"));

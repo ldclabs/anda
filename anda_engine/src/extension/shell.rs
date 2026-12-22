@@ -14,7 +14,8 @@
 #[cfg(target_os = "windows")]
 use anda_core::windows_code_page_encoding;
 use anda_core::{
-    BoxError, FunctionDefinition, Resource, Tool, ToolGroupInfo, ToolOutput, ToolPresentation,
+    BoxError, FunctionDefinition, Json, Resource, Tool, ToolEffect, ToolGroupInfo, ToolOutput,
+    ToolPresentation,
 };
 use async_trait::async_trait;
 use encoding_rs::{Encoding, UTF_8};
@@ -182,7 +183,8 @@ pub struct ExecOutput {
     /// The data that the process wrote to stderr.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stderr: Option<String>,
-    /// Path to the raw-output file when stdout or stderr exceeded the inline limit.
+    /// Path to the raw-output file when stdout and stderr together exceeded the
+    /// model-facing budget ([`DEFAULT_OUTPUT_BYTES`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_output_path: Option<String>,
 }
@@ -196,8 +198,9 @@ enum RawOutputPersistence {
 impl ExecOutput {
     /// Build an [`ExecOutput`] from a process handle and optional captured output.
     ///
-    /// If stdout/stderr exceed [`MAX_OUTPUT_BYTES`], full content is saved to
-    /// `temp_dir` and the preview is truncated.
+    /// Output larger than the model-facing budget ([`DEFAULT_OUTPUT_BYTES`] for both
+    /// streams together) is saved in full to `temp_dir`, so whatever a preview leaves out
+    /// can still be read. A stream over [`MAX_OUTPUT_BYTES`] is also truncated here.
     pub async fn from_output(
         process_id: Option<u32>,
         output: Option<Output>,
@@ -210,14 +213,13 @@ impl ExecOutput {
         };
 
         if let Some(output) = output {
-            let stdout_overflow = output.stdout.len() > MAX_OUTPUT_BYTES;
-            let stderr_overflow = output.stderr.len() > MAX_OUTPUT_BYTES;
-            let raw_output = if stdout_overflow || stderr_overflow {
+            let raw_output = if output.stdout.len() + output.stderr.len() > DEFAULT_OUTPUT_BYTES {
+                let non_empty = |stream: &'_ [u8]| !stream.is_empty();
                 match persist_raw_output(
                     temp_dir,
                     process_id,
-                    stdout_overflow.then_some(output.stdout.as_slice()),
-                    stderr_overflow.then_some(output.stderr.as_slice()),
+                    Some(output.stdout.as_slice()).filter(|stream| non_empty(stream)),
+                    Some(output.stderr.as_slice()).filter(|stream| non_empty(stream)),
                 )
                 .await
                 {
@@ -432,6 +434,10 @@ impl Tool<BaseCtx> for ShellTool {
     /// can react to them as regular tool output, but they are flagged with
     /// `is_error: Some(true)` for hooks, providers, and telemetry. A command
     /// that runs and exits non-zero is regular output, not a tool error.
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::Mutating
+    }
+
     async fn call(
         &self,
         ctx: BaseCtx,
@@ -522,7 +528,7 @@ fn normalize_custom_envs(envs: Vec<CustomEnv>) -> Vec<CustomEnv> {
 
 fn default_tool_description(runtime: &dyn Executor, envs: &[CustomEnv]) -> String {
     let description = format!(
-        "Execute a shell command in the workspace directory (Runtime: {}, OS: {}, Shell: {})",
+        "Execute a shell command in the workspace directory (Runtime: {}, OS: {}, Shell: {}). Every call starts a new shell there: `cd` and variables do not carry over to the next call.",
         runtime.name(),
         runtime.os(),
         runtime.shell()
@@ -1125,6 +1131,27 @@ mod tests {
                 .unwrap()
                 .contains("full output saved to")
         );
+    }
+
+    #[tokio::test]
+    async fn output_beyond_the_model_view_is_saved_and_referenced() {
+        let temp_dir = TestTempDir::new().await;
+        let stdout: String = (0..6_000).map(|i| format!("line {i}\n")).collect();
+        assert!(stdout.len() > DEFAULT_OUTPUT_BYTES && stdout.len() < MAX_OUTPUT_BYTES);
+        let output = Output {
+            status: success_status(),
+            stdout: stdout.clone().into_bytes(),
+            stderr: Vec::new(),
+        };
+
+        let result = ExecOutput::from_output(Some(17), Some(output), temp_dir.path()).await;
+        // Hosts still get the whole stream inline.
+        assert_eq!(result.stdout.as_deref(), Some(stdout.as_str()));
+        let path = result.raw_output_path.clone().unwrap();
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), stdout.as_bytes());
+        let view = format_exec_presentation(&result);
+        assert!(view.text.len() <= DEFAULT_OUTPUT_BYTES + 1024);
+        assert!(view.text.contains(&path), "the view must name the file");
     }
 
     #[tokio::test]

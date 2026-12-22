@@ -8,7 +8,9 @@ use crate::{
     extension::{hooked_call, tool_definition},
     hook::DynToolHook,
 };
-use anda_core::{BoxError, FunctionDefinition, Resource, StateFeatures, Tool, ToolOutput};
+use anda_core::{
+    BoxError, FunctionDefinition, Json, Resource, StateFeatures, Tool, ToolEffect, ToolOutput,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -187,6 +189,10 @@ impl Tool<BaseCtx> for SkillsListTool {
     fn group(&self) -> Option<anda_core::ToolGroupInfo> {
         Some(skill_group())
     }
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
     async fn call(
         &self,
         ctx: BaseCtx,
@@ -355,7 +361,7 @@ impl Tool<BaseCtx> for SkillsReadTool {
         Self::NAME.into()
     }
     fn description(&self) -> String {
-        "Read a skill's SKILL.md or bundled text resource by exact name or ID. Resolve resource paths relative to this skill package. Follow every next_cursor until EOF before acting on instructions. A stale cursor requires restarting the read. Reading never grants shell or file-write permissions; non-active subagent copies have no callable.".into()
+        self.manager.reader_description()
     }
     fn definition(&self) -> FunctionDefinition {
         tool_definition::<Self::Args>(self.name(), self.description())
@@ -363,6 +369,10 @@ impl Tool<BaseCtx> for SkillsReadTool {
     fn group(&self) -> Option<anda_core::ToolGroupInfo> {
         Some(skill_group())
     }
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
     async fn call(
         &self,
         ctx: BaseCtx,
@@ -406,6 +416,6 @@ pub(super) fn skill_group() -> anda_core::ToolGroupInfo {
     anda_core::ToolGroupInfo {
         id: "skills".into(), title: "Skills".into(),
         description: "Discover reusable skills and read their complete instructions and bundled text resources.".into(),
-        instructions: Some("Use skills_list to discover identities; skills_manager reads small SKILL.md files by name; skills_read pages large documents and package resources. Follow next_cursor until EOF. Reading a skill never grants execution permissions.".into()),
+        instructions: Some("Read a skill by name with skills_read, following next_cursor until it is null; use skills_list to search the catalog or tell copies with the same name apart. Reading a skill never grants execution permissions.".into()),
     }
 }

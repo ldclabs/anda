@@ -157,13 +157,22 @@ tools the model discovered, unlike `set_tools`.
 `CompletionRunner` also applies a configurable per-tool output guard
 (`set_max_tool_output_bytes`, default `Some(128 KiB)`) that head+tail truncates
 oversized model-facing tool text while preserving `ToolPresentation.media` and
-leaving full host outputs intact in `ToolCall.result`. For long multi-step
+leaving full host outputs intact in `ToolCall.result`. Register
+`extension::output::ReadOutputTool` and offer `read_output` to let the model page
+through or search the complete text behind a shortened result. The runner keeps up to
+16 MiB of such text in memory. For long multi-step
 sessions, `set_stale_tool_output_pruning(Some(StaleToolOutputPruning::default()))`
 enables micro-compaction that folds large, older tool results in request
 history into compact placeholders before a full `handoff` is needed. The most
 recent results are retained in provider request order, including neutral tool
 messages appended after raw history. Discovery results use their own schema
 budget. Merging keeps `not_found` and `did_you_mean` available to the next turn.
+
+Tool calls of one response overlap unless a tool declares otherwise. A call whose
+`Tool::effect` is `ToolEffect::Mutating` runs alone and in the order the model asked, so
+an edit never races a test run in the same response. The built-in tools declare
+their effect; custom tools are `Undeclared` and overlap as before. `AgentOutput::tools_stats`
+reports calls, errors, truncated results, model-facing bytes and elapsed time per tool.
 
 Agent dependencies supplied by dynamic providers are verified after provider
 initialization during engine build. Exact `SA_` callable names can be used when
@@ -262,7 +271,8 @@ Completion adapter behavior:
 
 The `extension` module provides reusable tools for common agent capabilities:
 
-- `fetch`: HTTP fetching with HTML-to-Markdown/text extraction, byte-offset pagination, and native image/audio media presentation.
+- `fetch`: HTTP fetching with HTML-to-Markdown/text extraction, byte-offset pagination over one kept response, and native image/audio media presentation.
+- `output`: `read_output`, which reads or searches the complete text behind a shortened tool result.
 - `fs`: workspace-scoped file read, write, edit, path search (`search_file`), content search (`search_content`), and multi-file patch (`apply_patch`) tools.
 - `shell`: native or sandboxed shell command execution and interactive sessions with ANSI sanitization and head+tail previews.
 - `mcp`: MCP servers as runtime-discovered tool providers with head+tail presentation truncation and labeled untrusted remote hints.
@@ -278,7 +288,7 @@ Use `extension::workspace::coding_tools` for a coding agent: it registers `shell
 
 Built-in strict extensions omit numeric and length bounds unsupported by Anthropic strict mode. They emit bounded `ToolPresentation` views alongside typed results for hooks and host code. If an `after_tool_call` hook changes the typed payload and leaves the derived view unchanged, the runner uses the rewritten payload. Hooks can supply a replacement `model_output` to customize the view.
 
-`search_content` scans text files up to 2 MiB. It honors `.gitignore` even with an explicit path unless `include_ignored` is true. Long-line previews show the match, and overlapping context is displayed once. For larger files use `read_file` with a positive line limit and continue from `next_offset`. The offset counts lines from zero. Displayed line numbers begin at one.
+`search_content` scans text files up to 2 MiB. It honors `.gitignore` unless `include_ignored` is true or the call names an ignored path itself, and reports the entries and files it left out. Matches are grouped by file, long-line previews show the match, and overlapping context is displayed once. For larger files use `read_file` with a positive `limit` and continue from `next_start_line`; line numbers begin at one everywhere.
 
 The coding bundle uses `ShellCommandTool` in place of the legacy `ShellTool` (both have the name `shell`; do not register both). Its `CommandArgs` supports a scoped `cwd`, a wait duration separate from the process deadline, and a combined stdout/stderr preview budget. Optional stdin and Unix PTYs require host opt-in through `SessionLimits`. Shell selection is host-controlled through `NativeShell`; login profiles are not enabled. Legacy `ExecArgs`, `ExecOutput`, custom `Executor` implementations, and `ShellTool` remain source-compatible. The new session methods on `Executor` default to unsupported.
 
@@ -288,7 +298,7 @@ Session execution defaults to a 20-second foreground wait (capped by `SessionLim
 
 The default registry retains at most 64 sessions and refuses new launches when all slots are active. Completed sessions expire after five minutes or are evicted to admit a new command; expiration cleanup is lazy on the next session operation. Logs are deleted when their session is released. Dropping the runtime cancels retained sessions, so run a call in a directory the host authorized separately on `NativeRuntime::for_workspace`, which shares the runtime's sessions and policy, rather than on a new runtime. On Windows, session processes start without a console window. Request cancellation also propagates to its processes. On Unix, when the launched shell exits, the session terminates descendants still in its process group. Use `background: true` to keep a supervised command running instead of appending `&`. Legacy shell raw-output files retain their previous caller-managed cleanup behavior, and legacy background commands retain their existing lifecycle; use the session bundle when total runtime limits and polling are required.
 
-`apply_patch` accepts JSON containing a `patch` string, optional `dry_run`, and optional `expected_versions` (path and original SHA-256, or `missing`). For a dry run, use each source path and its `original_sha256` as the next call’s `expected_versions` entries. It supports `*** Add File`, `*** Delete File`, `*** Update File`, `*** Move to`, `@@` chunks, and `*** End of File`. Exact context must identify one location. Insertion-only unified hunks with an old range of `-N,0` insert after N original lines. Plain `@@` insertions append. Ambiguous matches and overwriting add/move targets are rejected. The patch is bounded to 1MiB input, 32 source files, 256 chunks per file, 200,000 lines per updated file, a 64MiB prepared byte budget, and a 32KiB diff preview. Existing encoding and LF/CRLF line endings are preserved. All files are prevalidated and locked before the first write; writes are atomic per file, not transactional across files. Commit failures return `is_error`, per-operation `applied` flags, and an explanation; a failed move can leave a written destination. SHA checks detect stale edits but are not an OS compare-and-swap against external writers.
+`apply_patch` accepts JSON containing a `patch` string, optional `dry_run`, and optional `expected_versions` (path and original SHA-256 or a prefix of at least 12 digits, or `missing`). For a dry run, use each source path and its `original_sha256` as the next call’s `expected_versions` entries. It supports `*** Add File`, `*** Delete File`, `*** Update File`, `*** Move to`, `@@` chunks, and `*** End of File`. Exact context must identify one location. Insertion-only unified hunks with an old range of `-N,0` insert after N original lines. Plain `@@` insertions append. Ambiguous matches and overwriting add/move targets are rejected. The patch is bounded to 1MiB input, 32 source files, 256 chunks per file, 200,000 lines per updated file, a 64MiB prepared byte budget, and a 32KiB diff preview. Existing encoding and LF/CRLF line endings are preserved. All files are prevalidated and locked before the first write; writes are atomic per file, not transactional across files. Commit failures return `is_error`, per-operation `applied` flags, and an explanation; a failed move can leave a written destination. SHA checks detect stale edits but are not an OS compare-and-swap against external writers.
 
 The shared filesystem layer serializes cooperating writes across tool instances, uses validated file handles and limits ordinary reads, writes, and edits to 10 MiB. Windowed text reads support files up to 100 MiB and omit the full-file hash. Unix traversal and replacement use directory descriptors and no-follow operations. Windows checks file handles for reparse points and hardlink counts and pins parent directories during access. Locks do not serialize arbitrary shell scripts or external editors. Metadata workspace hints only prioritize permitted roots; they do not revoke access to the other configured roots.
 
@@ -302,9 +312,8 @@ cargo run -p anda_engine --example workspace_tools
 
 ### Skill catalogs and resources
 
-`SkillManager` keeps `skills_manager({"name":"my-skill"})` for complete, small
-`SKILL.md` reads. Register `manager.tools()` to include `skills_list` and
-`skills_read` as a normal `skills` capability group. See
+Register `SkillManager::tools()` for `skills_list` and `skills_read`, a normal
+`skills` capability group. See
 [`examples/skills.rs`](examples/skills.rs) for a runnable registration example.
 The manager does not grant filesystem writes, shell execution, or install dependencies.
 To expose skills declaring `execution: subagent`, additionally insert the same
@@ -320,11 +329,10 @@ To expose skills declaring `execution: subagent`, additionally insert the same
   Read every page of an instruction document before acting on it. Changed content,
   package metadata, or resource identity invalidates a continuation; restart without
   a cursor. Reads revalidate current admission even when a cursor is supplied.
-- `skills_manager` returns an error directing the model to `skills_read` when the
-  complete JSON response would exceed the budget. It never returns partial instructions.
-  Call `SkillManager::with_embed_catalog_in_description(false)` when you want
-  `skills_manager`'s tool definition to stay static across skill reloads for
-  prompt-prefix cache stability.
+- The description of `skills_read` carries a bounded catalog of the loaded skills, so
+  the model knows them without a search. Call
+  `SkillManager::with_embed_catalog_in_description(false)` when you want the tool
+  definition to stay static across skill reloads for prompt-prefix cache stability.
 
 `catalog()` returns immutable host metadata, a generation and structured diagnostics.
 Generation is unchanged by an identical reload. `reload()` / `load()` rescan membership;
@@ -385,7 +393,7 @@ belong to the application. `allowed-tools` continues to constrain delegated call
 including `tools_select` also allows subsequent discovery under the completion runner's
 existing rules. Inline skills retain the calling agent's permissions.
 
-`SkillToolHook`, `SkillsListHook` and `SkillsReadHook` observe/customize ordinary tool calls.
+`SkillsListHook` and `SkillsReadHook` observe/customize ordinary tool calls.
 The read hook includes the resolved skill identity, resource and content fingerprint, so
 hosts can record usage without forwarding conversation history. Old catalog snapshots are
 metadata only and do not authorize later reads. Existing copies of already running
@@ -399,6 +407,12 @@ The public memory API uses `anda_kip` and `anda_cognitive_nexus` 0.16. Update
 both dependencies alongside `anda_engine` 0.22 when passing their Rust types
 to or from the engine. Nexus upgrades existing stores on first open. Use Nexus
 0.16 or later to reopen them.
+
+Give models the narrow tools: `list_previous_conversations`, `search_conversations`,
+`read_conversation`, `get_resource_content` and, when they may change a conversation,
+`control_conversation`. A search shows the matching messages with their numbers, and
+`read_conversation` starts at one. `MemoryTool` (`memory_api`) puts the same
+operations behind one call for client applications.
 
 Conversation listings return a continuation cursor when the index contains an
 older page. Expiration removes whole hour buckets preceding the cutoff hour

@@ -6,7 +6,8 @@ All notable changes to the Anda project will be documented in this file.
 
 Targets `anda_core` 0.19.0, `anda_engine` 0.22.0, `anda_engine_server` 0.22.0,
 and `anda_cli` 0.18.0. This is a breaking release that removes the ICP, Web3, and
-TEE integrations. `anda_web3_client` is no longer developed; published versions
+TEE integrations and reworks the built-in tools around what a model needs to use
+them well. `anda_web3_client` is no longer developed; published versions
 stay available for engines up to 0.21.
 
 ### Upgrade notes
@@ -32,11 +33,55 @@ stay available for engines up to 0.21.
   secret and authenticates with a 60-second CWT, so the server must trust its
   public key; running the CLI with `--id` and no command prints it. Secp256k1 PEM
   files and `--host` are no longer supported.
+- **Tool arguments.** `read_file` takes a 1-based `start_line` instead of a 0-based
+  `offset`, and `ReadFileOutput::next_offset` is now `next_start_line`. `edit_file`
+  no longer has `limit`: an edit replaces one unique match, or every match with
+  `replace_all`.
+- **Skills.** `skills_read` replaces `skills_manager`: use `SkillsReadTool::NAME`,
+  `SkillsReadArgs { skill, .. }` and `SkillsReadHook` for `SkillManager::NAME`,
+  `SkillArgs { name }` and `SkillToolHook`. `SkillManager` is no longer a `Tool`;
+  its description and embedded catalog now belong to `skills_read`. Rename the tool
+  in agent tool lists and in the `allowed-tools` of delegated skills.
+- **Discovery.** `tools_search` returns names and one-line descriptions, without
+  schemas, for every query. Offer `tools_select` next to it: under an allowlist a tool
+  becomes callable once `tools_select` has returned it. Hosts that read `parameters`
+  from search results must read them from `tools_select`.
+- **Call order.** The runner no longer overlaps tools that declare
+  `ToolEffect::Mutating`, which includes the built-in `shell`, `edit_file`,
+  `write_file`, `apply_patch` and `execute_kip`. Several shell commands in one response
+  therefore run one after another. Custom tools that declare nothing run as before.
+- **Reading shortened output.** Register `extension::output::ReadOutputTool` and
+  offer `read_output` to agents that should be able to read what was cut from a
+  tool result. Without it, tools shorten as before.
+- **Custom model adapters.** `CompletionFeaturesDyn::prune_stale_tool_outputs` and
+  `Model::prune_stale_tool_outputs` take one more argument, `retain`, which stores
+  a folded text and returns its ID for the placeholder. Callers without a store pass
+  `&mut |_| None`, and an adapter may ignore it.
 - **Persisted data is unchanged.** `Principal` is the same type, now imported from
   `ic_principal`, and `Resource::hash` is still SHA3-256.
 
+### Added
+
+- `anda_core`: `Tool::effect`, `ToolProvider::effect` and `ToolEffect` say whether a
+  call changes state. All have defaults. `AgentOutput::tools_stats` reports calls,
+  errors, truncated results, model-facing bytes and elapsed time per tool
+  (`ToolStats`); it is omitted when empty.
+- `anda_engine`: `read_output` pages through or searches the complete text behind a
+  shortened tool result: runner truncation, folded history, MCP results, KIP
+  responses, resources and conversations. A runner keeps up to 16 MiB in memory and
+  hands it to its handoff successor. Text a hook rewrote stays unreadable: only a
+  view that reached the model unchanged gives access to its source.
+- `anda_engine`: `read_conversation` reads a stored conversation by message number, and
+  `control_conversation` stops, steers, follows up or deletes one. Together with the
+  list, search and resource tools they cover `memory_api` in narrower tools;
+  `memory_api` stays as the client API. `search_conversations` shows the
+  matching messages with their numbers, and `GetConversationDelta` accepts `limit` and
+  returns `next_messages_offset`.
+
 ### Removed
 
+- `anda_engine`: the `skills_manager` tool, `SkillArgs`, `SkillContentOutput`,
+  `SkillToolHook`, and `EditFileArgs::limit`.
 - `anda_core`: `KeysFeatures`, `HttpFeatures::https_signed_call`,
   `HttpFeatures::https_signed_rpc`, `canister_rpc`, `CanisterRequestRef`, and
   `derivation_path_with`. `BaseContext` no longer requires `KeysFeatures`.
@@ -54,6 +99,35 @@ stay available for engines up to 0.21.
   `anda_engine::engine`.
 - `anda_engine_server` accepts CWTs whose COSE algorithm is `Ed25519` (-19, RFC 9864)
   as well as `EdDSA` (-8).
+- `anda_engine`: `tools_select(query)` gives its selector model at most 40 matching
+  candidates, or up to 200 when few match, with one-line descriptions instead of
+  up to 1,000 with full descriptions. Calling a listed tool before selecting it now
+  says that `tools_select` is missing.
+- `anda_engine`: `search_content` groups matches by file and shows `N: text` and
+  `N- context` lines, so a path is printed once.
+- `anda_engine`: file tools show the first 12 digits of a SHA-256 to the model and
+  accept any prefix of at least 12 as a file version. Typed outputs keep the full digest.
+- `anda_engine`: a finished command whose output is complete no longer shows its
+  `task_id` to the model.
+- `anda_engine`: `fetch_web_resources` cuts later pages from the response the first page
+  came from, kept for ten minutes per caller (64 MiB in all). `offset: 0` always fetches.
+- `anda_engine`: tool descriptions state when to use shell and when file tools, that
+  every shell call starts a new shell, and how to continue a shortened result.
+
+### Fixed
+
+- `anda_engine`: `search_file` and `search_content` search an ignored or hidden
+  location that the call names, and say how many ignored entries and binary, oversized or
+  unreadable files they left out. An empty result no longer hides them.
+- `anda_engine`: a glob without `/` matches at any depth in both `search_content` and
+  `search_file`; patterns with a `/` are anchored. `*` alone still lists the root.
+- `anda_engine`: `edit_file` matches `\n` in `old_string` against CRLF files and keeps
+  the file's line endings.
+- `anda_engine`: reading a directory points to `search_file`, and a missing file is
+  reported in one line with similarly named files.
+- `anda_engine`: `write_file` says whether it created or overwrote the file and returns
+  its `sha256`; `encoding: null` means UTF-8.
+- `anda_engine`: the legacy shell keeps the raw output whenever its preview was cut.
 
 ## [anda_engine 0.21.1] — 2026-12-21
 

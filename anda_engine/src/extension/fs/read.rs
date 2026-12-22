@@ -5,8 +5,8 @@
 //! with paging metadata.
 
 use anda_core::{
-    BoxError, FunctionDefinition, Resource, StateFeatures, Tool, ToolGroupInfo, ToolOutput,
-    ToolPresentation,
+    BoxError, FunctionDefinition, Json, Resource, StateFeatures, Tool, ToolEffect, ToolGroupInfo,
+    ToolOutput, ToolPresentation,
 };
 use ic_auth_types::ByteBufB64;
 use schemars::JsonSchema;
@@ -18,7 +18,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use super::{
     BASE64_ENCODING, DEFAULT_INLINE_CONTENT_BYTES, MAX_FILE_SIZE_BYTES, MAX_INLINE_CONTENT_BYTES,
     UTF8_ENCODING, WorkspaceScope, decode_file_text, format_workspaces, normalize_workspaces,
-    truncate_inline_text,
+    short_digest, truncate_inline_text,
 };
 use crate::{
     context::BaseCtx,
@@ -40,10 +40,10 @@ const MAX_MODEL_LINE_BYTES: usize = 4096;
 pub struct ReadFileArgs {
     /// Path to the file. Relative paths resolve from the configured workspaces in priority order; absolute paths must be inside one configured workspace.
     pub path: String,
-    /// Zero-based line offset for decoded text output (default: 0). When paging after a truncated read, pass the previous response's `next_offset`.
+    /// First line to return, counting from 1 like the line numbers in the output (default: 1). To continue a truncated read, pass the `start_line` the response names.
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub offset: usize,
-    /// Maximum number of decoded text lines to return (default: 0, read up to the inline byte budget). Responses are capped (64 KiB by default) and marked with `truncated: true` and `next_offset` when cut; pass `offset` and `limit` to page through large files (including text files over 10 MiB up to 100 MiB).
+    pub start_line: usize,
+    /// Maximum number of text lines to return (default: 0, as many as fit in the 64 KiB response budget). Text files over 10 MiB, up to 100 MiB, need a limit.
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub limit: usize,
 }
@@ -64,11 +64,12 @@ pub struct ReadFileOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_lines: Option<usize>,
     /// True when `content` was truncated to the inline output limit. Page through
-    /// large text files with `offset` and `limit`.
+    /// large text files with `start_line` and `limit`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
     /// SHA-256 hex digest of the full file bytes (absent for streamed >10 MiB windows).
-    /// Can be passed directly to `edit_file.expected_sha256` or `apply_patch.expected_versions`.
+    /// It, or the prefix shown to the model, can be passed to `edit_file.expected_sha256` and
+    /// `apply_patch.expected_versions`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     /// One-based line number of the first returned text line.
@@ -77,9 +78,9 @@ pub struct ReadFileOutput {
     /// One-based line number of the last returned text line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_line: Option<usize>,
-    /// Zero-based line offset to pass to the next `read_file` call when more lines remain.
+    /// `start_line` to pass to the next `read_file` call when more lines remain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_offset: Option<usize>,
+    pub next_start_line: Option<usize>,
 }
 
 /// Typed hook for read-file tool calls.
@@ -114,7 +115,7 @@ impl ReadFileTool {
     {
         let workspaces = normalize_workspaces(workspaces);
         let description = format!(
-            "Read one file in the workspace directories ({}). Text is decoded from UTF-8 or the host's legacy text encoding, returned with 1-based line numbers and a full-file `sha256` hash (reusable in `edit_file` and `apply_patch`), and can be paged by line with `offset` (0-based) and `limit`. Supported images and audio are returned as native inline media; other binary files return metadata rather than raw base64 prose. Inline output is capped at {} KiB by default with `next_offset` when more lines remain; files over 10 MiB (up to 100 MiB) can still be read in windows by setting `limit > 0`.",
+            "Read one file in the workspace directories ({}). Text comes back with line numbers (`12: text`; the prefix is not part of the file) and a `sha256` version that `edit_file` and `apply_patch` accept. Up to {} KiB per call; use `start_line` and `limit` for a part of a larger file. Images and audio are shown as media; other binary files return metadata only.",
             format_workspaces(&workspaces),
             DEFAULT_INLINE_CONTENT_BYTES / 1024
         );
@@ -158,6 +159,10 @@ impl Tool<BaseCtx> for ReadFileTool {
         tool_definition::<Self::Args>(self.name(), self.description())
     }
 
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
     async fn call(
         &self,
         ctx: BaseCtx,
@@ -168,6 +173,7 @@ impl Tool<BaseCtx> for ReadFileTool {
         presented_call(ctx, args, |args| async move {
             let scope = WorkspaceScope::for_call(ctx.meta(), &self.workspaces).await;
             let max_inline_bytes = self.max_inline_bytes;
+            let offset = args.start_line.saturating_sub(1);
             let mut target = if args.limit > 0 {
                 scope
                     .open_read_with_limit(&args.path, MAX_STREAMED_WINDOW_FILE_BYTES)
@@ -183,7 +189,7 @@ impl Tool<BaseCtx> for ReadFileTool {
                 return read_streamed_text_window(
                     &args.path,
                     target,
-                    args.offset,
+                    offset,
                     args.limit,
                     max_inline_bytes,
                 )
@@ -209,7 +215,7 @@ impl Tool<BaseCtx> for ReadFileTool {
                     let total_lines = text.lines().count();
                     output.total_lines = Some(total_lines);
 
-                    let preserve_trailing_newline = args.offset == 0 && args.limit == 0;
+                    let preserve_trailing_newline = offset == 0 && args.limit == 0;
                     let mut returned_lines = 0;
                     if preserve_trailing_newline {
                         output.content = text;
@@ -219,7 +225,7 @@ impl Tool<BaseCtx> for ReadFileTool {
                         // Count actual lines, including blank ones. Splitting a byte-truncated
                         // join on '\n' would mistake the final separator for another line.
                         let limit = if args.limit == 0 { total_lines } else { args.limit };
-                        for line in text.lines().skip(args.offset).take(limit) {
+                        for line in text.lines().skip(offset).take(limit) {
                             if returned_lines > 0 {
                                 if output.content.len() + 1 + line.len() > max_inline_bytes {
                                     output.truncated = true;
@@ -239,16 +245,16 @@ impl Tool<BaseCtx> for ReadFileTool {
                     }
 
                     if returned_lines > 0 {
-                        output.start_line = Some(args.offset + 1);
-                        output.end_line = Some(args.offset + returned_lines);
+                        output.start_line = Some(offset + 1);
+                        output.end_line = Some(offset + returned_lines);
                     }
-                    let next = args.offset + returned_lines;
-                    output.next_offset = (next < total_lines).then_some(next);
+                    let next = offset + returned_lines;
+                    output.next_start_line = (next < total_lines).then_some(next + 1);
 
                     Some(format_text_presentation(
                         &args.path,
                         &mut output,
-                        args.offset,
+                        offset,
                         returned_lines,
                         preserve_trailing_newline,
                         max_inline_bytes,
@@ -259,7 +265,7 @@ impl Tool<BaseCtx> for ReadFileTool {
                     let media_view = mime.and_then(|mime| {
                         let header = format!(
                             "File: {} ({mime}, {} bytes, sha256: {})",
-                            args.path, output.size, sha256
+                            args.path, output.size, short_digest(&sha256)
                         );
                         inline_media_presentation(header, mime, bytes.clone())
                     });
@@ -281,7 +287,7 @@ impl Tool<BaseCtx> for ReadFileTool {
                             args.path,
                             output.mime_type.as_deref().unwrap_or("application/octet-stream"),
                             output.size,
-                            sha256
+                            short_digest(&sha256)
                         ),
                         media: Vec::new(),
                     }))
@@ -373,7 +379,7 @@ async fn read_streamed_text_window(
         sha256: None,
         start_line: (returned_lines > 0).then_some(offset + 1),
         end_line: (returned_lines > 0).then_some(offset + returned_lines),
-        next_offset: has_more.then_some(offset + returned_lines.max(1)),
+        next_start_line: has_more.then_some(offset + returned_lines.max(1) + 1),
     };
     let model_output = Some(format_text_presentation(
         requested_path,
@@ -481,7 +487,7 @@ fn format_text_presentation(
         output.end_line = (shown_lines > 0).then_some(offset + shown_lines);
         let next = offset + shown_lines;
         if output.total_lines.is_none_or(|total| next < total) {
-            output.next_offset = Some(next);
+            output.next_start_line = Some(next + 1);
         }
     }
 
@@ -502,7 +508,7 @@ fn format_text_presentation(
         header.push_str(&format!(" | encoding: {}", output.encoding));
     }
     if let Some(sha) = &output.sha256 {
-        header.push_str(&format!(" | sha256: {sha}"));
+        header.push_str(&format!(" | sha256: {}", short_digest(sha)));
     }
 
     let mut body = String::with_capacity(header.len() + rendered_lines.len() + 96);
@@ -511,14 +517,14 @@ fn format_text_presentation(
         body.push('\n');
         body.push_str(&rendered_lines);
     }
-    if let Some(next_offset) = output.next_offset {
+    if let Some(next) = output.next_start_line {
         let window = if output.total_lines.is_none() {
             format!(", limit={shown_lines}")
         } else {
             String::new()
         };
         body.push_str(&format!(
-            "\n[more lines available; call read_file with offset={next_offset}{window} to continue]"
+            "\n[more lines available; call read_file with start_line={next}{window} to continue]"
         ));
     } else if output.truncated {
         body.push_str("\n[content truncated to inline limit]");
@@ -588,7 +594,7 @@ mod tests {
             mut args: ReadFileArgs,
         ) -> Result<ReadFileArgs, BoxError> {
             args.path = "hook.txt".to_string();
-            args.offset = 1;
+            args.start_line = 2;
             args.limit = 1;
             Ok(args)
         }
@@ -626,7 +632,7 @@ mod tests {
         assert_eq!(definition.strict, Some(true));
         assert_eq!(
             definition.parameters["required"],
-            json!(["path", "offset", "limit"])
+            json!(["path", "start_line", "limit"])
         );
 
         let image = tool
@@ -634,7 +640,7 @@ mod tests {
                 mock_ctx(),
                 ReadFileArgs {
                     path: "tiny.png".to_string(),
-                    offset: 0,
+                    start_line: 1,
                     limit: 0,
                 },
                 Vec::new(),
@@ -655,7 +661,7 @@ mod tests {
                 ctx,
                 ReadFileArgs {
                     path: "ignored.txt".to_string(),
-                    offset: 0,
+                    start_line: 1,
                     limit: 0,
                 },
                 Vec::new(),
@@ -687,7 +693,7 @@ mod tests {
                 mock_ctx_with_workspace(&runtime_workspace),
                 ReadFileArgs {
                     path: "notes.txt".to_string(),
-                    offset: 0,
+                    start_line: 1,
                     limit: 0,
                 },
                 Vec::new(),
@@ -700,7 +706,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn applies_offset_when_limit_is_zero() {
+    async fn reads_from_start_line_when_limit_is_zero() {
         let temp_dir = TestTempDir::new().await;
         let workspace = temp_dir.path().join("workspace");
         tokio::fs::create_dir_all(&workspace).await.unwrap();
@@ -713,7 +719,7 @@ mod tests {
                 mock_ctx(),
                 ReadFileArgs {
                     path: "notes.txt".to_string(),
-                    offset: 1,
+                    start_line: 2,
                     limit: 0,
                 },
                 Vec::new(),
@@ -739,7 +745,7 @@ mod tests {
                 mock_ctx(),
                 ReadFileArgs {
                     path: "notes.txt".to_string(),
-                    offset: 1,
+                    start_line: 2,
                     limit: 2,
                 },
                 Vec::new(),
@@ -773,7 +779,7 @@ mod tests {
                 mock_ctx(),
                 ReadFileArgs {
                     path: "big.txt".to_string(),
-                    offset: 0,
+                    start_line: 1,
                     limit: 0,
                 },
                 Vec::new(),
@@ -784,11 +790,19 @@ mod tests {
         assert!(result.output.content.len() <= DEFAULT_INLINE_CONTENT_BYTES);
         assert!(result.output.content.ends_with('\n'));
         assert_eq!(result.output.total_lines, Some(total_lines));
-        assert!(result.output.next_offset.is_some());
-        assert!(result.output.sha256.is_some());
+        let sha256 = result.output.sha256.as_deref().unwrap();
+        assert_eq!(sha256.len(), 64);
         let model_view = result.model_output.as_ref().unwrap();
         assert!(model_view.text.contains("1: 0123456789abcdef"));
-        assert!(model_view.text.contains("offset="));
+        assert!(model_view.text.contains(&format!(
+            "start_line={}",
+            result.output.next_start_line.unwrap()
+        )));
+        assert!(
+            model_view
+                .text
+                .contains(&format!("sha256: {}\n", &sha256[..12]))
+        );
 
         // Paging through the same file stays untruncated.
         let window = tool
@@ -796,7 +810,7 @@ mod tests {
                 mock_ctx(),
                 ReadFileArgs {
                     path: "big.txt".to_string(),
-                    offset: total_lines - 2,
+                    start_line: total_lines - 1,
                     limit: 2,
                 },
                 Vec::new(),
@@ -804,7 +818,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!window.output.truncated);
-        assert_eq!(window.output.next_offset, None);
+        assert_eq!(window.output.next_start_line, None);
         assert_eq!(window.output.start_line, Some(total_lines - 1));
         assert_eq!(window.output.end_line, Some(total_lines));
         assert_eq!(
@@ -823,7 +837,7 @@ mod tests {
                 mock_ctx(),
                 ReadFileArgs {
                     path: "big.bin".to_string(),
-                    offset: 0,
+                    start_line: 1,
                     limit: 0,
                 },
                 Vec::new(),
@@ -858,7 +872,7 @@ mod tests {
                 mock_ctx(),
                 ReadFileArgs {
                     path: "payload.bin".to_string(),
-                    offset: 0,
+                    start_line: 1,
                     limit: 0,
                 },
                 Vec::new(),
@@ -890,7 +904,7 @@ mod tests {
                 mock_ctx(),
                 ReadFileArgs {
                     path: "notes.txt".to_string(),
-                    offset: 0,
+                    start_line: 1,
                     limit: 0,
                 },
                 Vec::new(),
@@ -920,7 +934,7 @@ mod tests {
                 mock_ctx(),
                 ReadFileArgs {
                     path: "secret-link.txt".to_string(),
-                    offset: 0,
+                    start_line: 1,
                     limit: 0,
                 },
                 Vec::new(),
@@ -952,7 +966,7 @@ mod tests {
                 mock_ctx(),
                 ReadFileArgs {
                     path: "linked-dir/secret.txt".to_string(),
-                    offset: 0,
+                    start_line: 1,
                     limit: 0,
                 },
                 Vec::new(),
@@ -976,7 +990,7 @@ mod tests {
                 mock_ctx(),
                 ReadFileArgs {
                     path: external.to_string_lossy().into_owned(),
-                    offset: 0,
+                    start_line: 1,
                     limit: 0,
                 },
                 Vec::new(),
@@ -1003,7 +1017,7 @@ mod tests {
                 mock_ctx(),
                 ReadFileArgs {
                     path: "../secret.txt".to_string(),
-                    offset: 0,
+                    start_line: 1,
                     limit: 0,
                 },
                 Vec::new(),
@@ -1025,13 +1039,13 @@ mod tests {
         data.push_str(&"a line of log text\n".repeat(560_000));
         tokio::fs::write(&path, data).await.unwrap();
         let tool = read_tool(dir.path());
-        for (offset, content) in [(0, "one\ntwo"), (2, "three\nfour")] {
+        for (start_line, content) in [(1, "one\ntwo"), (3, "three\nfour")] {
             let out = tool
                 .call(
                     mock_ctx(),
                     ReadFileArgs {
                         path: "large.log".into(),
-                        offset,
+                        start_line,
                         limit: 2,
                     },
                     vec![],
@@ -1039,13 +1053,13 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(out.output.content, content);
-            let next = offset + 2;
-            assert_eq!(out.output.next_offset, Some(next));
+            let next = start_line + 2;
+            assert_eq!(out.output.next_start_line, Some(next));
             assert!(
                 out.model_output
                     .unwrap()
                     .text
-                    .contains(&format!("offset={next}, limit=2"))
+                    .contains(&format!("start_line={next}, limit=2"))
             );
         }
     }
@@ -1060,7 +1074,7 @@ mod tests {
             .await
             .unwrap();
         let tool = read_tool(dir.path()).with_max_inline_bytes(1024);
-        let mut offset = 0;
+        let mut start_line = 1;
         let mut lines = Vec::new();
         loop {
             let result = tool
@@ -1068,7 +1082,7 @@ mod tests {
                     mock_ctx(),
                     ReadFileArgs {
                         path: "window.txt".into(),
-                        offset,
+                        start_line,
                         limit: 5,
                     },
                     vec![],
@@ -1076,12 +1090,12 @@ mod tests {
                 .await
                 .unwrap();
             lines.extend(result.output.content.lines().map(str::to_owned));
-            let Some(next) = result.output.next_offset else {
+            let Some(next) = result.output.next_start_line else {
                 break;
             };
-            assert_eq!(next, lines.len());
-            assert!(next > offset);
-            offset = next;
+            assert_eq!(next, lines.len() + 1);
+            assert!(next > start_line);
+            start_line = next;
         }
         assert_eq!(lines, text.lines().collect::<Vec<_>>());
     }
@@ -1092,7 +1106,7 @@ mod tests {
         let workspace = temp_dir.path().join("workspace");
         tokio::fs::create_dir_all(&workspace).await.unwrap();
 
-        // Reading a blank line at offset=1, limit=1 must advance next_offset to 2 (no infinite loop).
+        // Reading one blank line must still advance to the next one (no infinite loop).
         let blanks = workspace.join("blanks.txt");
         tokio::fs::write(&blanks, "first\n\n\nlast\n")
             .await
@@ -1102,7 +1116,7 @@ mod tests {
                 mock_ctx(),
                 ReadFileArgs {
                     path: "blanks.txt".to_string(),
-                    offset: 1,
+                    start_line: 2,
                     limit: 1,
                 },
                 Vec::new(),
@@ -1111,16 +1125,16 @@ mod tests {
             .unwrap();
         assert_eq!(page.output.start_line, Some(2));
         assert_eq!(page.output.end_line, Some(2));
-        assert_eq!(page.output.next_offset, Some(2));
+        assert_eq!(page.output.next_start_line, Some(3));
         assert!(page.model_output.as_ref().unwrap().text.contains("2: "));
 
-        // Two consecutive blank lines return 2 lines and advance to offset 3.
+        // Two consecutive blank lines return 2 lines and advance to line 4.
         let two_blanks = read_tool(&workspace)
             .call(
                 mock_ctx(),
                 ReadFileArgs {
                     path: "blanks.txt".to_string(),
-                    offset: 1,
+                    start_line: 2,
                     limit: 2,
                 },
                 Vec::new(),
@@ -1129,10 +1143,10 @@ mod tests {
             .unwrap();
         assert_eq!(two_blanks.output.start_line, Some(2));
         assert_eq!(two_blanks.output.end_line, Some(3));
-        assert_eq!(two_blanks.output.next_offset, Some(3));
+        assert_eq!(two_blanks.output.next_start_line, Some(4));
 
         // Many short lines whose raw bytes fit in max_inline_bytes (1024) but whose numbered
-        // presentation exceeds max_inline_bytes + 512 must sync truncated/end_line/next_offset.
+        // presentation exceeds max_inline_bytes + 512 must sync truncated/end_line/next_start_line.
         let short_lines: String = (1..=300).map(|_| "x\n").collect();
         tokio::fs::write(workspace.join("short.txt"), &short_lines)
             .await
@@ -1143,7 +1157,7 @@ mod tests {
                 mock_ctx(),
                 ReadFileArgs {
                     path: "short.txt".to_string(),
-                    offset: 0,
+                    start_line: 1,
                     limit: 0,
                 },
                 Vec::new(),
@@ -1154,12 +1168,15 @@ mod tests {
         let end_line = res.output.end_line.unwrap();
         assert!(end_line < 300);
         assert_eq!(res.output.content.lines().count(), end_line);
-        assert_eq!(res.output.next_offset, Some(end_line));
+        assert_eq!(res.output.next_start_line, Some(end_line + 1));
         let view = &res.model_output.as_ref().unwrap().text;
         assert!(
             view.contains(&format!("lines 1-{end_line} of 300")),
             "{view}"
         );
-        assert!(view.contains(&format!("offset={end_line}")), "{view}");
+        assert!(
+            view.contains(&format!("start_line={}", end_line + 1)),
+            "{view}"
+        );
     }
 }

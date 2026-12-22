@@ -116,6 +116,24 @@ fn bounded_discovery(mut output: ToolsOutput) -> ToolsOutput {
     output
 }
 
+/// Whether a discovery result only names a callable, without its parameter schema.
+fn is_directory_entry(definition: &FunctionDefinition) -> bool {
+    definition.strict.is_none()
+        && definition
+            .parameters
+            .as_object()
+            .is_some_and(|parameters| parameters.is_empty())
+}
+
+fn directory_entry(definition: &FunctionDefinition) -> FunctionDefinition {
+    FunctionDefinition {
+        name: definition.name.clone(),
+        description: concise_directory_description(&definition.description),
+        parameters: json!({}),
+        strict: None,
+    }
+}
+
 /// Encodes the public schema, proxy hints, and optional language hints under one byte budget.
 fn discovery_view(
     ctx: &AgentCtx,
@@ -131,9 +149,7 @@ fn discovery_view(
             .tools
             .iter()
             .filter(|def| {
-                (is_select
-                    || def.parameters.as_object().is_some_and(|p| !p.is_empty())
-                    || def.strict.is_some())
+                (is_select || !is_directory_entry(def))
                     && dispatch.proxy_target(&ctx.base, &def.name)
             })
             .map(|def| def.name.as_str())
@@ -276,14 +292,11 @@ impl DiscoveredTools {
             size.saturating_add(serde_json::to_vec(definition).map_or(usize::MAX, |v| v.len()))
         });
         for definition in tools_output.tools {
-            // Wildcard search returns directory entries without parameter schemas.
+            // Search returns directory entries without parameter schemas. They are no use in a
+            // request tool list, and calling one takes `tools_select` first.
             if definition.name.trim().is_empty()
                 || (tool_name.eq_ignore_ascii_case(TOOLS_SEARCH_NAME)
-                    && definition
-                        .parameters
-                        .as_object()
-                        .is_some_and(|p| p.is_empty())
-                    && definition.strict.is_none())
+                    && is_directory_entry(&definition))
             {
                 continue;
             }
@@ -531,6 +544,9 @@ impl ToolsSearch {
     }
 
     /// Searches candidate definitions by name, description, and token overlap.
+    ///
+    /// Returns names with one-line descriptions. Schemas are left to [`ToolsSelect`], because a
+    /// search usually shows several tools and the model uses one or two of them.
     pub fn search(&self, candidates: &[FunctionDefinition], args: &ToolsSearchArgs) -> ToolsOutput {
         self.search_with_groups(candidates, &[], args)
     }
@@ -544,9 +560,7 @@ impl ToolsSearch {
         let normalized_query = args.query.trim().to_lowercase();
         let total_tools = candidates.len();
         if normalized_query == "*" {
-            // Wildcard enumerates names with concise single-line descriptions (no schema) so
-            // listing everything stays cheap; the model calls a specific tool or keyword search
-            // to obtain the full schema. Supports `offset` and `limit` pagination.
+            // Listing everything pages through the names in registration order.
             let limit = if args.limit == 0 {
                 MAX_SEARCH_RESULTS
             } else {
@@ -556,12 +570,7 @@ impl ToolsSearch {
                 .iter()
                 .skip(args.offset)
                 .take(limit)
-                .map(|definition| FunctionDefinition {
-                    name: definition.name.clone(),
-                    description: concise_directory_description(&definition.description),
-                    parameters: json!({}),
-                    strict: None,
-                })
+                .map(directory_entry)
                 .collect();
             return ToolsOutput {
                 tools,
@@ -597,7 +606,7 @@ impl ToolsSearch {
             .iter()
             .skip(args.offset)
             .take(limit)
-            .filter_map(|name| index.remove(name).cloned())
+            .filter_map(|name| index.remove(name).map(directory_entry))
             .collect();
         ToolsOutput {
             tools,
@@ -613,7 +622,7 @@ impl Agent<AgentCtx> for ToolsSearch {
     }
 
     fn description(&self) -> String {
-        "Search tools and agents by keyword for callable schemas. Invoke a returned callable directly or as indicated by call_via_tools_call. Use * for a paged directory without schemas, then tools_select for exact names."
+        "Search tools and agents by keyword. Returns names and one-line descriptions, best match first; use * to list everything page by page. Get the schemas of the ones you need with tools_select before calling them."
             .to_string()
     }
 
@@ -678,6 +687,10 @@ impl Agent<AgentCtx> for ToolsSearch {
         let all_groups = ctx.tool_groups();
         let mut rt = self.search_with_groups(&definitions, &all_groups, &args);
         rt.groups = relevant_groups(all_groups, &rt.tools);
+        for group in &mut rt.groups {
+            // Usage instructions come with the schemas from `tools_select`.
+            group.instructions = None;
+        }
         let rt = bounded_discovery(rt);
         Ok(AgentOutput {
             content: serde_json::to_string(&discovery_view(&ctx, &rt, false)?)?,
@@ -736,7 +749,10 @@ impl Default for ToolsSelect {
 }
 
 const MAX_SELECTOR_LIMIT: usize = 16;
-const MAX_SELECTOR_CANDIDATE_LIMIT: usize = 1000;
+/// Candidates the selector model chooses from when the query matches enough callables by text.
+const MAX_SELECTOR_MATCHES: usize = 40;
+/// Candidates it chooses from when too few match, since the intent may use other words.
+const MAX_SELECTOR_CANDIDATES: usize = 200;
 /// Upper bound on the number of matches [`ToolsSearch`] returns, so a single
 /// search (including the `*` wildcard) cannot blow up the context window.
 const MAX_SEARCH_RESULTS: usize = 64;
@@ -780,7 +796,7 @@ impl ToolsSelect {
             &definitions,
             groups,
             &normalized_query,
-            MAX_SELECTOR_CANDIDATE_LIMIT,
+            limit,
         );
         let candidates = select_requested_definitions(definitions, &names);
         if candidates.is_empty() || normalized_query.len() <= 3 {
@@ -815,7 +831,7 @@ impl ToolsSelect {
         items: &[FunctionDefinition],
         groups: &[ToolGroup],
         query: &str,
-        candidate_limit: usize,
+        wanted: usize,
     ) -> Vec<String> {
         let mut rt = if !query.is_empty() && query != "*" {
             // (lowercase token, weight)
@@ -824,16 +840,23 @@ impl ToolsSelect {
                     .into_iter()
                     .collect();
 
+            let mut matched =
+                rank_search_items_with_groups(items, groups, query, &normalized_tokens, false);
+            // Leave the selector model something to reject.
+            if matched.len() >= wanted.saturating_mul(2) {
+                matched.truncate(MAX_SELECTOR_MATCHES);
+                return matched;
+            }
             rank_search_items_with_groups(items, groups, query, &normalized_tokens, true)
         } else {
             items
                 .iter()
-                .take(candidate_limit)
+                .take(MAX_SELECTOR_CANDIDATES)
                 .map(|item| item.name.clone())
                 .collect::<Vec<_>>()
         };
 
-        rt.truncate(candidate_limit);
+        rt.truncate(MAX_SELECTOR_CANDIDATES);
         rt
     }
 }
@@ -844,7 +867,7 @@ impl Agent<AgentCtx> for ToolsSelect {
     }
 
     fn description(&self) -> String {
-        "Select callable tools or agents and return full schemas in this tool output. Use exact names via `tools`; use `query` only when exact names are unknown; use `group` to expand a capability group within the discovery byte budget (discover group ids with `tools_groups`). Do not call tools_select again for the same returned tools. The output may also include `groups`: related tool bundles (for example one MCP server) with their purpose, usage instructions, and sibling member names.".to_string()
+        "Return the full schemas of callable tools or agents, so you can call them. Pass exact names via `tools`; use `query` only when exact names are unknown; use `group` to expand a capability group (ids come from `tools_groups`). Select each tool once. The output may include `groups`: related tool bundles with their usage instructions and sibling member names.".to_string()
     }
 
     fn definition(&self) -> FunctionDefinition {
@@ -1545,17 +1568,18 @@ pub(super) fn suggest_similar_names(
         .collect()
 }
 
+/// What the selector model sees of each candidate.
 #[derive(Debug, Serialize)]
 struct ToolItemRef<'a> {
     pub name: &'a str,
-    pub description: &'a str,
+    pub description: String,
 }
 
 impl<'a> From<&'a FunctionDefinition> for ToolItemRef<'a> {
     fn from(def: &'a FunctionDefinition) -> Self {
         Self {
             name: &def.name,
-            description: &def.description,
+            description: concise_directory_description(&def.description),
         }
     }
 }
@@ -3053,6 +3077,43 @@ mod tests {
     }
 
     #[test]
+    fn the_selector_model_chooses_from_matches_when_there_are_enough() {
+        let mut definitions: Vec<FunctionDefinition> = (0..300)
+            .map(|n| FunctionDefinition {
+                name: format!("tool_{n}"),
+                description: "Unrelated helper".to_string(),
+                ..Default::default()
+            })
+            .collect();
+        for (n, definition) in definitions.iter_mut().rev().take(60).enumerate() {
+            definition.description = format!("Convert currency table {n}");
+        }
+        let selector = ToolsSelect::new();
+        let matched =
+            selector.collect_query_candidates_with_groups(&definitions, &[], "convert currency", 5);
+        assert_eq!(matched.len(), MAX_SELECTOR_MATCHES);
+        let index: BTreeMap<&str, &str> = definitions
+            .iter()
+            .map(|item| (item.name.as_str(), item.description.as_str()))
+            .collect();
+        assert!(
+            matched
+                .iter()
+                .all(|name| index[name.as_str()].contains("currency"))
+        );
+
+        // Too few matches to choose from: the intent may be worded differently, so the
+        // unrelated ones stay in, after the matches.
+        for definition in definitions.iter_mut().rev().skip(3).take(57) {
+            definition.description = "Unrelated helper".to_string();
+        }
+        let widened =
+            selector.collect_query_candidates_with_groups(&definitions, &[], "convert currency", 5);
+        assert_eq!(widened.len(), MAX_SELECTOR_CANDIDATES);
+        assert_eq!(widened[..3], ["tool_297", "tool_298", "tool_299"]);
+    }
+
+    #[test]
     fn rank_search_items_keeps_prefixed_names_resolvable() {
         let definitions = vec![
             FunctionDefinition {
@@ -3397,7 +3458,7 @@ mod tools_call_tests {
             .iter()
             .filter_map(Json::as_str)
             .collect();
-        assert_eq!(required, BTreeSet::from(["limit", "offset", "path"]));
+        assert_eq!(required, BTreeSet::from(["limit", "path", "start_line"]));
         assert!(validate_top_level_tool_args(&read, &json!({"path": "a.rs"})).is_ok());
         let missing = validate_top_level_tool_args(&read, &json!({"limit": 1})).unwrap_err();
         assert!(

@@ -107,7 +107,7 @@ impl GitIgnoreMatcher {
         if !meta.file_type().is_file() || meta.len() > 256 * 1024 {
             return;
         }
-        let Ok(bytes) = super::access::read_bounded(&gitignore_path, 256 * 1024) else {
+        let Ok(bytes) = super::access::read_searchable(&gitignore_path, 256 * 1024) else {
             return;
         };
         let Ok(content) = std::str::from_utf8(&bytes) else {
@@ -276,48 +276,67 @@ fn expand_double_star_variants(pattern: &str) -> Vec<String> {
     variants
 }
 
-/// Checks whether a normalized workspace-relative path matches any compiled glob pattern.
-pub(crate) fn compile_relative_globs(pattern: &str) -> Result<Vec<Pattern>, String> {
-    let mut compiled = Vec::new();
-    for expanded in expand_braces(pattern.trim()) {
-        let normalized = expanded.replace('\\', "/");
+/// Compiled workspace-relative glob alternatives, shared by both search tools.
+///
+/// A bare name pattern (no `/`, such as `*.rs`) matches entry names at any depth.
+/// A pattern with a `/`, including a leading `./`, is anchored at the workspace root.
+#[derive(Debug, Clone)]
+pub(crate) struct RelativeGlobs {
+    patterns: Vec<(Pattern, bool)>,
+}
+
+impl RelativeGlobs {
+    /// Compiles every brace alternative of `pattern`.
+    pub(crate) fn compile(pattern: &str) -> Result<Self, String> {
+        let mut patterns = Vec::new();
+        for expanded in expand_braces(pattern.trim()) {
+            Self::compile_alternative(&expanded, is_bare_name_pattern(&expanded), &mut patterns)?;
+        }
+        Ok(Self { patterns })
+    }
+
+    /// Compiles one brace-free alternative whose anchoring the caller already decided.
+    pub(crate) fn compile_one(pattern: &str, any_depth: bool) -> Result<Self, String> {
+        let mut patterns = Vec::new();
+        Self::compile_alternative(pattern, any_depth, &mut patterns)?;
+        Ok(Self { patterns })
+    }
+
+    fn compile_alternative(
+        pattern: &str,
+        any_depth: bool,
+        patterns: &mut Vec<(Pattern, bool)>,
+    ) -> Result<(), String> {
+        let normalized = pattern.replace('\\', "/");
         let normalized = normalized.strip_prefix("./").unwrap_or(&normalized);
-        let pat = Pattern::new(normalized)
-            .map_err(|err| format!("Invalid glob pattern {expanded:?}: {err}"))?;
-        compiled.push(pat);
+        let compiled = Pattern::new(normalized)
+            .map_err(|err| format!("Invalid glob pattern {pattern:?}: {err}"))?;
+        patterns.push((compiled, any_depth));
         for variant in expand_double_star_variants(normalized).into_iter().skip(1) {
-            if let Ok(alt) = Pattern::new(&variant) {
-                compiled.push(alt);
+            if let Ok(variant) = Pattern::new(&variant) {
+                patterns.push((variant, false));
             }
         }
+        Ok(())
     }
-    Ok(compiled)
+
+    /// Whether a normalized workspace-relative path matches any alternative.
+    pub(crate) fn matches(&self, rel_path: &str) -> bool {
+        let opts = MatchOptions {
+            case_sensitive: !cfg!(windows),
+            require_literal_separator: true,
+            require_literal_leading_dot: false,
+        };
+        let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+        self.patterns.iter().any(|(pattern, any_depth)| {
+            pattern.matches_with(rel_path, opts) || (*any_depth && pattern.matches_with(name, opts))
+        })
+    }
 }
 
-pub(crate) fn matches_any_glob(patterns: &[Pattern], rel_path: &str) -> bool {
-    let opts = MatchOptions {
-        case_sensitive: !cfg!(windows),
-        require_literal_separator: true,
-        require_literal_leading_dot: false,
-    };
-    let basename = rel_path.rsplit('/').next().unwrap_or(rel_path);
-    patterns.iter().any(|pat| {
-        if pat.as_str().contains('/') {
-            pat.matches_with(rel_path, opts)
-        } else {
-            pat.matches_with(basename, opts) || pat.matches_with(rel_path, opts)
-        }
-    })
-}
-
-/// Matches a workspace-relative path against root-anchored glob patterns (`search_file` semantics).
-pub(crate) fn matches_anchored_glob(patterns: &[Pattern], rel_path: &str) -> bool {
-    let opts = MatchOptions {
-        case_sensitive: !cfg!(windows),
-        require_literal_separator: true,
-        require_literal_leading_dot: false,
-    };
-    patterns.iter().any(|pat| pat.matches_with(rel_path, opts))
+/// Whether a brace-free pattern names entries without saying where they are.
+pub(crate) fn is_bare_name_pattern(pattern: &str) -> bool {
+    !pattern.contains(['/', '\\'])
 }
 
 /// Loads `.gitignore` rules along the ancestor directories from `workspace` down to `dir`.
@@ -355,6 +374,54 @@ pub(crate) struct WalkedEntry {
     pub(crate) rel_path: String,
     pub(crate) is_dir: bool,
     pub(crate) is_file: bool,
+    /// Excluded by an ignore rule. Ignored directories are reported but never entered.
+    pub(crate) ignored: bool,
+}
+
+/// Entries a search left out because of ignore rules, so an empty result is not
+/// mistaken for proof of absence.
+#[derive(Debug, Default)]
+pub(crate) struct IgnoredEntries {
+    // Several roots or brace alternatives can visit the same entry.
+    seen: std::collections::HashSet<String>,
+    examples: Vec<String>,
+}
+
+impl IgnoredEntries {
+    const MAX_EXAMPLES: usize = 3;
+
+    pub(crate) fn record(&mut self, rel_path: &str, is_dir: bool) {
+        // Git's own directory is in nearly every workspace and is never the answer.
+        if rel_path == ".git" || rel_path.ends_with("/.git") {
+            return;
+        }
+        if self.seen.insert(rel_path.to_string()) && self.examples.len() < Self::MAX_EXAMPLES {
+            self.examples
+                .push(format!("{rel_path}{}", if is_dir { "/" } else { "" }));
+        }
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.seen.len()
+    }
+
+    /// A one-line note for empty results, or `None` when nothing was left out.
+    pub(crate) fn note(&self) -> Option<String> {
+        let count = self.count();
+        (count > 0).then(|| {
+            format!(
+                "Not searched: {} ignored {} ({}{}). Name one in the path or pattern, or set include_ignored=true, to search it.",
+                count,
+                if count == 1 { "entry" } else { "entries" },
+                self.examples.join(", "),
+                if count > self.examples.len() {
+                    ", ..."
+                } else {
+                    ""
+                },
+            )
+        })
+    }
 }
 
 /// Options configuring workspace directory traversal in [`collect_workspace_entries`].
@@ -365,9 +432,10 @@ pub(crate) struct WalkOptions<'a> {
     pub(crate) max_scanned: usize,
 }
 
-/// Walks files and directories under `start_dir` (inside `resolved_workspace`), pruning
-/// `.git` and `.gitignore`-matched directories before descending, loading nested `.gitignore`
-/// files, and skipping symlinks whose targets escape `resolved_workspace`.
+/// Walks files and directories under `start_dir` (inside `resolved_workspace`), reporting
+/// `.git` and `.gitignore`-matched entries as ignored without descending into them, loading
+/// nested `.gitignore` files, and skipping symlinks whose targets escape `resolved_workspace`.
+/// `start_dir` itself is always walked, even when an ignore rule matches it.
 pub(crate) fn collect_workspace_entries<F>(
     resolved_workspace: &Path,
     start_dir: &Path,
@@ -458,18 +526,19 @@ where
                 (Some(path.clone()), file_type.is_dir(), file_type.is_file())
             };
 
-            if !include_ignored && matcher.is_ignored(&rel_path, is_dir) {
-                continue;
-            }
-
+            let ignored = !include_ignored && matcher.is_ignored(&rel_path, is_dir);
             let descend_target = resolved_path.clone();
             if !on_entry(WalkedEntry {
                 resolved_path,
                 rel_path: rel_path.clone(),
                 is_dir,
                 is_file,
+                ignored,
             })? {
                 return Ok(false);
+            }
+            if ignored {
+                continue;
             }
 
             if is_dir
@@ -499,39 +568,4 @@ where
     }
 
     Ok(false)
-}
-
-/// Walks files under `start_dir` (inside `resolved_workspace`), skipping symlinks escaping
-/// `resolved_workspace` and respecting `.gitignore` unless `include_ignored` is true.
-pub(crate) fn collect_workspace_files<F>(
-    resolved_workspace: &Path,
-    start_dir: &Path,
-    include_ignored: bool,
-    max_scanned: usize,
-    cancellation: &anda_core::CancellationToken,
-    mut on_file: F,
-) -> Result<bool, String>
-where
-    F: FnMut(PathBuf, String) -> Result<bool, String>,
-{
-    collect_workspace_entries(
-        resolved_workspace,
-        start_dir,
-        WalkOptions {
-            start_rel_override: None,
-            include_ignored,
-            max_dir_slashes: None,
-            max_scanned,
-        },
-        cancellation,
-        |entry| {
-            if entry.is_file
-                && let Some(target_path) = entry.resolved_path
-            {
-                on_file(target_path, entry.rel_path)
-            } else {
-                Ok(true)
-            }
-        },
-    )
 }

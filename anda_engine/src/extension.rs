@@ -13,6 +13,7 @@
 //! - [`fs`]: workspace-scoped file read, write, search, and edit tools.
 //! - [`mcp`]: dynamic tool provider for external MCP servers.
 //! - [`note`]: lightweight per-agent note storage.
+//! - [`output`]: reading back tool output the model received shortened.
 //! - [`shell`]: shell command execution via a pluggable [`shell::Executor`]
 //!   runtime (the host [`shell::NativeRuntime`] by default).
 //! - [`skill`]: file-backed skill loading and lifecycle management.
@@ -49,8 +50,9 @@
 //! Truncation signals deliberately stay per-tool: inline-content cuts
 //! (`read_file.truncated`), aborted scans (`search_file.scan_truncated`),
 //! in-band stream markers plus `raw_output_path` (`shell`), and hard size
-//! errors (`fetch`, `skills_manager`) describe genuinely different
-//! conditions, and folding them into one field would lose that meaning.
+//! errors (`fetch`) describe genuinely different conditions, and folding them
+//! into one field would lose that meaning. Tools without a way to page their own
+//! output hand the full text to [`output`] instead.
 
 use anda_core::{
     BoxError, ByteBufB64, FunctionDefinition, Json, StateFeatures, ToolMedia, ToolOutput,
@@ -69,6 +71,7 @@ pub mod fetch;
 pub mod fs;
 pub mod mcp;
 pub mod note;
+pub mod output;
 pub mod shell;
 pub mod skill;
 pub mod todo;
@@ -376,7 +379,15 @@ mod tests {
                 None,
             )
             .definition(),
-            SkillManager::new(dir.clone()).definition(),
+            output::ReadOutputTool.definition(),
+            tool_definition::<crate::memory::ReadConversationArgs>(
+                crate::memory::ReadConversationTool::NAME.into(),
+                "Read a conversation".into(),
+            ),
+            tool_definition::<crate::memory::ConversationControlArgs>(
+                crate::memory::ConversationControlTool::NAME.into(),
+                "Control a conversation".into(),
+            ),
             SkillsListTool::new(Arc::new(SkillManager::new(dir.clone()))).definition(),
             SkillsReadTool::new(Arc::new(SkillManager::new(dir))).definition(),
         ]
@@ -410,7 +421,7 @@ mod tests {
     #[test]
     fn extension_tool_definitions_are_strict_and_union_free() {
         let definitions = extension_tool_definitions();
-        assert_eq!(definitions.len(), 15);
+        assert_eq!(definitions.len(), 17);
 
         for definition in definitions {
             let tool = &definition.name;
@@ -559,6 +570,53 @@ mod tests {
     }
 
     #[test]
+    fn built_in_tools_declare_what_a_call_changes() {
+        use anda_core::ToolEffect::{Mutating, ReadOnly};
+        let dir = std::env::temp_dir();
+        let stub = Arc::new(StubRuntime {
+            workspace: dir.clone(),
+        });
+        let none = json!({});
+        for (effect, expected) in [
+            (ReadFileTool::new(dir.clone()).effect(&none), ReadOnly),
+            (SearchFileTool::new(dir.clone()).effect(&none), ReadOnly),
+            (SearchContentTool::new(dir.clone()).effect(&none), ReadOnly),
+            (EditFileTool::new(dir.clone()).effect(&none), Mutating),
+            (WriteFileTool::new(dir.clone()).effect(&none), Mutating),
+            (fs::ApplyPatchTool::new(dir).effect(&none), Mutating),
+            (FetchWebResourcesTool::new().effect(&none), ReadOnly),
+            (
+                shell::ShellCommandTool::new(stub.clone(), vec![]).effect(&none),
+                Mutating,
+            ),
+        ] {
+            assert_eq!(effect, expected);
+        }
+
+        // Tools with several operations go by the one the call asks for, and by the default
+        // or the cautious answer when it is missing.
+        let session = shell::ShellSessionTool::new(stub);
+        for (args, expected) in [
+            (json!({"action": "poll"}), ReadOnly),
+            (json!({"action": "read_log"}), ReadOnly),
+            (json!({"action": "write"}), Mutating),
+            (json!({"action": "stop"}), Mutating),
+            (json!({}), Mutating),
+        ] {
+            assert_eq!(session.effect(&args), expected, "{args}");
+        }
+        for (args, expected) in [
+            (json!({"op": "read"}), ReadOnly),
+            (json!({"op": null}), ReadOnly),
+            (json!({"op": "set"}), Mutating),
+            (json!({"op": "delete"}), Mutating),
+        ] {
+            assert_eq!(TodoTool::new().effect(&args), expected, "{args}");
+            assert_eq!(NoteTool::new().effect(&args), expected, "{args}");
+        }
+    }
+
+    #[test]
     fn nullable_enum_args_derive_flat_type_unions() {
         let todo = TodoTool::new().definition().parameters;
         assert_eq!(todo["properties"]["op"]["type"], json!(["string", "null"]));
@@ -611,15 +669,9 @@ mod tests {
                 .contains("background")
         );
 
-        let skill = SkillManager::new(std::env::temp_dir())
-            .definition()
-            .parameters;
-        assert!(
-            skill["description"]
-                .as_str()
-                .unwrap()
-                .contains("SKILL.md file content")
-        );
+        let dir = std::env::temp_dir();
+        let skill = SkillsReadTool::new(Arc::new(SkillManager::new(dir.clone()))).definition();
+        assert!(skill.description.contains(&dir.display().to_string()));
     }
 
     struct RewritingHook;

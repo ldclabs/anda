@@ -604,7 +604,11 @@ pub(crate) fn mcp_result_to_tool_output(
         "content": result.content,
         "_meta": result.meta,
     }));
-    output.model_output = Some(super::presentation::present_result(&output.output, limits));
+    output.model_output = Some(super::presentation::present_result(
+        None,
+        &output.output,
+        limits,
+    ));
     output.is_error = result.is_error;
     output.usage = Usage {
         requests: 1,

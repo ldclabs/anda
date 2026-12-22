@@ -4,8 +4,8 @@
 //! and stays within the filesystem tool size limit.
 
 use anda_core::{
-    BoxError, FunctionDefinition, Resource, StateFeatures, Tool, ToolGroupInfo, ToolOutput,
-    ToolPresentation,
+    BoxError, FunctionDefinition, Json, Resource, StateFeatures, Tool, ToolEffect, ToolGroupInfo,
+    ToolOutput, ToolPresentation,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,8 @@ use std::path::PathBuf;
 
 use super::{
     FileTextEncodeError, MAX_FILE_SIZE_BYTES, WorkspaceScope, compact_unified_diff,
-    decode_file_text, encode_file_text, format_workspaces, normalize_workspaces,
+    decode_file_text, digest_matches, encode_file_text, format_workspaces, normalize_workspaces,
+    short_digest,
 };
 use crate::{
     context::BaseCtx,
@@ -29,17 +30,14 @@ const MAX_EDIT_DIFF_BYTES: usize = 8 * 1024;
 pub struct EditFileArgs {
     /// Path to the text file. Relative paths resolve from the configured workspaces in priority order; absolute paths must be inside one configured workspace.
     pub path: String,
-    /// Old decoded text string to replace. Must match uniquely unless `replace_all` is true or `limit` is set.
+    /// Exact text to replace, without the line-number prefixes `read_file` shows. Must match exactly one place unless `replace_all` is true.
     pub old_string: String,
-    /// Replacement decoded text string.
+    /// Text to put in its place.
     pub new_string: String,
-    /// Maximum number of replacements to apply (default: 0, requires a unique match unless `replace_all` is true).
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub limit: usize,
-    /// Replace every non-overlapping occurrence when `limit` is 0 (default: false, which rejects ambiguous multi-matches).
+    /// Replace every non-overlapping occurrence (default: false, which rejects an ambiguous match).
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub replace_all: bool,
-    /// Optional SHA-256 hex digest of the file bytes (from `read_file`) to guard against concurrent modifications.
+    /// File version from `read_file` (`sha256`, or at least its first 12 hex digits). The edit is refused if the file has changed since.
     #[serde(default)]
     pub expected_sha256: Option<String>,
 }
@@ -95,7 +93,7 @@ impl EditFileTool {
     {
         let workspaces = normalize_workspaces(workspaces);
         let description = format!(
-            "Replace exact text in one text file in the workspace directories ({}). `old_string` is matched literally with no regex or whitespace normalization. By default `old_string` must match uniquely: zero matches or multiple matches fail with diagnostics (matched line numbers or nearest lines) without modifying the file; set `replace_all=true` or `limit` to edit multiple matches. Optionally pass `expected_sha256` from `read_file` to guard against stale edits. Returns a compact diff and the updated `sha256`. Binary files and results over 10 MiB are rejected.",
+            "Replace exact text in one text file in the workspace directories ({}). `old_string` is matched literally, whitespace included, and must match exactly one place: copy enough surrounding lines to make it unique, or set `replace_all=true`. An edit that does not apply leaves the file unchanged and says which lines matched or came closest. The file keeps its CRLF or LF line endings. Returns a diff and the new `sha256`.",
             format_workspaces(&workspaces)
         );
         Self {
@@ -131,6 +129,10 @@ impl Tool<BaseCtx> for EditFileTool {
         tool_definition::<Self::Args>(self.name(), self.description())
     }
 
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::Mutating
+    }
+
     async fn call(
         &self,
         ctx: BaseCtx,
@@ -164,11 +166,12 @@ impl Tool<BaseCtx> for EditFileTool {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                && !expected.eq_ignore_ascii_case(&original_sha256)
+                && !digest_matches(expected, &original_sha256)?
             {
                 let error = format!(
-                    "Stale file version for {}: expected sha256 {expected}, actual {original_sha256}. Re-read the file before editing.",
-                    args.path
+                    "Stale file version for {}: expected sha256 {expected}, actual {}. Re-read the file before editing.",
+                    args.path,
+                    short_digest(&original_sha256)
                 );
                 return Ok(ToolOutput {
                     is_error: Some(true),
@@ -197,6 +200,8 @@ impl Tool<BaseCtx> for EditFileTool {
             })?;
             let encoding = decoded.encoding;
             let text = decoded.text;
+            let mut args = args;
+            adopt_line_endings(&text, &mut args);
             let total_matches = text.matches(&args.old_string).count();
 
             if total_matches == 0 {
@@ -240,7 +245,7 @@ impl Tool<BaseCtx> for EditFileTool {
                 });
             }
 
-            if args.limit == 0 && !args.replace_all && total_matches > 1 {
+            if !args.replace_all && total_matches > 1 {
                 let lines = text
                     .match_indices(&args.old_string)
                     .take(20)
@@ -249,7 +254,7 @@ impl Tool<BaseCtx> for EditFileTool {
                     .join(", ");
                 let suffix = if total_matches > 20 { ", ..." } else { "" };
                 let error = format!(
-                    "old_string matched {total_matches} times in {} (lines {lines}{suffix}); provide more surrounding context to match uniquely, set replace_all=true to replace all occurrences, or set limit.",
+                    "old_string matched {total_matches} times in {} (lines {lines}{suffix}); provide more surrounding context to match uniquely, or set replace_all=true to replace all occurrences.",
                     args.path
                 );
                 return Ok(ToolOutput {
@@ -269,13 +274,9 @@ impl Tool<BaseCtx> for EditFileTool {
                 });
             }
 
-            let replacements = if args.limit == 0 {
-                total_matches
-            } else {
-                total_matches.min(args.limit)
-            };
+            let replacements = total_matches;
 
-            // `old_string`, `new_string`, and `limit` are all model-supplied, so the
+            // `old_string` and `new_string` are model-supplied, so the
             // replacement can expand the file without bound: 10 MiB of single-byte matches
             // against an 8 KiB replacement is ~85 GiB, and an allocation failure aborts the
             // whole process rather than failing this one call. The input cap bounds the
@@ -294,11 +295,7 @@ impl Tool<BaseCtx> for EditFileTool {
                 .into());
             }
 
-            let updated = if args.limit == 0 {
-                text.replace(&args.old_string, &args.new_string)
-            } else {
-                text.replacen(&args.old_string, &args.new_string, args.limit)
-            };
+            let updated = text.replace(&args.old_string, &args.new_string);
             let updated_bytes = encode_file_text(&updated, &encoding).map_err(|err| match err {
                 FileTextEncodeError::UnsupportedEncoding => format!(
                     "Unsupported text encoding while editing file (workspace: {}, requested_path: {}, resolved_path: {}, encoding: {})",
@@ -322,8 +319,9 @@ impl Tool<BaseCtx> for EditFileTool {
             let raw_diff = compact_unified_diff(&args.path, None, &text, &updated, 2);
             let diff_preview = preview_output(&raw_diff, MAX_EDIT_DIFF_BYTES).text;
             let model_text = format!(
-                "Edited {} ({replacements} of {total_matches} match(es) replaced, {size} bytes, sha256: {new_sha256})\n{diff_preview}",
-                args.path
+                "Edited {} ({replacements} match(es) replaced, {size} bytes, sha256: {})\n{diff_preview}",
+                args.path,
+                short_digest(&new_sha256)
             );
             let output = EditFileOutput {
                 replacements,
@@ -346,6 +344,30 @@ impl Tool<BaseCtx> for EditFileTool {
     }
 }
 
+/// Writes the edit in the file's own line endings.
+///
+/// `read_file` shows lines without their terminators, so the caller cannot know that a
+/// file uses CRLF. A file that mixes both endings is still matched literally.
+fn adopt_line_endings(text: &str, args: &mut EditFileArgs) {
+    let convert = |value: &mut String, crlf: bool| {
+        if value.contains('\n') {
+            *value = value.replace("\r\n", "\n");
+            if crlf {
+                *value = value.replace('\n', "\r\n");
+            }
+        }
+    };
+    let total = text.matches('\n').count();
+    let crlf = text.matches("\r\n").count();
+    if total > 0 && crlf == total {
+        convert(&mut args.old_string, true);
+        convert(&mut args.new_string, true);
+    } else if crlf == 0 && args.old_string.contains("\r\n") {
+        convert(&mut args.old_string, false);
+        convert(&mut args.new_string, false);
+    }
+}
+
 fn build_no_match_diagnostic(path: &str, text: &str, old_string: &str) -> String {
     let mut msg = format!("old_string was not found in {path}; file was left unchanged.");
 
@@ -353,7 +375,7 @@ fn build_no_match_diagnostic(path: &str, text: &str, old_string: &str) -> String
     let norm_text = text.replace("\r\n", "\n");
     let norm_old = old_string.replace("\r\n", "\n");
     if norm_text.contains(&norm_old) {
-        msg.push_str(" Hint: content matches after normalizing CRLF/LF line endings.");
+        msg.push_str(" Hint: the file mixes CRLF and LF line endings, and the text matches apart from them; edit fewer lines at a time.");
         return msg;
     }
 
@@ -447,7 +469,7 @@ mod tests {
             args.path = "notes.txt".to_string();
             args.old_string = "alpha".to_string();
             args.new_string = "beta".to_string();
-            args.limit = 1;
+            args.replace_all = true;
             Ok(args)
         }
 
@@ -481,7 +503,6 @@ mod tests {
                 "path",
                 "old_string",
                 "new_string",
-                "limit",
                 "replace_all",
                 "expected_sha256"
             ])
@@ -550,11 +571,11 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(hooked.output.replacements, 11);
+        assert_eq!(hooked.output.replacements, 12);
         assert_eq!(hooked.output.total_matches, 2);
         assert_eq!(
             tokio::fs::read_to_string(&target).await.unwrap(),
-            "beta alpha"
+            "beta beta"
         );
     }
 
@@ -667,35 +688,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn respects_limit_when_replacing_utf8_file() {
+    async fn a_version_can_be_named_by_the_prefix_read_file_shows() {
         let temp_dir = TestTempDir::new().await;
-        let workspace = temp_dir.path().join("workspace");
-        let target = workspace.join("notes.txt");
-        tokio::fs::create_dir_all(&workspace).await.unwrap();
-        tokio::fs::write(&target, "alpha beta alpha\nalpha")
+        let target = temp_dir.path().join("notes.txt");
+        tokio::fs::write(&target, "alpha").await.unwrap();
+        let digest = hex::encode(Sha256::digest("alpha"));
+        let edit = |expected: &str| EditFileArgs {
+            path: "notes.txt".to_string(),
+            old_string: "alpha".to_string(),
+            new_string: "beta".to_string(),
+            expected_sha256: Some(expected.to_string()),
+            ..Default::default()
+        };
+        let tool = edit_tool(temp_dir.path());
+
+        // Eleven digits are refused as too short, which is not the same as a stale file.
+        let err = tool
+            .call(mock_ctx(), edit(&digest[..11]), Vec::new())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("at least 12"), "{err}");
+
+        for wrong in ["0123456789ab", "not a digest", &format!("{digest}00")] {
+            let stale = tool
+                .call(mock_ctx(), edit(wrong), Vec::new())
+                .await
+                .unwrap();
+            assert_eq!(stale.is_error, Some(true), "{wrong}");
+            assert!(stale.output.error.unwrap().contains("Stale file version"));
+        }
+        assert_eq!(tokio::fs::read_to_string(&target).await.unwrap(), "alpha");
+
+        let prefix = digest[..12].to_uppercase();
+        let edited = tool
+            .call(mock_ctx(), edit(&prefix), Vec::new())
             .await
             .unwrap();
-
-        let result = edit_tool(&workspace)
-            .call(
-                mock_ctx(),
-                EditFileArgs {
-                    path: "notes.txt".to_string(),
-                    old_string: "alpha".to_string(),
-                    new_string: "x".to_string(),
-                    limit: 1,
-                    ..Default::default()
-                },
-                Vec::new(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(result.output.replacements, 1);
-        assert_eq!(result.output.total_matches, 3);
-        assert_eq!(result.output.size, 18);
-        let written = tokio::fs::read_to_string(&target).await.unwrap();
-        assert_eq!(written, "x beta alpha\nalpha");
+        assert_eq!(edited.output.replacements, 1);
+        assert_eq!(tokio::fs::read_to_string(&target).await.unwrap(), "beta");
     }
 
     #[tokio::test]
@@ -788,7 +818,7 @@ mod tests {
                     path: "notes.txt".to_string(),
                     old_string: "hello".to_string(),
                     new_string: "world".to_string(),
-                    expected_sha256: Some("0000".to_string()),
+                    expected_sha256: Some("0".repeat(64)),
                     ..Default::default()
                 },
                 Vec::new(),
@@ -960,6 +990,50 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("Writing to symbolic links is not allowed")
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_line_edits_keep_the_line_endings_of_the_file() {
+        let temp_dir = TestTempDir::new().await;
+        let workspace = temp_dir.path().to_path_buf();
+        let file = workspace.join("a.txt");
+        let edit = async |content: &str, old: &str, new: &str| {
+            tokio::fs::write(&file, content).await.unwrap();
+            let result = edit_tool(&workspace)
+                .call(
+                    mock_ctx(),
+                    EditFileArgs {
+                        path: "a.txt".into(),
+                        old_string: old.into(),
+                        new_string: new.into(),
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                )
+                .await;
+            (result, tokio::fs::read_to_string(&file).await.unwrap())
+        };
+
+        let (_, text) = edit("a\r\nb\r\nc\r\n", "a\nb", "x\ny\nz").await;
+        assert_eq!(text, "x\r\ny\r\nz\r\nc\r\n");
+        // A one-line match still inserts lines with the right ending.
+        let (_, text) = edit("a\r\nb\r\n", "b", "b\nc").await;
+        assert_eq!(text, "a\r\nb\r\nc\r\n");
+        let (_, text) = edit("a\nb\n", "a\r\nb", "x\r\ny").await;
+        assert_eq!(text, "x\ny\n");
+        // Mixed endings are ambiguous: nothing is rewritten and the reason is given.
+        let mixed = "a\r\nb\nc\n";
+        let (result, text) = edit(mixed, "a\nb", "x").await;
+        assert_eq!(text, mixed);
+        let result = result.unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(
+            result
+                .model_output
+                .unwrap()
+                .text
+                .contains("mixes CRLF and LF")
         );
     }
 }

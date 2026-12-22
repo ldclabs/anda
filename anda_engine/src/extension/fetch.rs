@@ -25,16 +25,18 @@
 //! ```
 
 use anda_core::{
-    BoxError, FunctionDefinition, HttpFeatures, Resource, Tool, ToolOutput, ToolPresentation,
+    BoxError, FunctionDefinition, HttpFeatures, Json, Principal, Resource, StateFeatures, Tool,
+    ToolEffect, ToolOutput, ToolPresentation,
 };
 use encoding_rs::Encoding;
 use futures_util::StreamExt;
 use http::{StatusCode, header};
 use ic_auth_types::ByteBufB64;
 use mime::Mime;
+use moka::future::Cache;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::net::IpAddr;
+use std::{net::IpAddr, sync::Arc, time::Duration};
 
 mod html;
 
@@ -60,6 +62,11 @@ pub const DEFAULT_FETCH_INLINE_BYTES: usize = 32 * 1024;
 pub const MAX_FETCH_INLINE_BYTES: usize = 256 * 1024;
 
 const MAX_ERROR_BODY_PREVIEW_BYTES: usize = 2048;
+
+/// How long the rest of a truncated response stays available to later pages.
+const PAGE_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+/// Total text the page cache may hold.
+const PAGE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Validates that `url` targets a public host before a model-controlled fetch.
 ///
@@ -144,7 +151,7 @@ pub struct FetchWebResourcesArgs {
     #[serde(default)]
     #[schemars(extend("enum" = ["markdown", "text", "raw", null]))]
     pub format: Option<String>,
-    /// Zero-based byte offset into the extracted text for paging through truncated responses (default: 0).
+    /// Zero-based byte offset into the extracted text for paging through truncated responses (default: 0). Later pages come from the response the first page was cut from; 0 fetches again.
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub offset: usize,
     /// Maximum inline text bytes to return (default: 32768, clamped to 1024..=262144).
@@ -159,7 +166,9 @@ pub type FetchToolHook = DynToolHook<FetchWebResourcesArgs, String>;
 ///
 /// Fetches public HTTP(S) resources with bounded, agent-friendly output:
 /// - HTML pages are converted to clean Markdown by default (`format: "markdown" | "text" | "raw"`)
-/// - Text output is capped to an inline byte budget (default 32 KiB) and pageable via `offset`
+/// - Text output is capped to an inline byte budget (default 32 KiB) and pageable via `offset`.
+///   Later pages are cut from the same response, kept in memory for ten minutes per caller, so
+///   they neither fetch again nor shift when the page changes
 /// - Supported images and audio are returned as native [`ToolPresentation`] media
 /// - Unsupported binary payloads return concise metadata instead of dumping base64 prose
 /// - Non-2xx responses include status, `Retry-After` (when present), and a bounded error preview
@@ -167,6 +176,26 @@ pub type FetchToolHook = DynToolHook<FetchWebResourcesArgs, String>;
 pub struct FetchWebResourcesTool {
     max_inline_bytes: usize,
     description: String,
+    pages: Cache<PageKey, Arc<FetchedText>>,
+}
+
+/// Caller, URL and output format of a response kept for paging.
+type PageKey = (Principal, String, String);
+
+/// Text extracted from a response, before it is cut into pages.
+#[derive(Debug)]
+struct FetchedText {
+    status: StatusCode,
+    final_url: String,
+    mime: String,
+    text: String,
+}
+
+/// What a response holds for the model.
+enum Fetched {
+    Text(FetchedText),
+    /// Media or a binary summary, which has no pages.
+    Whole(ToolPresentation),
 }
 
 impl Default for FetchWebResourcesTool {
@@ -188,6 +217,13 @@ impl FetchWebResourcesTool {
                 DEFAULT_FETCH_INLINE_BYTES / 1024,
                 MAX_FETCH_INLINE_BYTES / 1024
             ),
+            pages: Cache::builder()
+                .max_capacity(PAGE_CACHE_BYTES)
+                .weigher(|_, page: &Arc<FetchedText>| {
+                    u32::try_from(page.text.len()).unwrap_or(u32::MAX)
+                })
+                .time_to_live(PAGE_CACHE_TTL)
+                .build(),
         }
     }
 
@@ -406,6 +442,10 @@ impl Tool<BaseCtx> for FetchWebResourcesTool {
     }
 
     /// Executes the fetch operation with bounded, model-friendly formatting.
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
     async fn call(
         &self,
         ctx: BaseCtx,
@@ -415,9 +455,6 @@ impl Tool<BaseCtx> for FetchWebResourcesTool {
         let ctx = &ctx;
         let default_budget = self.max_inline_bytes;
         presented_call(ctx, args, |args| async move {
-            // The URL here is model-controlled, so reject internal/metadata targets
-            // before fetching.
-            validate_public_url(&args.url).await?;
             let format = args
                 .format
                 .as_deref()
@@ -435,23 +472,48 @@ impl Tool<BaseCtx> for FetchWebResourcesTool {
                 .max_bytes
                 .unwrap_or(default_budget)
                 .clamp(1024, MAX_FETCH_INLINE_BYTES);
+            let key = (*ctx.caller(), args.url.clone(), format);
+            if args.offset > 0
+                && let Some(page) = self.pages.get(&key).await
+            {
+                return Ok(page_output(&args, &page, budget).0);
+            }
+
+            // The URL here is model-controlled, so reject internal/metadata targets
+            // before fetching.
+            validate_public_url(&args.url).await?;
             let (status, final_url, headers, body) =
                 FetchWebResourcesTool::fetch_detailed(ctx, &args.url, true).await?;
-            format_fetch_output(&args, &format, status, &final_url, &headers, body, budget)
+            match extract_response(&args.url, &key.2, status, final_url, &headers, body) {
+                Fetched::Text(page) => {
+                    let (output, more) = page_output(&args, &page, budget);
+                    if more {
+                        self.pages.insert(key, Arc::new(page)).await;
+                    } else {
+                        // An older, longer response must not serve a later page.
+                        self.pages.invalidate(&key).await;
+                    }
+                    Ok(output)
+                }
+                Fetched::Whole(view) => Ok(ToolOutput {
+                    model_output: Some(view.clone()),
+                    ..ToolOutput::new(view.text)
+                }),
+            }
         })
         .await
     }
 }
 
-fn format_fetch_output(
-    args: &FetchWebResourcesArgs,
+/// Turns a response into the text to page through, or into the one view it has.
+fn extract_response(
+    url: &str,
     format: &str,
     status: StatusCode,
-    final_url: &str,
+    final_url: String,
     headers: &header::HeaderMap,
     body: Vec<u8>,
-    budget: usize,
-) -> Result<ToolOutput<String>, BoxError> {
+) -> Fetched {
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -465,22 +527,11 @@ fn format_fetch_output(
 
     // Check if response is an inline-displayable image or audio payload.
     if let Some(media_view) = inline_media_presentation(
-        format_fetch_header(
-            &args.url,
-            final_url,
-            status,
-            mime_str,
-            total_raw_bytes,
-            None,
-        ),
+        format_fetch_header(url, &final_url, status, mime_str, total_raw_bytes, None),
         mime_str,
         body.clone(),
     ) {
-        let text_summary = media_view.text.clone();
-        return Ok(ToolOutput {
-            model_output: Some(media_view),
-            ..ToolOutput::new(text_summary)
-        });
+        return Fetched::Whole(media_view);
     }
 
     // Decode text using charset header or UTF-8 (rejecting NUL-bearing binaries).
@@ -494,37 +545,40 @@ fn format_fetch_output(
     let Some(raw_text) = decoded_text else {
         let summary = format!(
             "{}\nBinary response ({} bytes, mime: {mime_str}); raw binary bytes are omitted from model output.",
-            format_fetch_header(
-                &args.url,
-                final_url,
-                status,
-                mime_str,
-                total_raw_bytes,
-                None
-            ),
+            format_fetch_header(url, &final_url, status, mime_str, total_raw_bytes, None),
             total_raw_bytes
         );
-        return Ok(ToolOutput {
-            model_output: Some(ToolPresentation {
-                text: summary.clone(),
-                media: Vec::new(),
-            }),
-            ..ToolOutput::new(summary)
+        return Fetched::Whole(ToolPresentation {
+            text: summary,
+            media: Vec::new(),
         });
     };
 
     let is_html = matches!(mime_str, "text/html" | "application/xhtml+xml")
         || (content_type.is_none() && looks_like_html(&raw_text));
-    let processed = if is_html && format != "raw" {
+    let text = if is_html && format != "raw" {
         html::extract_html(&raw_text, format == "markdown")
     } else {
         raw_text
     };
+    Fetched::Text(FetchedText {
+        status,
+        final_url,
+        mime: mime_str.to_string(),
+        text,
+    })
+}
 
-    let total_bytes = processed.len();
-    let start = args.offset.min(total_bytes);
-    let start = floor_char_boundary(&processed, start);
-    let slice = &processed[start..];
+/// Cuts the requested page out of `page`, and says whether text follows it.
+fn page_output(
+    args: &FetchWebResourcesArgs,
+    page: &FetchedText,
+    budget: usize,
+) -> (ToolOutput<String>, bool) {
+    let text = page.text.as_str();
+    let total_bytes = text.len();
+    let start = floor_char_boundary(text, args.offset);
+    let slice = &text[start..];
     let (chunk, next_offset) = if slice.len() <= budget {
         (slice, None)
     } else {
@@ -542,9 +596,9 @@ fn format_fetch_output(
 
     let header = format_fetch_header(
         &args.url,
-        final_url,
-        status,
-        mime_str,
+        &page.final_url,
+        page.status,
+        &page.mime,
         total_bytes,
         Some((start, start + chunk.len())),
     );
@@ -559,13 +613,14 @@ fn format_fetch_output(
         ));
     }
 
-    Ok(ToolOutput {
+    let output = ToolOutput {
         model_output: Some(ToolPresentation {
             text: presentation_text,
             media: Vec::new(),
         }),
         ..ToolOutput::new(chunk.to_string())
-    })
+    };
+    (output, next_offset.is_some())
 }
 
 fn looks_like_html(text: &str) -> bool {
@@ -926,13 +981,23 @@ mod tests {
         );
     }
 
+    fn extract(content_type: Option<&str>, body: &[u8]) -> Fetched {
+        let mut headers = header::HeaderMap::new();
+        if let Some(content_type) = content_type {
+            headers.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
+        }
+        extract_response(
+            "https://example.com/doc",
+            "markdown",
+            StatusCode::OK,
+            "https://example.com/doc".into(),
+            &headers,
+            body.to_vec(),
+        )
+    }
+
     #[test]
-    fn format_fetch_output_cleans_html_pages_and_attaches_media() {
-        let mut html_headers = header::HeaderMap::new();
-        html_headers.insert(
-            header::CONTENT_TYPE,
-            "text/html; charset=utf-8".parse().unwrap(),
-        );
+    fn responses_become_clean_text_media_or_a_summary() {
         let body = format!(
             "<html><head><title>Doc</title><script>evil()</script></head><body><p>{}</p></body></html>",
             "hello world line\n".repeat(120)
@@ -941,71 +1006,83 @@ mod tests {
             url: "https://example.com/doc".into(),
             ..Default::default()
         };
-        let page1 = format_fetch_output(
-            &args,
-            "markdown",
-            StatusCode::OK,
-            "https://example.com/doc",
-            &html_headers,
-            body.as_bytes().to_vec(),
-            1024,
-        )
-        .unwrap();
-        assert!(!page1.output.contains("evil()"));
-        assert!(page1.output.len() <= 1024);
-        let view = page1.model_output.as_ref().unwrap();
-        assert!(view.text.contains("offset="));
+        let Fetched::Text(page) = extract(Some("text/html; charset=utf-8"), body.as_bytes()) else {
+            panic!("HTML is text");
+        };
+        let (output, more) = page_output(&args, &page, 1024);
+        assert!(more);
+        assert!(!output.output.contains("evil()"));
+        assert!(output.output.len() <= 1024);
+        assert!(output.model_output.unwrap().text.contains("offset="));
 
         // PNG response attaches inline media instead of raw base64 text.
-        let mut png_headers = header::HeaderMap::new();
-        png_headers.insert(header::CONTENT_TYPE, "image/png".parse().unwrap());
         let png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
-        let img = format_fetch_output(
-            &args,
-            "markdown",
-            StatusCode::OK,
-            "https://example.com/logo.png",
-            &png_headers,
-            png.clone(),
-            4096,
-        )
-        .unwrap();
-        let media = &img.model_output.as_ref().unwrap().media;
-        assert_eq!(media.len(), 1);
-        assert_eq!(media[0].mime_type, "image/png");
-        assert_eq!(media[0].data.0, png);
+        let Fetched::Whole(view) = extract(Some("image/png"), &png) else {
+            panic!("an image has no pages");
+        };
+        assert_eq!(view.media.len(), 1);
+        assert_eq!(view.media[0].mime_type, "image/png");
+        assert_eq!(view.media[0].data.0, png);
 
         // Unsupported binary returns metadata summary without base64 prose.
-        let mut bin_headers = header::HeaderMap::new();
-        bin_headers.insert(
-            header::CONTENT_TYPE,
-            "application/octet-stream".parse().unwrap(),
-        );
-        let bin = format_fetch_output(
-            &args,
-            "markdown",
-            StatusCode::OK,
-            "https://example.com/archive.bin",
-            &bin_headers,
-            vec![0x00, 0xff, 0xfe, 0x01],
-            4096,
-        )
-        .unwrap();
-        assert!(bin.model_output.as_ref().unwrap().media.is_empty());
-        assert!(bin.output.contains("Binary response"));
+        let Fetched::Whole(view) =
+            extract(Some("application/octet-stream"), &[0x00, 0xff, 0xfe, 0x01])
+        else {
+            panic!("binary has no pages");
+        };
+        assert!(view.media.is_empty());
+        assert!(view.text.contains("Binary response"));
 
         // Non-ASCII plain text without Content-Type must not panic when sniffing HTML.
         let cjk_body = "这是一个没有Content-Type头的中文纯文本响应内容，长度超过三十二字节。";
-        let cjk = format_fetch_output(
-            &args,
-            "markdown",
-            StatusCode::OK,
-            "https://example.com/cjk.txt",
-            &header::HeaderMap::new(),
-            cjk_body.as_bytes().to_vec(),
-            4096,
-        )
-        .unwrap();
-        assert_eq!(cjk.output, cjk_body);
+        let Fetched::Text(page) = extract(None, cjk_body.as_bytes()) else {
+            panic!("UTF-8 is text");
+        };
+        let (output, more) = page_output(&args, &page, 4096);
+        assert_eq!(output.output, cjk_body);
+        assert!(!more);
+    }
+
+    #[tokio::test]
+    async fn later_pages_come_from_the_first_response_and_only_for_its_caller() {
+        // Loopback is refused, so a page can only come from the kept response.
+        let url = "http://127.0.0.1/doc";
+        let tool = FetchWebResourcesTool::new().with_max_inline_bytes(1024);
+        let ctx = EngineBuilder::new().mock_ctx().base;
+        let text = (0..200).map(|n| format!("line {n}\n")).collect::<String>();
+        tool.pages
+            .insert(
+                (*ctx.caller(), url.into(), "markdown".into()),
+                Arc::new(FetchedText {
+                    status: StatusCode::OK,
+                    final_url: url.into(),
+                    mime: "text/plain".into(),
+                    text: text.clone(),
+                }),
+            )
+            .await;
+        let args = |offset, format: Option<&str>| FetchWebResourcesArgs {
+            url: url.into(),
+            format: format.map(str::to_owned),
+            offset,
+            max_bytes: None,
+        };
+
+        let page = tool
+            .call(ctx.clone(), args(1000, None), Vec::new())
+            .await
+            .unwrap();
+        assert!(text[1000..].starts_with(&page.output));
+
+        // The first page, another format and another caller all need a fetch of their own.
+        for (offset, format) in [(0, None), (1000, Some("raw"))] {
+            let err = tool
+                .call(ctx.clone(), args(offset, format), Vec::new())
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("non-public"), "{err}");
+        }
+        let other = (Principal::from_slice(&[7]), url.into(), "markdown".into());
+        assert!(tool.pages.get(&other).await.is_none());
     }
 }

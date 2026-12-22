@@ -1,8 +1,9 @@
 //! A host may add request-scoped tools and compose them through the same
 //! dispatch path as a model turn. Neither capability is exported over RPC.
 use super::{
-    AgentCtx, BaseCtx, DiscoveredTools,
+    AgentCtx, BaseCtx, DiscoveredTools, READ_OUTPUT_NAME,
     compaction::COMPACT_CONTEXT_TOOL,
+    outputs::{OutputReader, RetainedOutputs},
     strip_routing_prefix,
     tool::{
         DiscoveryMode, TOOLS_CALL_NAME, TOOLS_SELECT_NAME, ToolsOutput, append_proxy_nudge_note,
@@ -13,7 +14,7 @@ use super::{
 use crate::subagent::SubAgentSet;
 use anda_core::{
     AgentContext, AgentInput, BoxError, BoxPinFut, CancellationToken, FunctionDefinition, Json,
-    Resource, ToolInput, ToolOutput, ToolProvider,
+    Resource, ToolEffect, ToolInput, ToolOutput, ToolProvider,
 };
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -78,6 +79,8 @@ pub(super) fn callable_allowed(
 pub(super) struct PreparedCall {
     /// Resolved callable name (the unwrapped target for `tools_call`, otherwise the called name).
     pub(super) target_name: String,
+    /// What the target declares this call does to state.
+    pub(super) effect: ToolEffect,
     pub(super) run: BoxPinFut<Result<ToolOutput<Json>, BoxError>>,
 }
 
@@ -96,6 +99,8 @@ pub struct CallableDispatch {
     native_tool_additions: bool,
     /// Whether runner-intrinsic `compact_context` is active on this runner.
     self_compaction_active: bool,
+    /// Complete texts behind outputs this runner's model received shortened.
+    pub(super) outputs: RetainedOutputs,
     pub(super) cancellation: CancellationToken,
     /// Provider-supplied ID of the outer model call, when present.
     pub call_id: Option<String>,
@@ -118,6 +123,7 @@ impl CallableDispatch {
             offered_tools: Arc::default(),
             native_tool_additions: false,
             self_compaction_active: false,
+            outputs: RetainedOutputs::default(),
             call_id: None,
         }
     }
@@ -143,6 +149,34 @@ impl CallableDispatch {
         self.native_tool_additions = native_tool_additions;
         self.self_compaction_active = self_compaction_active;
         self
+    }
+
+    pub(super) fn with_outputs(mut self, outputs: RetainedOutputs) -> Self {
+        self.outputs = outputs;
+        self
+    }
+
+    /// How the model that receives this round's outputs can call `read_output`, if it can.
+    pub(super) fn output_reader(&self, base: &BaseCtx) -> Option<OutputReader> {
+        if !self.ctx.has_tool_lowercase(READ_OUTPUT_NAME)
+            || !self.policy_permits(base, READ_OUTPUT_NAME)
+        {
+            return None;
+        }
+        if self.offered_tools.contains(READ_OUTPUT_NAME) {
+            Some(OutputReader::Direct)
+        } else {
+            self.proxy_offered_next(base).then_some(OutputReader::Proxy)
+        }
+    }
+
+    /// A retained output of this runner, for a tool running in the same request.
+    pub(crate) fn retained_output(&self, base: &BaseCtx, id: &str) -> Option<Arc<str>> {
+        self.ctx
+            .base
+            .shares_request(base)
+            .then(|| self.outputs.get(id))
+            .flatten()
     }
 
     pub(super) fn take_discovered(&self) -> DiscoveredTools {
@@ -191,6 +225,26 @@ impl CallableDispatch {
         callable_allowed(self.allowed.as_deref(), &discovered, &name)
     }
 
+    /// Explains why `name` may not be called.
+    ///
+    /// A listed tool whose schema the model has not fetched is one `tools_select` away from
+    /// being callable, so say that instead of sending the model elsewhere.
+    fn refusal(&self, base: &BaseCtx, name: &str) -> String {
+        let refused = format!("tool {name} is not permitted for this agent");
+        let lower = name.to_ascii_lowercase();
+        let selectable = self.policy_permits(base, TOOLS_SELECT_NAME)
+            && RequestToolCatalog::permits_execution(base, &lower)
+            && base
+                .get_state::<RequestToolCatalog>()
+                .is_none_or(|catalog| catalog.is_visible(base, &lower))
+            && self.ctx.has_tool_lowercase(&lower);
+        if selectable {
+            format!("{refused} until {TOOLS_SELECT_NAME} has returned its schema")
+        } else {
+            refused
+        }
+    }
+
     /// Dispatch with a snapshot of the invoking tool's state in the same request.
     /// The call follows cancellation of either the invoking context or the runner round.
     pub async fn call(
@@ -213,7 +267,7 @@ impl CallableDispatch {
             return Err("tool call cancelled".into());
         }
         if !self.permits(base, &name) {
-            return Err(format!("tool {name} is not permitted for this agent").into());
+            return Err(self.refusal(base, &name).into());
         }
 
         let via_proxy = name.eq_ignore_ascii_case(TOOLS_CALL_NAME);
@@ -235,7 +289,7 @@ impl CallableDispatch {
                 .into());
             }
             if !self.permits(base, &parsed.name) {
-                return Err(format!("tool {} is not permitted for this agent", parsed.name).into());
+                return Err(self.refusal(base, &parsed.name).into());
             }
             if self
                 .offered_tools
@@ -282,6 +336,7 @@ impl CallableDispatch {
                 };
                 return Ok(PreparedCall {
                     target_name: TOOLS_CALL_NAME.to_string(),
+                    effect: ToolEffect::Undeclared,
                     run: Box::pin(async move { Ok(output) }),
                 });
             }
@@ -311,6 +366,7 @@ impl CallableDispatch {
                 let output = attach_schema_to_error(error, target.as_ref());
                 return Ok(PreparedCall {
                     target_name: name,
+                    effect: ToolEffect::Undeclared,
                     run: Box::pin(async move { Ok(output) }),
                 });
             }
@@ -324,11 +380,17 @@ impl CallableDispatch {
                 ctx.select_agent_resources(&name, &mut pool).await
             }
         };
+        let effect = if is_tool {
+            ctx.tool_effect(&lower, &args)
+        } else {
+            ToolEffect::Undeclared
+        };
         let cancellation = base.cancellation_token.clone();
         let dispatch = self.clone();
         let target_name = name.clone();
         Ok(PreparedCall {
             target_name,
+            effect,
             run: Box::pin(async move {
                 let run = async {
                     if (via_proxy && !dispatch.permits(&ctx.base, TOOLS_CALL_NAME))

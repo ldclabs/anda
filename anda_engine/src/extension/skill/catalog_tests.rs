@@ -3,6 +3,7 @@
 use super::*;
 use crate::engine::EngineBuilder;
 use anda_core::{StateFeatures, validate_function_name};
+use anda_core::{Tool, ToolOutput};
 use std::{collections::BTreeSet, fs};
 
 struct Root(PathBuf);
@@ -295,7 +296,7 @@ async fn explicit_policy_and_preflight_never_grant_or_install_capabilities() {
     root.metadata("deploy", "interface:\n  short_description: Deploy on request.\npolicy:\n  allow_implicit_invocation: false\ndependencies:\n  tools:\n    - type: tool\n      value: shell\n    - type: mcp\n      value: releases\n");
     let manager = root.manager();
     manager.load().await.unwrap();
-    assert!(!manager.description().contains("deploy"));
+    assert!(!manager.reader_description().contains("deploy"));
     assert!(manager.definitions(None).is_empty());
     assert!(list(&manager, None, None).await.unwrap().skills.is_empty());
     assert_eq!(
@@ -364,20 +365,6 @@ async fn read_pages_bound_json_bytes_and_reject_stale_or_cross_resource_cursors(
     }));
     let first = read(&manager, "worker", "SKILL.md", None).await.unwrap();
     let cursor = first.next_cursor.clone().unwrap();
-    assert!(
-        manager
-            .call(
-                ctx(),
-                SkillArgs {
-                    name: "worker".into()
-                },
-                vec![]
-            )
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("skills_read")
-    );
     let mut joined = String::new();
     let mut continuation = None;
     loop {
@@ -426,7 +413,7 @@ async fn listing_is_bounded_and_membership_changes_invalidate_cursors() {
     }));
     manager.load().await.unwrap();
     assert!(manager.skills_catalog().len() <= 256);
-    assert!(manager.description().contains("omitted"));
+    assert!(manager.reader_description().contains("omitted"));
     let first = list(&manager, None, None).await.unwrap();
     let stale = first.next_cursor.clone().unwrap();
     let mut ids = BTreeSet::new();
@@ -553,7 +540,7 @@ async fn skill_bundle_integrates_with_discovery_merging_and_compaction() {
         .await
         .unwrap();
     let output: Json = serde_json::from_str(&selected.content).unwrap();
-    assert_eq!(output["tools"].as_array().unwrap().len(), 3);
+    assert_eq!(output["tools"].as_array().unwrap().len(), 2);
     assert_eq!(output["groups"][0]["id"], "skills");
     for tool in output["tools"].as_array().unwrap() {
         assert_eq!(tool["parameters"]["additionalProperties"], false);
@@ -564,7 +551,7 @@ async fn skill_bundle_integrates_with_discovery_merging_and_compaction() {
     assert_eq!(discovered.merge_policy(), Some(true));
     let mut request = CompletionRequest::default();
     discovered.merge_into_request(&mut request);
-    assert_eq!(request.tools.len(), 3);
+    assert_eq!(request.tools.len(), 2);
     let mut compacted = output.clone();
     discovered.compact_output_for_request("tools_select", &mut compacted, &request.tools);
     assert!(
@@ -759,7 +746,7 @@ async fn skills_list_supports_multi_term_queries_and_read_lists_package_resource
     manager.load().await.unwrap();
 
     // Static description omits dynamic catalog when disabled.
-    assert!(!manager.description().contains("Loaded skills"));
+    assert!(!manager.reader_description().contains("Loaded skills"));
 
     // Multi-term query spans name and description regardless of word order or case.
     let matched = list(&manager, Some("PDF tables"), None).await.unwrap();

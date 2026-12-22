@@ -13,6 +13,7 @@ mod compaction;
 mod dispatch;
 mod engine;
 mod http_client;
+mod outputs;
 mod runner;
 mod tool;
 
@@ -27,5 +28,6 @@ pub use compaction::{
 pub use dispatch::{CallableDispatch, RequestCatalog, RequestToolCatalog};
 pub use engine::*;
 pub(crate) use http_client::HttpClient;
+pub(crate) use outputs::{READ_OUTPUT_NAME, shorten_for_model};
 pub use runner::*;
 pub use tool::*;

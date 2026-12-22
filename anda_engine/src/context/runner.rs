@@ -11,7 +11,8 @@
 
 use anda_core::{
     AgentOutput, BoxError, BoxPinFut, CompletionRequest, ContentPart, FunctionDefinition, Json,
-    Message, ModelEffort, Resource, StateFeatures, ToolCall, ToolOutput, Usage,
+    Message, ModelEffort, Resource, StateFeatures, ToolCall, ToolEffect, ToolOutput, ToolStats,
+    Usage,
 };
 use futures_util::Stream;
 use serde_json::json;
@@ -20,6 +21,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
 
@@ -28,6 +30,7 @@ use super::compaction::{
     SelfCompaction, TurnInput,
 };
 use super::dispatch::{RequestToolCatalog, callable_allowed};
+use super::outputs::RetainedOutputs;
 use super::tool::{DiscoveredTools, observes_discovery};
 use crate::context::{AgentCtx, CallableDispatch};
 use crate::{extension::note::NoteTool, model::Model, rfc3339_datetime, unix_ms};
@@ -115,6 +118,9 @@ pub struct CompletionRunner {
     pending_tool_calls: Vec<ToolCall>,
     pending_tool_call_raw_history_start: Option<usize>,
     tools_usage: HashMap<String, Usage>,
+    tools_stats: HashMap<String, ToolStats>,
+    /// Complete texts behind outputs the model received shortened, for `read_output`.
+    pub(super) outputs: RetainedOutputs,
     last_output: Option<AgentOutput>,
     discovered: DiscoveredTools,
     allowed_callables: Option<BTreeSet<String>>,
@@ -170,6 +176,8 @@ impl CompletionRunner {
             pending_tool_calls: Vec::new(),
             pending_tool_call_raw_history_start: None,
             tools_usage: HashMap::new(),
+            tools_stats: HashMap::new(),
+            outputs: RetainedOutputs::default(),
             last_output: None,
             discovered: DiscoveredTools::default(),
             allowed_callables: None,
@@ -225,6 +233,7 @@ impl CompletionRunner {
         output.raw_history.clear();
         output.usage = self.total_usage.clone();
         output.tools_usage = self.tools_usage.clone();
+        output.tools_stats = self.tools_stats.clone();
         output.artifacts = self.artifacts.clone();
         output.tool_calls.clear();
         Ok(output)
@@ -320,6 +329,14 @@ impl CompletionRunner {
     /// Returns the accumulated usage of the tools so far.
     pub fn tools_usage(&self) -> &HashMap<String, Usage> {
         &self.tools_usage
+    }
+
+    /// Returns how the calls to each tool or agent went so far.
+    ///
+    /// Covers the calls this runner dispatched for its model. Calls nested inside a tool or a
+    /// subagent belong to the runner that made them.
+    pub fn tools_stats(&self) -> &HashMap<String, ToolStats> {
+        &self.tools_stats
     }
 
     /// Returns the most recent non-final output, when one is available.
@@ -524,16 +541,26 @@ impl CompletionRunner {
         if min_bytes == 0 {
             return 0;
         }
+        let outputs = self.outputs.clone();
+        let reader = self.dispatch().output_reader(&self.ctx.base);
+        let mut retain = |text: String| {
+            let bytes = text.len();
+            let reader = reader?;
+            let id = outputs.retain(text)?;
+            Some(reader.notice(&id, bytes))
+        };
         let mut folded = prune_stale_chat_history_tool_outputs(
             &mut self.req.chat_history,
             &mut keep_recent,
             min_bytes,
+            &mut retain,
         );
         if !self.req.raw_history.is_empty() {
             folded += self.model.prune_stale_tool_outputs(
                 &mut self.req.raw_history,
                 keep_recent,
                 min_bytes,
+                &mut retain,
             );
         }
         folded
@@ -1180,6 +1207,8 @@ impl CompletionRunner {
         runner.stale_tool_output_pruning = self.stale_tool_output_pruning.clone();
         // `self` is finalized above, so its remaining state moves into the replacement runner.
         runner.resources = std::mem::take(&mut self.resources);
+        // The handoff text may name outputs the model still wants to read.
+        runner.outputs = std::mem::take(&mut self.outputs);
         runner.scoped_offers.append(&mut self.scoped_offers);
         runner.discovered = std::mem::take(&mut self.discovered);
         runner.discovered.reset_selection_counts();
@@ -1290,8 +1319,29 @@ impl CompletionRunner {
         last.ok_or_else(|| "completion runner returned no output".into())
     }
 
+    /// Call dispatch under this runner's current tool offer and policies.
+    fn dispatch(&self) -> CallableDispatch {
+        CallableDispatch::new(
+            self.ctx.clone(),
+            self.allowed_callables.clone(),
+            self.discovered.clone(),
+            self.resources.clone(),
+        )
+        .with_runner_policy(
+            self.history_tools.as_ref(),
+            &self.req.tools,
+            self.native_tool_additions(),
+            self.self_compaction.is_some(),
+        )
+        .with_outputs(self.outputs.clone())
+    }
+
     /// Executes the pending tool and agent calls, leaving their outputs as the request content
     /// for the next turn. Returns `false` when no call was pending.
+    ///
+    /// Calls run concurrently, except that one declared [`ToolEffect::Mutating`] waits for the
+    /// calls before it and holds back the calls after it. A model that edits a file and then
+    /// tests it in one turn gets that order.
     ///
     /// `compaction_accepted` is set by [`Self::handoff`] when it is performing the pending
     /// [`COMPACT_CONTEXT_TOOL`] request; the runner answers that call itself either way.
@@ -1305,20 +1355,9 @@ impl CompletionRunner {
 
         // Discovery output and activation must agree with the model that will receive them.
         self.sync_model_for_next_turn();
-        let mut tool_call_futs: Vec<BoxPinFut<(ToolCall, String, ToolOutput<Json>)>> =
+        let mut calls: Vec<(ToolEffect, BoxPinFut<CompletedCall>)> =
             Vec::with_capacity(tool_calls.len());
-        let dispatch = CallableDispatch::new(
-            self.ctx.clone(),
-            self.allowed_callables.clone(),
-            self.discovered.clone(),
-            self.resources.clone(),
-        )
-        .with_runner_policy(
-            self.history_tools.as_ref(),
-            &self.req.tools,
-            self.native_tool_additions(),
-            self.self_compaction.is_some(),
-        );
+        let dispatch = self.dispatch();
         let round_guard = dispatch.cancellation.clone().drop_guard();
         for tool in tool_calls {
             let tool_name = tool.name.to_ascii_lowercase();
@@ -1332,8 +1371,13 @@ impl CompletionRunner {
                         "{COMPACT_CONTEXT_TOOL} is unavailable in this session; continue without it"
                     )),
                 };
-                let target_name = tool.name.clone();
-                tool_call_futs.push(Box::pin(async move { (tool, target_name, output) }));
+                let completed = CompletedCall {
+                    target_name: tool.name.clone(),
+                    tool,
+                    output,
+                    elapsed: Duration::ZERO,
+                };
+                calls.push((ToolEffect::Undeclared, Box::pin(async move { completed })));
                 continue;
             }
 
@@ -1342,7 +1386,12 @@ impl CompletionRunner {
             let prepared = call
                 .prepare_call(&self.ctx.base, tool.name.clone(), tool.args.clone())
                 .await;
-            tool_call_futs.push(Box::pin(async move {
+            let effect = prepared
+                .as_ref()
+                .map(|prepared| prepared.effect)
+                .unwrap_or_default();
+            let run = async move {
+                let started = Instant::now();
                 let (target_name, output) = match prepared {
                     Ok(prepared) => (
                         prepared.target_name,
@@ -1353,14 +1402,32 @@ impl CompletionRunner {
                     ),
                     Err(err) => (tool.name.clone(), tool_error(err.to_string())),
                 };
-                (tool, target_name, output)
-            }));
+                CompletedCall {
+                    tool,
+                    target_name,
+                    output,
+                    elapsed: started.elapsed(),
+                }
+            };
+            calls.push((effect, Box::pin(run)));
         }
 
-        let results = futures::future::join_all(tool_call_futs).await;
+        let results = run_in_effect_order(calls).await;
+        // Asked before the guard cancels this round, which revokes every permission.
+        let reader = dispatch.output_reader(&self.ctx.base);
         drop(round_guard);
+        let shortened = self.outputs.settle(results.iter().map(|call| {
+            let view = call.output.model_output.as_ref()?;
+            Some(view.text.as_str())
+        }));
         self.discovered = dispatch.take_discovered();
-        for (mut tool, target_name, mut res) in results {
+        for (call, shortened) in results.into_iter().zip(shortened) {
+            let CompletedCall {
+                mut tool,
+                target_name,
+                output: mut res,
+                elapsed,
+            } = call;
             let mut usage = res.usage.clone();
             // usage.requests originally counts internal calls; reset it to 1 so it
             // represents this single model-triggered invocation, keeping per-tool call
@@ -1377,8 +1444,28 @@ impl CompletionRunner {
             let limit = self
                 .max_tool_output_bytes
                 .filter(|_| !observes_discovery(&target_name));
-            let mut output = tool_output_for_model(&res, limit);
+            let retain = |text: &str| {
+                let reader = reader?;
+                let id = self.outputs.retain(text.to_string())?;
+                Some(reader.notice(&id, text.len()))
+            };
+            let (mut output, guarded) = tool_output_for_model(&res, limit, retain);
             self.compact_discovery_tool_output_for_context(&target_name, &mut output);
+            let elapsed_ms = elapsed.as_millis() as u64;
+            self.tools_stats
+                .entry(target_name.to_ascii_lowercase())
+                .or_default()
+                .accumulate(&ToolStats {
+                    calls: 1,
+                    errors: u64::from(res.is_error == Some(true)),
+                    // Tools that page or cap their own output say so in a `truncated` field.
+                    truncated: u64::from(
+                        guarded || shortened || res.output["truncated"] == Json::Bool(true),
+                    ),
+                    output_bytes: model_text_bytes(&output) as u64,
+                    elapsed_ms,
+                    max_elapsed_ms: elapsed_ms,
+                });
             self.req.content.push(ContentPart::ToolOutput {
                 name: tool.name.clone(),
                 output,
@@ -1718,6 +1805,7 @@ impl CompletionRunner {
     fn intermediate_output(&mut self, mut output: AgentOutput) -> AgentOutput {
         output.usage = self.total_usage.clone();
         output.tools_usage = self.tools_usage.clone();
+        output.tools_stats = self.tools_stats.clone();
         // The turn's own history was already moved into `self.chat_history`, so this clone is
         // cheap; the cumulative history is attached only to the returned output.
         output.chat_history.clear();
@@ -1743,8 +1831,45 @@ impl CompletionRunner {
         output.artifacts = std::mem::take(&mut self.artifacts);
         output.usage = std::mem::take(&mut self.total_usage);
         output.tools_usage = std::mem::take(&mut self.tools_usage);
+        output.tools_stats = std::mem::take(&mut self.tools_stats);
 
         output
+    }
+}
+
+/// One finished call of a tool round.
+struct CompletedCall {
+    tool: ToolCall,
+    /// Resolved callable, which differs from `tool.name` for a proxied call.
+    target_name: String,
+    output: ToolOutput<Json>,
+    elapsed: Duration,
+}
+
+/// Runs a batch in call order, letting everything between two mutating calls overlap.
+async fn run_in_effect_order<T>(calls: Vec<(ToolEffect, BoxPinFut<T>)>) -> Vec<T> {
+    let mut results = Vec::with_capacity(calls.len());
+    let mut concurrent = Vec::new();
+    for (effect, call) in calls {
+        if effect == ToolEffect::Mutating {
+            results.extend(futures::future::join_all(std::mem::take(&mut concurrent)).await);
+            results.push(call.await);
+        } else {
+            concurrent.push(call);
+        }
+    }
+    results.extend(futures::future::join_all(concurrent).await);
+    results
+}
+
+/// Size of the text part of a model-facing output; inline media is not counted.
+fn model_text_bytes(output: &Json) -> usize {
+    if let Some(view) = anda_core::ToolPresentation::from_output(output) {
+        return view.text.len();
+    }
+    match output {
+        Json::String(text) => text.len(),
+        value => value.to_string().len(),
     }
 }
 
@@ -1758,17 +1883,23 @@ fn tool_error(message: String) -> ToolOutput<Json> {
 }
 
 const RUNNER_OUTPUT_GUARD_NOTICE: &str =
-    "\n[tool output truncated by runner guard; full result retained by host]";
+    "[tool output truncated by runner guard; full result retained by host]";
 
-fn tool_output_for_model(result: &ToolOutput<Json>, limit: Option<usize>) -> Json {
+/// Returns the output the model receives and whether the runner cap shortened it.
+///
+/// `retain` keeps the text the cap is about to shorten and says how to read it back.
+fn tool_output_for_model(
+    result: &ToolOutput<Json>,
+    limit: Option<usize>,
+    retain: impl Fn(&str) -> Option<String>,
+) -> (Json, bool) {
     let truncate_text = |text: &str, max_bytes: usize| {
-        if max_bytes > RUNNER_OUTPUT_GUARD_NOTICE.len() {
-            let budget = max_bytes - RUNNER_OUTPUT_GUARD_NOTICE.len();
-            let preview = crate::extension::shell::preview_output(text, budget).text;
-            format!("{preview}{RUNNER_OUTPUT_GUARD_NOTICE}")
-        } else {
-            crate::extension::shell::preview_output(text, max_bytes).text
-        }
+        let notice = retain(text).map(|note| format!("[truncated by runner guard: {note}]"));
+        super::outputs::cut(
+            text,
+            max_bytes,
+            notice.as_deref().unwrap_or(RUNNER_OUTPUT_GUARD_NOTICE),
+        )
     };
 
     // Apply the cap before serialization so ordinary media does not take a base64 round trip.
@@ -1777,15 +1908,14 @@ fn tool_output_for_model(result: &ToolOutput<Json>, limit: Option<usize>) -> Jso
         .clone()
         .or_else(|| anda_core::ToolPresentation::from_output(&result.output))
     {
-        if let Some(max_bytes) = limit
-            && view.text.len() > max_bytes
-        {
+        let guarded = limit.is_some_and(|max_bytes| view.text.len() > max_bytes);
+        if let Some(max_bytes) = limit.filter(|_| guarded) {
             view.text = truncate_text(&view.text, max_bytes);
         }
-        return view.into_output();
+        return (view.into_output(), guarded);
     }
     let Some(max_bytes) = limit else {
-        return result.output.clone();
+        return (result.output.clone(), false);
     };
     let serialized;
     let text = match &result.output {
@@ -1796,9 +1926,9 @@ fn tool_output_for_model(result: &ToolOutput<Json>, limit: Option<usize>) -> Jso
         }
     };
     if text.len() > max_bytes {
-        Json::String(truncate_text(text, max_bytes))
+        (Json::String(truncate_text(text, max_bytes)), true)
     } else {
-        result.output.clone()
+        (result.output.clone(), false)
     }
 }
 
@@ -1806,6 +1936,7 @@ fn prune_stale_chat_history_tool_outputs(
     messages: &mut [Message],
     keep_recent: &mut usize,
     min_bytes: usize,
+    retain: crate::model::raw::RetainOutput,
 ) -> usize {
     let mut folded = 0usize;
     for msg in messages.iter_mut().rev() {
@@ -1813,7 +1944,7 @@ fn prune_stale_chat_history_tool_outputs(
             if let ContentPart::ToolOutput { output, .. } = part {
                 if *keep_recent > 0 {
                     *keep_recent -= 1;
-                } else if crate::model::raw::fold_tool_payload(output, min_bytes) {
+                } else if crate::model::raw::fold_tool_payload(output, min_bytes, retain) {
                     folded += 1;
                 }
             }
@@ -4717,6 +4848,140 @@ mod tests {
         }
     }
 
+    /// Logs when its calls start and end, pausing in between so concurrent calls overlap.
+    struct EffectTool {
+        name: &'static str,
+        effect: anda_core::ToolEffect,
+        log: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl Tool<BaseCtx> for EffectTool {
+        type Args = Json;
+        type Output = Json;
+
+        fn name(&self) -> String {
+            self.name.to_string()
+        }
+
+        fn description(&self) -> String {
+            "Logs its execution".to_string()
+        }
+
+        fn definition(&self) -> FunctionDefinition {
+            FunctionDefinition {
+                name: self.name(),
+                description: self.description(),
+                parameters: json!({"type": "object", "properties": {}}),
+                strict: None,
+            }
+        }
+
+        fn effect(&self, _args: &Json) -> anda_core::ToolEffect {
+            self.effect
+        }
+
+        async fn call(
+            &self,
+            _ctx: BaseCtx,
+            _args: Self::Args,
+            _resources: Vec<Resource>,
+        ) -> Result<ToolOutput<Self::Output>, BoxError> {
+            self.log.lock().unwrap().push(format!("+{}", self.name));
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            self.log.lock().unwrap().push(format!("-{}", self.name));
+            Ok(ToolOutput::new(json!(self.name)))
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn mutating_calls_run_alone_in_the_order_the_model_asked() {
+        use anda_core::ToolEffect::{Mutating, ReadOnly, Undeclared};
+
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let call = |name: &str| ToolCall {
+            name: name.to_string(),
+            args: json!({}),
+            call_id: Some(format!("call_{name}")),
+            ..Default::default()
+        };
+        let proxied = ToolCall {
+            name: "tools_call".to_string(),
+            args: json!({"name": "write_b", "arguments": {}}),
+            call_id: Some("call_proxy".to_string()),
+            ..Default::default()
+        };
+        let completer = ScriptedCompleter::new("effects")
+            .push_output(AgentOutput {
+                tool_calls: vec![
+                    call("read_a"),
+                    call("custom"),
+                    call("write_a"),
+                    proxied,
+                    call("read_b"),
+                    call("read_a"),
+                ],
+                ..Default::default()
+            })
+            .push_output(AgentOutput {
+                content: "done".to_string(),
+                ..Default::default()
+            })
+            .into_arc();
+        let mut builder = EngineBuilder::new().with_model(Model::with_completer(completer.clone()));
+        for (name, effect) in [
+            ("read_a", ReadOnly),
+            ("read_b", ReadOnly),
+            ("custom", Undeclared),
+            ("write_a", Mutating),
+            ("write_b", Mutating),
+        ] {
+            builder = builder
+                .register_tool(Arc::new(EffectTool {
+                    name,
+                    effect,
+                    log: log.clone(),
+                }))
+                .unwrap();
+        }
+        let ctx = builder.mock_ctx();
+        let tools = ctx.definitions(Some(&["tools_call".to_string()])).await;
+        assert_eq!(tools.len(), 1);
+        let mut runner = ctx.completion_iter(
+            CompletionRequest {
+                prompt: "go".to_string(),
+                tools,
+                ..Default::default()
+            },
+            Vec::new(),
+        );
+        let output = runner.run_to_end().await.unwrap();
+
+        let log = log.lock().unwrap();
+        assert_eq!(log[..2], ["+read_a", "+custom"], "undeclared calls overlap");
+        assert_eq!(log[4..8], ["+write_a", "-write_a", "+write_b", "-write_b"]);
+        assert_eq!(log[8..10], ["+read_b", "+read_a"]);
+
+        // Results still answer the calls in the order they were made.
+        let requests = completer.requests();
+        let answered: Vec<_> = requests[1]
+            .content
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::ToolOutput { output, .. } => output.as_str(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            answered,
+            ["read_a", "custom", "write_a", "write_b", "read_b", "read_a"]
+        );
+        assert_eq!(output.tools_stats["read_a"].calls, 2);
+        // A proxied call is counted for the tool it ran.
+        assert_eq!(output.tools_stats["write_b"].calls, 1);
+    }
+
     fn image_request(bytes: &[u8]) -> CompletionRequest {
         CompletionRequest {
             prompt: "look at this".to_string(),
@@ -4753,12 +5018,12 @@ mod tests {
             model_output: Some(view.clone()),
             ..ToolOutput::new(json!("host"))
         };
-        let output = super::tool_output_for_model(&result, Some(256));
+        let output = super::tool_output_for_model(&result, Some(256), |_| None).0;
         let clipped = anda_core::ToolPresentation::from_output(&output).unwrap();
         assert!(clipped.text.len() <= 256);
         assert_eq!(clipped.media, view.media);
         assert_eq!(
-            super::tool_output_for_model(&ToolOutput::new(json!("hi")), Some(0)),
+            super::tool_output_for_model(&ToolOutput::new(json!("hi")), Some(0), |_| None).0,
             ""
         );
         runner.req.role = Some("tool".into());

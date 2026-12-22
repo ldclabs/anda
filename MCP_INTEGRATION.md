@@ -194,9 +194,11 @@ built-in discovery helpers expose them top-down:
   scan which bundles exist without flooding its context.
 - `tools_select { group: "<id>" }` expands one group into the full schemas of
   its member tools in a single call, within the discovery byte budget.
+- `tools_search` finds tools by keyword and returns names with one-line
+  descriptions; `tools_select` returns the schemas a call needs.
 - `tools_search` / `tools_select` also attach the groups that the returned tools
-  belong to, so discovering one tool reveals the bundle's purpose, the server's
-  usage `instructions`, and the sibling member names.
+  belong to, so discovering one tool reveals the bundle's purpose and the sibling
+  member names. `tools_select` adds the server's usage `instructions`.
 
 The typical flow is therefore: `tools_groups` to survey bundles → `tools_select`
 with a `group` id (or specific `tools`) to pull in schemas → call the tools.
@@ -397,6 +399,9 @@ cannot begin on retired credentials. A reconnect refreshes the live catalog.
 `McpConcurrency` defaults to `Serial`. `ReadOnlyParallel` permits concurrent
 annotated reads while excluding writes; `Parallel` requires explicit host
 configuration. Remote annotations are hints, never approval or permission grants.
+`ReadOnlyParallel` also orders the calls of one model response: the runner treats an
+annotated read as `ToolEffect::ReadOnly` and every other tool as `Mutating`, which
+runs alone. The other policies leave the effect undeclared.
 Tools with MCP Apps visibility metadata must explicitly include `model` to enter
 the model-facing catalog. `server_statuses()` observes state without connecting.
 
@@ -435,7 +440,8 @@ schema compaction.
 `ToolOutput.model_output` contains a bounded `ToolPresentation`: visible text
 and inline media. Top-level and content-block `_meta` do not enter that view.
 Unknown content and unsupported media produce explicit text notices; oversized
-text carries a truncation marker. Structured data and content images can coexist.
+text carries a truncation marker, or the ID of the complete text when the model can
+call `read_output`. Structured data and content images can coexist.
 A text block that only repeats the structured content as serialized JSON (the
 spec's compatibility copy) is shown once; other text blocks are kept.
 

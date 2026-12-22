@@ -209,8 +209,37 @@ pub(crate) fn inline_media_text(mime: Option<&str>) -> String {
 
 const STALE_TOOL_OUTPUT_MARKER_PREFIX: &str = "[earlier tool output omitted to save context";
 
-fn stale_tool_output_placeholder(original_bytes: usize) -> String {
-    format!("{STALE_TOOL_OUTPUT_MARKER_PREFIX}; original size: {original_bytes} bytes]")
+/// Receives the text of an output about to be folded and may return a note on reading it back.
+pub(crate) type RetainOutput<'a> = &'a mut dyn FnMut(String) -> Option<String>;
+
+fn stale_tool_output_placeholder(original_bytes: usize, note: Option<String>) -> String {
+    let note = note.map(|note| format!("; {note}")).unwrap_or_default();
+    format!("{STALE_TOOL_OUTPUT_MARKER_PREFIX}; original size: {original_bytes} bytes{note}]")
+}
+
+/// The text a tool output payload shows the model, without provider framing or inline media.
+fn tool_payload_text(payload: &Json) -> String {
+    match payload {
+        Json::String(text) => text.clone(),
+        Json::Array(parts) => {
+            let texts: Vec<&str> = parts
+                .iter()
+                .filter_map(|part| part.get("text").and_then(Json::as_str))
+                .collect();
+            if texts.is_empty() && !parts.iter().any(|part| part.get("type").is_some()) {
+                payload.to_string()
+            } else {
+                texts.join("\n")
+            }
+        }
+        // Gemini wraps a response as `{"output": ...}` or `{"error": ...}`.
+        Json::Object(map) if map.len() == 1 => map
+            .get("output")
+            .or_else(|| map.get("error"))
+            .map(tool_payload_text)
+            .unwrap_or_else(|| payload.to_string()),
+        _ => payload.to_string(),
+    }
 }
 
 /// Counts tool-output entries in provider raw history using the same rules as
@@ -230,6 +259,7 @@ pub(crate) fn prune_stale_tool_outputs(
     raw_history: &mut [Json],
     keep_recent: usize,
     min_bytes: usize,
+    retain: RetainOutput,
 ) -> usize {
     if raw_history.is_empty() || min_bytes == 0 {
         return 0;
@@ -246,7 +276,7 @@ pub(crate) fn prune_stale_tool_outputs(
         if seen >= fold_count {
             break;
         }
-        fold_stale_tool_output_item(item, fold_count, min_bytes, &mut seen, &mut folded);
+        fold_stale_tool_output_item(item, fold_count, min_bytes, &mut seen, &mut folded, retain);
     }
     folded
 }
@@ -265,12 +295,17 @@ fn is_already_folded_text(value: &Json) -> bool {
 }
 
 /// Replaces the payload only, leaving provider-specific pairing and status fields intact.
-pub(crate) fn fold_tool_payload(payload: &mut Json, min_bytes: usize) -> bool {
+pub(crate) fn fold_tool_payload(
+    payload: &mut Json,
+    min_bytes: usize,
+    retain: RetainOutput,
+) -> bool {
     let bytes = json_payload_len(payload);
     if bytes < min_bytes || is_already_folded_text(payload) {
         return false;
     }
-    *payload = Json::String(stale_tool_output_placeholder(bytes));
+    let note = retain(tool_payload_text(payload));
+    *payload = Json::String(stale_tool_output_placeholder(bytes, note));
     true
 }
 
@@ -326,6 +361,7 @@ fn fold_stale_tool_output_item(
     min_bytes: usize,
     seen: &mut usize,
     folded: &mut usize,
+    retain: RetainOutput,
 ) {
     let Some(map) = item.as_object_mut() else {
         return;
@@ -340,7 +376,7 @@ fn fold_stale_tool_output_item(
         if *seen < fold_limit {
             *seen += 1;
             if let Some(content) = map.get_mut("content") {
-                *folded += usize::from(fold_tool_payload(content, min_bytes));
+                *folded += usize::from(fold_tool_payload(content, min_bytes, retain));
             }
         }
         return;
@@ -356,7 +392,7 @@ fn fold_stale_tool_output_item(
                 for command in commands {
                     for stream in ["stdout", "stderr"] {
                         if let Some(text) = command.get_mut(stream) {
-                            changed |= fold_tool_payload(text, min_bytes);
+                            changed |= fold_tool_payload(text, min_bytes, retain);
                         }
                     }
                 }
@@ -373,7 +409,7 @@ fn fold_stale_tool_output_item(
             if *seen < fold_limit {
                 *seen += 1;
                 if let Some(output) = map.get_mut("output") {
-                    *folded += usize::from(fold_tool_payload(output, min_bytes));
+                    *folded += usize::from(fold_tool_payload(output, min_bytes, retain));
                 }
             }
             return;
@@ -382,7 +418,7 @@ fn fold_stale_tool_output_item(
             if *seen < fold_limit {
                 *seen += 1;
                 if let Some(content) = map.get_mut("content") {
-                    *folded += usize::from(fold_tool_payload(content, min_bytes));
+                    *folded += usize::from(fold_tool_payload(content, min_bytes, retain));
                 }
             }
             return;
@@ -401,7 +437,7 @@ fn fold_stale_tool_output_item(
             {
                 *seen += 1;
                 if let Some(content) = block_map.get_mut("content") {
-                    *folded += usize::from(fold_tool_payload(content, min_bytes));
+                    *folded += usize::from(fold_tool_payload(content, min_bytes, retain));
                 }
             }
         }
@@ -446,10 +482,13 @@ fn fold_stale_tool_output_item(
                             }
                         })
                         .unwrap_or("output");
+                    let note = resp_map
+                        .get("response")
+                        .and_then(|response| retain(tool_payload_text(response)));
                     resp_map.remove("parts");
                     resp_map.insert(
                         "response".to_string(),
-                        json!({ key: stale_tool_output_placeholder(total_bytes) }),
+                        json!({ key: stale_tool_output_placeholder(total_bytes, note) }),
                     );
                     *folded += 1;
                 }
@@ -1101,12 +1140,18 @@ mod tests {
                 "stdout": "large".repeat(100), "stderr": "error"
             }]
         })];
-        assert_eq!(prune_stale_tool_outputs(&mut history, 0, 100), 1);
+        assert_eq!(
+            prune_stale_tool_outputs(&mut history, 0, 100, &mut |_| None),
+            1
+        );
         let row = &history[0]["output"][0];
         assert!(is_already_folded_text(&row["stdout"]));
         assert_eq!(row["stderr"], "error");
         assert_eq!(row["outcome"]["exit_code"], 1);
-        assert_eq!(prune_stale_tool_outputs(&mut history, 0, 100), 0);
+        assert_eq!(
+            prune_stale_tool_outputs(&mut history, 0, 100, &mut |_| None),
+            0
+        );
     }
 
     #[test]
@@ -1149,7 +1194,7 @@ mod tests {
             json!({"type": "function_call_output", "call_id": "resp_recent", "output": big}),
         ];
 
-        let folded = prune_stale_tool_outputs(&mut raw_history, 1, 1024);
+        let folded = prune_stale_tool_outputs(&mut raw_history, 1, 1024, &mut |_| None);
         assert_eq!(folded, 4);
 
         // Old large OpenAI Chat folded, call_id preserved
@@ -1200,6 +1245,9 @@ mod tests {
         assert_eq!(raw_history[6]["output"], big);
 
         // Calling again is idempotent (0 newly folded).
-        assert_eq!(prune_stale_tool_outputs(&mut raw_history, 1, 1024), 0);
+        assert_eq!(
+            prune_stale_tool_outputs(&mut raw_history, 1, 1024, &mut |_| None),
+            0
+        );
     }
 }

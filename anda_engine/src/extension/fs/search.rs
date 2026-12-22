@@ -4,8 +4,8 @@
 //! absolute patterns must remain inside a workspace boundary.
 
 use anda_core::{
-    BoxError, FunctionDefinition, Resource, StateFeatures, Tool, ToolGroupInfo, ToolOutput,
-    ToolPresentation,
+    BoxError, FunctionDefinition, Json, Resource, StateFeatures, Tool, ToolEffect, ToolGroupInfo,
+    ToolOutput, ToolPresentation,
 };
 use glob::{MatchOptions, glob_with};
 use schemars::JsonSchema;
@@ -21,8 +21,8 @@ use super::{
     format_workspaces, nearest_existing_ancestor, normalize_relative_path, normalize_workspaces,
     path_contains_parent_reference, resolve_workspace_path,
     walker::{
-        WalkOptions, collect_workspace_entries, compile_relative_globs, expand_braces,
-        load_gitignore_for_dir, matches_anchored_glob, pattern_mentions_dot_dir,
+        IgnoredEntries, RelativeGlobs, WalkOptions, collect_workspace_entries, expand_braces,
+        is_bare_name_pattern, load_gitignore_for_dir, pattern_mentions_dot_dir,
     },
     workspace_access_error,
 };
@@ -44,7 +44,7 @@ const MAX_GLOB_SCANNED: usize = 200_000;
 /// Arguments for filesystem glob operations.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 pub struct SearchFileArgs {
-    /// Relative or absolute glob pattern (supports `*`, `?`, `[...]`, `**`, and `{a,b}` brace alternatives). Relative patterns are expanded in all configured workspace namespaces; absolute patterns must be inside one configured workspace.
+    /// Relative or absolute glob pattern (supports `*`, `?`, `[...]`, `**`, and `{a,b}` brace alternatives). A bare name such as `*.rs` or `Cargo.toml` matches at any depth; a pattern with `/` such as `src/*.rs` or `./*.rs` is anchored at the workspace root, and `*` alone lists the root. Relative patterns are expanded in all configured workspace namespaces; absolute patterns must be inside one configured workspace.
     pub pattern: String,
     /// Maximum number of matches to return (default: 0, which applies the built-in default of 200; capped at 1000).
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -78,6 +78,13 @@ pub struct SearchFileOutput {
     /// is a lower bound. Narrow the pattern to see the rest.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub scan_truncated: bool,
+    /// Entries left out because of `.gitignore`. An ignored directory counts once.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ignored_entries: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 /// Typed hook for search-file tool calls.
@@ -111,7 +118,7 @@ impl SearchFileTool {
     {
         let workspaces = normalize_workspaces(workspaces);
         let description = format!(
-            "Find paths that match a glob pattern (`*`, `?`, `[...]`, `**`, and `{{a,b}}` brace alternatives) in the workspace directories ({}). Matches paths only (use `search_content` to search inside file contents). Respects `.gitignore` and skips `.git` by default (set `include_ignored=true` to include them). Supports sorting by `path` or `mtime` and pagination with `offset` and `limit` (default 200, capped at 1000 and 32 KiB inline output).",
+            "Find paths that match a glob pattern (`*`, `?`, `[...]`, `**`, and `{{a,b}}` brace alternatives) in the workspace directories ({}). Matches paths only (use `search_content` to search inside file contents). Respects `.gitignore` and skips `.git` unless the pattern names the location or `include_ignored=true`. Supports sorting by `path` or `mtime` and pagination with `offset` and `limit` (default 200, capped at 1000 and 32 KiB inline output).",
             format_workspaces(&workspaces)
         );
         Self {
@@ -147,6 +154,10 @@ impl Tool<BaseCtx> for SearchFileTool {
         tool_definition::<Self::Args>(self.name(), self.description())
     }
 
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
     async fn call(
         &self,
         ctx: BaseCtx,
@@ -173,7 +184,8 @@ impl Tool<BaseCtx> for SearchFileTool {
                 for expanded in &expanded_patterns {
                     match resolve_glob_pattern(workspace, expanded).await {
                         Ok((resolved, pattern, restrict)) => {
-                            searches.push((workspace.clone(), resolved, pattern, restrict));
+                            let scope = PatternScope::new(expanded);
+                            searches.push((workspace.clone(), resolved, pattern, restrict, scope));
                         }
                         Err(err) => errors.push(format!("{}: {err}", workspace.display())),
                     }
@@ -184,7 +196,7 @@ impl Tool<BaseCtx> for SearchFileTool {
                     "Glob pattern", "requested_pattern", &args.pattern, scope.roots(), errors,
                 ));
             }
-            let include_ignored = args.include_ignored || pattern_mentions_dot_dir(&args.pattern);
+            let include_ignored = args.include_ignored;
             let limit = if args.limit == 0 {
                 DEFAULT_LIMIT
             } else {
@@ -196,11 +208,18 @@ impl Tool<BaseCtx> for SearchFileTool {
             let cancellation_token = cancellation.clone();
             let worker = tokio::task::spawn_blocking(move || {
                 let mut entries: BTreeMap<String, (bool, Option<SystemTime>)> = BTreeMap::new();
+                let mut ignored_entries = IgnoredEntries::default();
                 let mut scan_truncated = false;
                 let mut scanned = 0usize;
-                'workspaces: for (workspace, resolved_workspace, pattern, restrict_to_workspace_targets)
-                    in searches
+                'workspaces: for (
+                    workspace,
+                    resolved_workspace,
+                    pattern,
+                    restrict_to_workspace_targets,
+                    scope,
+                ) in searches
                 {
+                    let include_ignored = include_ignored || scope.names_dot_dir;
                     let workspace_display = workspace.display().to_string();
                     if !restrict_to_workspace_targets
                         && let Some(rel_pattern) =
@@ -208,7 +227,8 @@ impl Tool<BaseCtx> for SearchFileTool {
                     {
                         let dir_only = rel_pattern.ends_with('/');
                         let trimmed_pattern = rel_pattern.trim_end_matches('/');
-                        let compiled = compile_relative_globs(trimmed_pattern).map_err(|err| {
+                        let compiled = RelativeGlobs::compile_one(trimmed_pattern, scope.any_depth)
+                            .map_err(|err| {
                             format!(
                                 "Invalid glob pattern (workspace: {}, requested_pattern: {}, expanded_pattern: {}): {err}",
                                 workspace_display, args.pattern, pattern
@@ -225,18 +245,13 @@ impl Tool<BaseCtx> for SearchFileTool {
                                         && ensure_path_in_workspace(&resolved_workspace, &canon)
                                             .is_ok() =>
                                 {
-                                    if !include_ignored
-                                        && load_gitignore_for_dir(&resolved_workspace, &canon)
-                                            .is_path_or_ancestor_ignored(&prefix_dir, true)
-                                    {
-                                        continue;
-                                    }
                                     canon
                                 }
                                 _ => continue,
                             }
                         };
-                        let max_dir_slashes = (!trimmed_pattern.contains("**"))
+                        let max_dir_slashes = (!scope.any_depth
+                            && !trimmed_pattern.contains("**"))
                             .then(|| trimmed_pattern.matches('/').count());
                         let remaining_scan = MAX_GLOB_SCANNED.saturating_sub(scanned);
                         if remaining_scan == 0 {
@@ -260,7 +275,20 @@ impl Tool<BaseCtx> for SearchFileTool {
                                 if dir_only && !entry.is_dir {
                                     return Ok(true);
                                 }
-                                if !matches_anchored_glob(&compiled, &entry.rel_path) {
+                                let matched = compiled.matches(&entry.rel_path);
+                                // An ignored directory may hide matches; an ignored file only
+                                // counts when it would have matched.
+                                if entry.ignored && !(matched && scope.names_entry) {
+                                    let hides = entry.is_dir
+                                        && max_dir_slashes.is_none_or(|limit| {
+                                            entry.rel_path.matches('/').count() < limit
+                                        });
+                                    if hides || matched {
+                                        ignored_entries.record(&entry.rel_path, entry.is_dir);
+                                    }
+                                    return Ok(true);
+                                }
+                                if !matched {
                                     return Ok(true);
                                 }
                                 if !entries.contains_key(&entry.rel_path)
@@ -372,6 +400,7 @@ impl Tool<BaseCtx> for SearchFileTool {
                                 .map(normalize_relative_path)
                                 .unwrap_or_else(|| relative.clone());
                             if gitignore.is_path_or_ancestor_ignored(&canonical_rel, is_dir) {
+                                ignored_entries.record(&canonical_rel, is_dir);
                                 continue;
                             }
                         }
@@ -423,8 +452,10 @@ impl Tool<BaseCtx> for SearchFileTool {
                     truncated,
                     next_offset: has_more.then_some(next_offset),
                     scan_truncated,
+                    ignored_entries: ignored_entries.count(),
                 };
-                let presentation = format_search_file_presentation(&display_lines, &output);
+                let presentation =
+                    format_search_file_presentation(&display_lines, &output, &ignored_entries);
 
                 Ok(ToolOutput {
                     model_output: Some(presentation),
@@ -438,6 +469,36 @@ impl Tool<BaseCtx> for SearchFileTool {
             }
         })
         .await
+    }
+}
+
+/// What one brace-free pattern says about where to look.
+struct PatternScope {
+    /// A bare name matches at any depth, like the `glob` filter of `search_content`.
+    /// `*` stays the listing of the workspace root.
+    any_depth: bool,
+    /// The last segment spells out a name or a dotfile, so an ignored entry it matches
+    /// was asked for.
+    names_entry: bool,
+    /// The pattern goes through a dot directory such as `.git/`.
+    names_dot_dir: bool,
+}
+
+impl PatternScope {
+    fn new(pattern: &str) -> Self {
+        let pattern = pattern.trim();
+        let bare = is_bare_name_pattern(pattern);
+        let name = pattern
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default();
+        Self {
+            any_depth: bare && pattern != "*",
+            names_entry: name.starts_with('.')
+                || !has_glob_metacharacters(std::ffi::OsStr::new(name)),
+            names_dot_dir: !bare && pattern_mentions_dot_dir(pattern),
+        }
     }
 }
 
@@ -590,11 +651,19 @@ fn literal_relative_dir_prefix(rel_pattern: &str) -> String {
 fn format_search_file_presentation(
     display_lines: &[String],
     output: &SearchFileOutput,
+    ignored: &IgnoredEntries,
 ) -> ToolPresentation {
     if display_lines.is_empty() {
-        let mut text = "No matching paths found.".to_string();
+        let mut text = if output.total_matches > 0 {
+            format!("Offset is past the {} matches.", output.total_matches)
+        } else {
+            "No matching paths found.".to_string()
+        };
         if output.scan_truncated {
-            text.push_str(" (scan cap reached; narrow the pattern)");
+            text.push_str("\n[scan cap reached; narrow the pattern]");
+        }
+        if let Some(note) = ignored.note() {
+            text.push_str(&format!("\n[{note}]"));
         }
         return ToolPresentation {
             text,
@@ -1226,5 +1295,63 @@ mod tests {
             err.to_string()
                 .contains("Access to paths outside the workspace is not allowed")
         );
+    }
+
+    #[tokio::test]
+    async fn bare_names_match_at_any_depth_and_paths_stay_anchored() {
+        let temp_dir = TestTempDir::new().await;
+        let workspace = temp_dir.path().to_path_buf();
+        for (path, text) in [
+            (".gitignore", "target/\n.env\n*.log\n"),
+            (".env", "x"),
+            ("top.rs", "x"),
+            ("run.log", "x"),
+            ("src/deep/a.rs", "x"),
+            ("target/gen.rs", "x"),
+        ] {
+            let path = workspace.join(path);
+            tokio::fs::create_dir_all(path.parent().unwrap())
+                .await
+                .unwrap();
+            tokio::fs::write(path, text).await.unwrap();
+        }
+        let tool = glob_tool(&workspace);
+        let search = async |pattern: &str| {
+            tool.call(
+                mock_ctx(),
+                SearchFileArgs {
+                    pattern: pattern.into(),
+                    ..Default::default()
+                },
+                Vec::new(),
+            )
+            .await
+            .unwrap()
+        };
+
+        for (pattern, expected) in [
+            ("*.rs", vec!["src/deep/a.rs", "top.rs"]),
+            ("a.rs", vec!["src/deep/a.rs"]),
+            ("{a,top}.rs", vec!["src/deep/a.rs", "top.rs"]),
+            ("./*.rs", vec!["top.rs"]),
+            ("src/*.rs", vec![]),
+            ("*", vec![".gitignore", "src", "top.rs"]),
+            // A spelled-out name or directory is what the caller asked for.
+            (".env", vec![".env"]),
+            ("run.log", vec!["run.log"]),
+            ("target/*.rs", vec!["target/gen.rs"]),
+        ] {
+            assert_eq!(search(pattern).await.output.paths, expected, "{pattern}");
+        }
+
+        let none = search("*.log").await;
+        assert!(none.output.paths.is_empty());
+        let text = none.model_output.unwrap().text;
+        assert!(
+            text.contains("run.log") && text.contains("target/"),
+            "{text}"
+        );
+        // Nothing below the searched depth was hidden by the ignored directory.
+        assert_eq!(search("./*.md").await.output.ignored_entries, 0);
     }
 }

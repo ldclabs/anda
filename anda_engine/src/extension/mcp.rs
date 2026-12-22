@@ -113,8 +113,8 @@
 //! ```
 
 use anda_core::{
-    BoxError, BoxFut, CancellationToken, FunctionDefinition, Json, StateFeatures, ToolGroup,
-    ToolInput, ToolOutput, ToolProvider, validate_function_name,
+    BoxError, BoxFut, CancellationToken, FunctionDefinition, Json, StateFeatures, ToolEffect,
+    ToolGroup, ToolInput, ToolOutput, ToolProvider, validate_function_name,
 };
 use parking_lot::{Mutex as SyncMutex, RwLock};
 use rmcp::{
@@ -1502,6 +1502,32 @@ impl ToolProvider<BaseCtx> for McpToolProvider {
         self.tool_groups()
     }
 
+    /// Follows the host's [`McpConcurrency`]. Only a host that opted into
+    /// [`McpConcurrency::ReadOnlyParallel`] trusts a server's annotations; under the other
+    /// policies they say nothing, and the server's own lock keeps its calls in order.
+    fn effect(&self, name: &str, _args: &Json) -> ToolEffect {
+        let index = self.inner.index.read();
+        let Some(route) = index.routes.get(&name.to_ascii_lowercase()) else {
+            return ToolEffect::Undeclared;
+        };
+        let Ok(config) = self.server_config(&route.server_id) else {
+            return ToolEffect::Undeclared;
+        };
+        if config.concurrency != McpConcurrency::ReadOnlyParallel {
+            return ToolEffect::Undeclared;
+        }
+        let read_only = route
+            .tool
+            .annotations
+            .as_ref()
+            .and_then(|annotations| annotations.read_only_hint);
+        if read_only == Some(true) {
+            ToolEffect::ReadOnly
+        } else {
+            ToolEffect::Mutating
+        }
+    }
+
     fn init(&self, ctx: BaseCtx) -> BoxFut<'_, Result<(), BoxError>> {
         Box::pin(async move {
             let cancellation = ctx.cancellation_token();
@@ -1552,8 +1578,12 @@ impl ToolProvider<BaseCtx> for McpToolProvider {
                 .get(&input.name)
                 .cloned()
                 .ok_or_else(|| format!("MCP tool {} not found", input.name))?;
-            self.call_route_with_cancellation(route, input, ctx.cancellation_token())
-                .await
+            let config = self.server_config(&route.server_id)?;
+            let mut output = self
+                .call_route_with_cancellation(route, input, ctx.cancellation_token())
+                .await?;
+            presentation::offer_full_text(&ctx, &mut output, &config.limits);
+            Ok(output)
         })
     }
 }

@@ -10,7 +10,8 @@ use crate::{
     hook::{DynToolHook, ToolHook},
 };
 use anda_core::{
-    BoxError, FunctionDefinition, Resource, Tool, ToolGroupInfo, ToolOutput, ToolPresentation,
+    BoxError, FunctionDefinition, Json, Resource, Tool, ToolEffect, ToolGroupInfo, ToolOutput,
+    ToolPresentation,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -271,7 +272,7 @@ pub struct ExecutorCapabilities {
 pub(super) fn shell_group() -> ToolGroupInfo {
     ToolGroupInfo { id: "shell_workspace".into(), title: "Shell execution".into(),
         description: "Execute commands and supervise their sessions.".into(),
-        instructions: Some("Use shell for reading, searching, building and testing. Use the registered dedicated editing tool for file changes. If shell returns a running task_id, use shell_session to poll, stop, read logs (including tail/query), or interact with it. A working directory is not a filesystem sandbox.".into()) }
+        instructions: Some("Use shell to build, test, run programs and work with version control. When file tools are registered, prefer them for finding, reading and changing files. Every call starts a new shell, so `cd` and variables do not carry over: use `cwd` or join commands with `&&`. If shell returns a running task_id, use shell_session to poll, stop, read logs (including tail/query), or interact with it. A working directory is not a filesystem sandbox.".into()) }
 }
 
 /// Typed hook for [`ShellCommandTool`] calls.
@@ -336,6 +337,10 @@ impl Tool<BaseCtx> for ShellCommandTool {
         }
         definition
     }
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::Mutating
+    }
+
     async fn call(
         &self,
         ctx: BaseCtx,
@@ -449,6 +454,13 @@ impl Tool<BaseCtx> for ShellSessionTool {
         }
         definition
     }
+    fn effect(&self, args: &Json) -> ToolEffect {
+        match args["action"].as_str() {
+            Some("poll" | "read_log" | "list") => ToolEffect::ReadOnly,
+            _ => ToolEffect::Mutating,
+        }
+    }
+
     async fn call(
         &self,
         ctx: BaseCtx,
@@ -478,7 +490,10 @@ fn format_command_presentation(output: &CommandOutput) -> ToolPresentation {
     } else if let Some(signal) = output.signal {
         header.push(format!("signal={signal}"));
     }
-    header.push(format!("task_id={}", output.task_id));
+    // A finished command whose output is all here leaves nothing to ask its session for.
+    if output.state == CommandState::Running || output.omitted_bytes > 0 || !output.log_complete {
+        header.push(format!("task_id={}", output.task_id));
+    }
     if output.omitted_bytes > 0 {
         header.push(format!("omitted_bytes={}", output.omitted_bytes));
     }

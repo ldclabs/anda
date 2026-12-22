@@ -589,13 +589,17 @@ pub trait CompletionFeaturesDyn: Send + Sync + 'static {
     /// Folds stale, oversized tool outputs in `raw_history` into compact placeholders while
     /// preserving the `keep_recent` most recent tool outputs verbatim. Returns how many outputs
     /// were folded.
+    ///
+    /// `retain` receives the text of each output before it is folded and may return a note that
+    /// tells the model how to read it back, to be included in the placeholder.
     fn prune_stale_tool_outputs(
         &self,
         raw_history: &mut Vec<Json>,
         keep_recent: usize,
         min_bytes: usize,
+        retain: &mut dyn FnMut(String) -> Option<String>,
     ) -> usize {
-        raw::prune_stale_tool_outputs(raw_history, keep_recent, min_bytes)
+        raw::prune_stale_tool_outputs(raw_history, keep_recent, min_bytes, retain)
     }
 
     /// Whether this model activates mid-conversation [`CompletionRequest::tool_additions`]
@@ -748,14 +752,17 @@ impl Model {
 
     /// Folds stale, oversized tool outputs in `raw_history` into compact placeholders while
     /// keeping the `keep_recent` most recent tool outputs verbatim.
+    ///
+    /// See [`CompletionFeaturesDyn::prune_stale_tool_outputs`].
     pub fn prune_stale_tool_outputs(
         &self,
         raw_history: &mut Vec<Json>,
         keep_recent: usize,
         min_bytes: usize,
+        retain: &mut dyn FnMut(String) -> Option<String>,
     ) -> usize {
         self.completer
-            .prune_stale_tool_outputs(raw_history, keep_recent, min_bytes)
+            .prune_stale_tool_outputs(raw_history, keep_recent, min_bytes, retain)
     }
 
     /// Whether this model activates mid-conversation [`CompletionRequest::tool_additions`]

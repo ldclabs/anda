@@ -9,7 +9,10 @@ use crate::{
     extension::{deserialize_null_default, presented_call, shell::preview_output, tool_definition},
     hook::DynToolHook,
 };
-use anda_core::{FunctionDefinition, Resource, StateFeatures, Tool, ToolOutput, ToolPresentation};
+use anda_core::{
+    FunctionDefinition, Json, Resource, StateFeatures, Tool, ToolEffect, ToolOutput,
+    ToolPresentation,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,7 +23,7 @@ use std::collections::BTreeSet;
 pub struct FileVersion {
     /// Workspace path, as it appears in the patch.
     pub path: String,
-    /// SHA-256 of the original encoded bytes, returned by `read_file` or `dry_run`. Use "missing" for a new file.
+    /// File version from `read_file` or `dry_run` (`sha256`, or at least its first 12 hex digits). Use "missing" for a new file.
     pub sha256: String,
 }
 
@@ -32,7 +35,7 @@ pub struct ApplyPatchArgs {
     /// Validate and return the proposed diff and source versions without writing.
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub dry_run: bool,
-    /// Optional original byte hashes. Every supplied path must belong to this patch.
+    /// Versions the files must still have, or nothing is written. Every path must belong to this patch.
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub expected_versions: Vec<FileVersion>,
 }
@@ -138,6 +141,14 @@ impl Tool<BaseCtx> for ApplyPatchTool {
     fn definition(&self) -> FunctionDefinition {
         tool_definition::<ApplyPatchArgs>(self.name(), self.description())
     }
+    fn effect(&self, args: &Json) -> ToolEffect {
+        if args["dry_run"] == Json::Bool(true) {
+            ToolEffect::ReadOnly
+        } else {
+            ToolEffect::Mutating
+        }
+    }
+
     async fn call(
         &self,
         ctx: BaseCtx,
@@ -301,7 +312,7 @@ impl Tool<BaseCtx> for ApplyPatchTool {
                         }
                     })
                     .ok_or("Version precondition path is not in the patch")?;
-                if !expected.sha256.trim().eq_ignore_ascii_case(actual) {
+                if !digest_matches(&expected.sha256, actual)? {
                     return Err(format!("Stale file version: {}", expected.path).into());
                 }
             }
@@ -420,11 +431,14 @@ fn format_patch_presentation(result: &ApplyPatchOutput, dry_run: bool) -> ToolPr
             None => change.path.clone(),
         };
         if change.applied {
-            lines.push(format!("- {target} ({status}, sha256: {})", change.sha256));
+            lines.push(format!(
+                "- {target} ({status}, sha256: {})",
+                short_digest(&change.sha256)
+            ));
         } else {
             lines.push(format!(
                 "- {target} ({status}, original_sha256: {})",
-                change.original_sha256
+                short_digest(&change.original_sha256)
             ));
         }
     }

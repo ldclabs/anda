@@ -21,6 +21,23 @@ use crate::{
     select_resources, validate_function_name,
 };
 
+/// What one tool call does to state, as declared by the tool itself.
+///
+/// Runners use it to order the calls of one model turn, and hosts can use it to decide which
+/// calls need approval. It is a declaration by trusted local code, not an enforced sandbox.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolEffect {
+    /// The tool does not say. Runners keep running such calls concurrently.
+    #[default]
+    Undeclared,
+    /// Observes state without changing it, so it can run alongside other calls.
+    ReadOnly,
+    /// May change files, processes, or stored data. It runs alone, in the order the model
+    /// asked for it.
+    Mutating,
+}
+
 /// Strongly typed interface for an agent tool.
 ///
 /// # Type Parameters
@@ -61,6 +78,14 @@ where
     /// as one group in discovery. The default implementation returns `None`.
     fn group(&self) -> Option<ToolGroupInfo> {
         None
+    }
+
+    /// Declares what a call with `args` does to state.
+    ///
+    /// `args` are the raw arguments the model sent. They may be incomplete or invalid, and a
+    /// host asking about the tool in general passes `Json::Null`; answer for the worst case then.
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::Undeclared
     }
 
     /// Returns resource tags this tool can consume.
@@ -158,6 +183,11 @@ where
     /// Returns the capability group this tool belongs to, if any.
     fn group(&self) -> Option<ToolGroupInfo> {
         None
+    }
+
+    /// Declares what a call with `args` does to state. See [`Tool::effect`].
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::Undeclared
     }
 
     /// Returns resource tags this tool can consume.
@@ -289,6 +319,14 @@ where
             .any(|definition| definition.name.eq_ignore_ascii_case(lowercase_name))
     }
 
+    /// Declares what a call to the named tool does to state. See [`Tool::effect`].
+    ///
+    /// Remote metadata alone must not produce [`ToolEffect::ReadOnly`]: only a host that
+    /// chose to trust the remote source can make that promise.
+    fn effect(&self, _name: &str, _args: &Json) -> ToolEffect {
+        ToolEffect::Undeclared
+    }
+
     /// Returns resource tags this provider's named tool can consume.
     fn supported_resource_tags(&self, _name: &str) -> Vec<String> {
         Vec::new()
@@ -371,6 +409,10 @@ where
 
     fn group(&self) -> Option<ToolGroupInfo> {
         self.0.group()
+    }
+
+    fn effect(&self, args: &Json) -> ToolEffect {
+        self.0.effect(args)
     }
 
     fn supported_resource_tags(&self) -> Vec<String> {
@@ -566,6 +608,15 @@ where
             .values()
             .find(|provider| provider.contains_lowercase(&lowercase_name))
             .map(|provider| provider.select_resources(&lowercase_name, resources))
+            .unwrap_or_default()
+    }
+
+    /// Declares what a call to the named provider tool does to state.
+    pub fn effect(&self, lowercase_name: &str, args: &Json) -> ToolEffect {
+        self.set
+            .values()
+            .find(|provider| provider.contains_lowercase(lowercase_name))
+            .map(|provider| provider.effect(lowercase_name, args))
             .unwrap_or_default()
     }
 

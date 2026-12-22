@@ -9,8 +9,8 @@
 //! calling agent's context tree, one agent's notes are not visible to another.
 
 use anda_core::{
-    BoxError, FunctionDefinition, Path, PutMode, Resource, StateFeatures, StoreFeatures, Tool,
-    ToolOutput,
+    BoxError, FunctionDefinition, Json, Path, PutMode, Resource, StateFeatures, StoreFeatures,
+    Tool, ToolEffect, ToolOutput,
 };
 use cbor2::{from_slice, to_canonical_vec};
 use object_store::Error as ObjectStoreError;
@@ -380,6 +380,17 @@ impl Tool<BaseCtx> for NoteTool {
 
     fn definition(&self) -> FunctionDefinition {
         tool_definition::<Self::Args>(self.name(), self.description())
+    }
+
+    fn effect(&self, args: &Json) -> ToolEffect {
+        if args.is_null() {
+            return ToolEffect::Mutating;
+        }
+        let op = args["op"].as_str().unwrap_or(NOTE_OP_READ).trim();
+        match op.to_ascii_lowercase().as_str() {
+            "" | NOTE_OP_READ | NOTE_OP_LIST | NOTE_OP_SEARCH => ToolEffect::ReadOnly,
+            _ => ToolEffect::Mutating,
+        }
     }
 
     async fn call(
