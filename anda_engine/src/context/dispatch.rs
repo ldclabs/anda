@@ -236,17 +236,18 @@ impl CallableDispatch {
     fn refusal(&self, base: &BaseCtx, name: &str) -> String {
         let refused = format!("tool {name} is not permitted for this agent");
         let lower = name.to_ascii_lowercase();
-        let has_callable = self.ctx.has_tool_lowercase(&lower)
-            || (lower != TOOLS_CALL_NAME
-                && (self.ctx.agents.contains_lowercase(&lower)
-                    || strip_routing_prefix(&lower)
-                        .is_some_and(|sub| self.ctx.subagents.contains_lowercase(sub))));
+        // `tools_select` finds only what a listing shows, which leaves out hidden callables
+        // and explicit-only skills. Do not send the model there for those.
+        let listed = || {
+            self.ctx
+                .tool_definitions(None)
+                .iter()
+                .chain(&self.ctx.agent_definitions(None))
+                .any(|definition| definition.name.eq_ignore_ascii_case(&lower))
+        };
         let selectable = self.policy_permits(base, TOOLS_SELECT_NAME)
             && RequestToolCatalog::permits_execution(base, &lower)
-            && base
-                .get_state::<RequestToolCatalog>()
-                .is_none_or(|catalog| catalog.is_visible(base, &lower))
-            && has_callable;
+            && listed();
         if selectable {
             format!("{refused} until {TOOLS_SELECT_NAME} has returned its schema")
         } else {

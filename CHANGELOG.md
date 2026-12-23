@@ -70,13 +70,15 @@ stay available for engines up to 0.21.
   shortened tool result: runner truncation, folded history, MCP results, KIP
   responses, resources and conversations. A runner keeps up to 16 MiB in memory and
   hands it to its handoff successor. Text a hook rewrote stays unreadable: only a
-  view that reached the model unchanged gives access to its source.
+  view that reached the model unchanged gives access to its source. Matches that share
+  a preview are listed on one line with all their positions.
 - `anda_engine`: `read_conversation` reads a stored conversation by message number, and
   `control_conversation` stops, steers, follows up or deletes one. Together with the
   list, search and resource tools they cover `memory_api` in narrower tools;
   `memory_api` stays as the client API. `search_conversations` shows the
   matching messages with their numbers, and `GetConversationDelta` accepts `limit` and
-  returns `next_messages_offset`.
+  returns `next_messages_offset`. A long resource list takes at most half of a page and
+  says how many it left out, so it never displaces messages.
 
 ### Removed
 
@@ -102,7 +104,8 @@ stay available for engines up to 0.21.
 - `anda_engine`: `tools_select(query)` gives its selector model at most 40 matching
   candidates, or up to 200 when few match, with one-line descriptions instead of
   up to 1,000 with full descriptions. Calling a listed tool before selecting it now
-  says that `tools_select` is missing.
+  says that `tools_select` is missing; hidden callables and explicit-only skills get
+  the plain refusal, because `tools_select` cannot find them.
 - `anda_engine`: `search_content` groups matches by file and shows `N: text` and
   `N- context` lines, so a path is printed once.
 - `anda_engine`: file tools show the first 12 digits of a SHA-256 to the model and

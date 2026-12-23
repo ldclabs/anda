@@ -1789,13 +1789,14 @@ fn present_messages(
     total: usize,
     resources: &[Json],
 ) -> ToolPresentation {
-    let page = reader::render_messages(messages, offset, "messages_offset");
+    let listed = reader::list_resources(resources);
+    let page = reader::render_messages(messages, offset, "messages_offset", listed.len());
     let end = offset + page.shown;
     let mut text = format!(
         "[conversation {id} | {status} | {} of {total} messages]\n{}",
         page.shown, page.text
     );
-    reader::append_resources(&mut text, resources);
+    text.push_str(&listed);
     if end < total {
         text.push_str(&format!(
             "[more messages; use GetConversationDelta with messages_offset={end}]"

@@ -136,10 +136,18 @@ pub(super) struct MessagePage {
 }
 
 /// Renders `messages`, the first of which is number `start`, until the size budget is used.
+/// `reserved` bytes of it belong to what the caller adds to the page: a view over the budget
+/// loses its middle, and the messages there would be skipped by the next offset.
+///
 /// A single message is rendered in full so the caller can shorten the final view with
 /// [`shorten_for_model`].
-pub(super) fn render_messages(messages: &[Json], start: usize, offset_field: &str) -> MessagePage {
-    let budget = MAX_MEMORY_MODEL_OUTPUT_BYTES - 1024;
+pub(super) fn render_messages(
+    messages: &[Json],
+    start: usize,
+    offset_field: &str,
+    reserved: usize,
+) -> MessagePage {
+    let budget = (MAX_MEMORY_MODEL_OUTPUT_BYTES - 1024).saturating_sub(reserved);
     if let [message] = messages {
         return MessagePage {
             text: entry(message, start, message_text(message, usize::MAX)),
@@ -281,22 +289,22 @@ fn read_page(
     let mut messages = conversation.messages;
     messages.drain(..offset);
     messages.truncate(limit.unwrap_or(usize::MAX).max(1));
-    let page = render_messages(&messages, offset, "offset");
-    messages.truncate(page.shown);
-    let end = offset + page.shown;
-    let next_offset = (end < messages_count).then_some(end);
-
     let resources = if offset == 0 {
         resource_summaries(&conversation.resources, &conversation.artifacts)
     } else {
         Vec::new()
     };
+    let listed = list_resources(&resources);
+    let page = render_messages(&messages, offset, "offset", listed.len());
+    messages.truncate(page.shown);
+    let end = offset + page.shown;
+    let next_offset = (end < messages_count).then_some(end);
 
     let mut text = format!(
         "[conversation {} | {} | {} of {messages_count} messages]\n{}",
         conversation._id, conversation.status, page.shown, page.text
     );
-    append_resources(&mut text, &resources);
+    text.push_str(&listed);
     if let Some(next) = next_offset {
         text.push_str(&format!("[more messages; pass offset={next}]"));
     }
@@ -340,11 +348,25 @@ pub(super) fn resource_summaries(resources: &[Resource], artifacts: &[Resource])
     summaries
 }
 
-pub(super) fn append_resources(text: &mut String, resources: &[Json]) {
-    if !resources.is_empty() {
-        let listed: Vec<String> = resources.iter().map(Json::to_string).collect();
-        text.push_str(&format!("[resources: {}]\n", listed.join(", ")));
+/// Lists resources on one line, using at most half of a page so that messages keep the rest.
+pub(super) fn list_resources(resources: &[Json]) -> String {
+    if resources.is_empty() {
+        return String::new();
     }
+    let mut listed = String::new();
+    for (index, resource) in resources.iter().enumerate() {
+        let resource = resource.to_string();
+        if listed.len() + resource.len() > MAX_MEMORY_MODEL_OUTPUT_BYTES / 2 {
+            let left = resources.len() - index;
+            listed.push_str(&format!("{left} more not listed"));
+            break;
+        }
+        listed.push_str(&resource);
+        if index + 1 < resources.len() {
+            listed.push_str(", ");
+        }
+    }
+    format!("[resources: {listed}]\n")
 }
 
 /// Arguments for [`ConversationControlTool`].
@@ -539,6 +561,37 @@ mod tests {
         );
         for (action, message) in [("steer", None), ("stop", Some("x")), ("pause", None)] {
             assert!(convert(action, message).is_err(), "{action}");
+        }
+    }
+
+    #[test]
+    fn a_long_resource_list_never_pushes_messages_out_of_a_page() {
+        let ctx = crate::engine::EngineBuilder::new().mock_ctx().base;
+        for count in [0, 20, 400] {
+            let conversation = Conversation {
+                messages: (0..60)
+                    .map(|n| text("user", &format!("marker{n}. {}", "word ".repeat(200))))
+                    .collect(),
+                artifacts: (0..count)
+                    .map(|_id| Resource {
+                        _id,
+                        name: format!("report-{_id}.md"),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let page = read_page(&ctx, conversation, 0, None);
+            let shown = page.output.messages.len();
+            let view = page.model_output.unwrap().text;
+            assert!(view.len() <= MAX_MEMORY_MODEL_OUTPUT_BYTES, "{count}");
+            // The next page starts after `shown`, so every message before it must be here.
+            assert_eq!(page.output.next_offset, Some(shown));
+            for n in 0..shown {
+                assert!(view.contains(&format!("marker{n}.")), "{count}: {n}");
+            }
+            assert_eq!(view.contains("more not listed"), count == 400);
+            assert_eq!(page.output.resources.len(), count as usize);
         }
     }
 }

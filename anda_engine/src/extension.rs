@@ -60,7 +60,7 @@ use anda_core::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer};
-use std::future::Future;
+use std::{future::Future, ops::Range};
 
 use crate::{
     context::BaseCtx,
@@ -81,17 +81,22 @@ pub mod workspace;
 pub(crate) const MAX_INLINE_MEDIA_BYTES: usize = 5 * 1024 * 1024;
 
 /// Clip a matched line around the hit, including when it is far beyond the first screen.
-pub(crate) fn match_preview(line: &str, hit: std::ops::Range<usize>, limit: usize) -> String {
+pub(crate) fn match_preview(line: &str, hit: Range<usize>, limit: usize) -> String {
+    let Range { start, end } = match_preview_range(line, hit, limit);
+    let prefix = if start > 0 { "…" } else { "" };
+    let suffix = if end < line.len() { "…" } else { "" };
+    format!("{prefix}{}{suffix}", &line[start..end])
+}
+
+/// The part of `line` that [`match_preview`] shows.
+pub(crate) fn match_preview_range(line: &str, hit: Range<usize>, limit: usize) -> Range<usize> {
     if line.len() <= limit {
-        return line.to_owned();
+        return 0..line.len();
     }
     let width = limit - 2 * "…".len();
     let left = width.saturating_sub(hit.len()) / 2;
     let start = line.ceil_char_boundary(hit.start.saturating_sub(left).min(line.len() - width));
-    let end = line.floor_char_boundary((start + width).min(line.len()));
-    let prefix = if start > 0 { "…" } else { "" };
-    let suffix = if end < line.len() { "…" } else { "" };
-    format!("{prefix}{}{suffix}", &line[start..end])
+    start..line.floor_char_boundary((start + width).min(line.len()))
 }
 
 /// Builds a strict [`FunctionDefinition`] from a typed argument schema.

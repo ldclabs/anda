@@ -341,6 +341,65 @@ async fn explicit_policy_and_preflight_never_grant_or_install_capabilities() {
 }
 
 #[tokio::test]
+async fn a_refused_call_points_to_tools_select_only_when_it_can_find_the_skill() {
+    use crate::{
+        context::ToolsSelect,
+        model::{Model, testing::ScriptedCompleter},
+    };
+    use anda_core::{Agent, AgentOutput, CompletionRequest, ContentPart, ToolCall};
+
+    let root = Root::new();
+    root.put("listed", "listed", "body");
+    root.put("hidden", "hidden", "body");
+    root.metadata("hidden", "policy:\n  allow_implicit_invocation: false\n");
+    let manager = root.manager();
+    manager.load().await.unwrap();
+
+    let call = |name: &str| ToolCall {
+        name: name.into(),
+        args: serde_json::json!({"prompt": "go"}),
+        call_id: Some(name.into()),
+        ..Default::default()
+    };
+    let completer = ScriptedCompleter::new("skills")
+        .push_output(AgentOutput {
+            tool_calls: vec![call("SA_skill_listed"), call("SA_skill_hidden")],
+            ..Default::default()
+        })
+        .push_output(AgentOutput::default())
+        .into_arc();
+    let ctx = EngineBuilder::new()
+        .with_model(Model::with_completer(completer.clone()))
+        .mock_ctx();
+    ctx.subagents.insert(manager);
+    let mut runner = ctx
+        .completion_iter(
+            CompletionRequest {
+                prompt: "go".into(),
+                tools: vec![ToolsSelect::new().definition()],
+                ..Default::default()
+            },
+            vec![],
+        )
+        .with_allowed_callables(Some(BTreeSet::from([ToolsSelect::NAME.to_string()])));
+    runner.run_to_end().await.unwrap();
+
+    let requests = completer.requests();
+    let errors: Vec<String> = requests[1]
+        .content
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::ToolOutput { output, .. } => Some(output.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(errors[0].contains("until tools_select"), "{errors:?}");
+    // An explicit-only skill is in no listing, so selecting it would fail as well.
+    assert!(errors[1].contains("is not permitted"), "{errors:?}");
+    assert!(!errors[1].contains("tools_select"), "{errors:?}");
+}
+
+#[tokio::test]
 async fn malformed_sidecar_does_not_enable_an_explicit_only_skill() {
     let root = Root::new();
     root.put("worker", "worker", "body");

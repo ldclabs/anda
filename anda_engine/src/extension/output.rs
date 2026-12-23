@@ -2,7 +2,10 @@
 
 use crate::{
     context::{BaseCtx, CallableDispatch, READ_OUTPUT_NAME},
-    extension::{deserialize_null_default, match_preview, presented_call, tool_definition},
+    extension::{
+        deserialize_null_default, match_preview, match_preview_range, presented_call,
+        tool_definition,
+    },
     hook::DynToolHook,
 };
 use anda_core::{
@@ -41,7 +44,8 @@ pub struct ReadOutputOutput {
     pub id: String,
     /// Size of the complete output.
     pub total_bytes: usize,
-    /// The page, or one `position: text` line per match.
+    /// The page, or the matches as `position: text` lines. Matches that one preview shows
+    /// share its line, as `position, position: text`.
     pub text: String,
     /// Matches in `text`, for a search.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,12 +155,30 @@ fn search(
     let regex = regex::RegexBuilder::new(&regex::escape(query))
         .case_insensitive(true)
         .build()?;
-    let mut lines = Vec::new();
-    let mut bytes = 0;
+    let mut found = String::new();
+    // Previewed text waits for the positions of the other matches it shows.
+    let mut preview = String::new();
+    let mut shown_end = 0;
+    let mut matches = 0;
     let mut next_offset = None;
     let mut position = start;
     let width = MATCH_PREVIEW_BYTES.min(budget - 16);
     while let Some(hit) = regex.find_at(text, position) {
+        if matches >= MAX_MATCHES {
+            next_offset = Some(hit.start());
+            break;
+        }
+        if hit.end() <= shown_end {
+            let next = format!(", {}", hit.start());
+            if found.len() + next.len() + preview.len() > budget {
+                next_offset = Some(hit.start());
+                break;
+            }
+            found.push_str(&next);
+            matches += 1;
+            position = hit.end();
+            continue;
+        }
         // Bound the context scan even for a whole response on a single line.
         let left = text.floor_char_boundary(hit.start().saturating_sub(width));
         let right = text.ceil_char_boundary((hit.end() + width).min(text.len()));
@@ -166,23 +188,28 @@ fn search(
         let line_end = text[hit.end()..right]
             .find('\n')
             .map_or(right, |at| hit.end() + at);
-        let preview = match_preview(
-            &text[line_start..line_end],
-            hit.start() - line_start..hit.end() - line_start,
-            width,
-        );
-        let line = format!("{}: {}", hit.start(), preview.trim());
-        if lines.len() >= MAX_MATCHES || bytes + line.len() > budget {
-            next_offset = Some(hit.start());
-            break;
+        let line = &text[line_start..line_end];
+        let in_line = hit.start() - line_start..hit.end() - line_start;
+        let next_preview = format!(": {}", match_preview(line, in_line.clone(), width).trim());
+        let mut next = hit.start().to_string();
+        if matches > 0 {
+            next.insert(0, '\n');
+            if found.len() + preview.len() + next.len() + next_preview.len() > budget {
+                next_offset = Some(hit.start());
+                break;
+            }
         }
-        bytes += line.len() + 1;
-        lines.push(line);
+        found.push_str(&preview);
+        found.push_str(&next);
+        preview = next_preview;
+        shown_end = line_start + match_preview_range(line, in_line, width).end;
+        matches += 1;
         position = hit.end();
     }
+    found.push_str(&preview);
     Ok(ReadOutputOutput {
-        matches: Some(lines.len()),
-        text: lines.join("\n"),
+        matches: Some(matches),
+        text: found,
         next_offset,
         ..Default::default()
     })
@@ -229,12 +256,40 @@ mod tests {
 
     #[test]
     fn search_reports_adjacent_hits_and_keeps_literal_spaces() {
-        let output = search("x X x", 0, "x", MAX_PAGE_BYTES).unwrap();
-        assert_eq!(output.matches, Some(3));
-        assert!(output.text.contains("2: x X x"));
+        let output = search("x X x\nx", 0, "x", MAX_PAGE_BYTES).unwrap();
+        assert_eq!(output.matches, Some(4));
+        assert_eq!(output.text, "0, 2, 4: x X x\n6: x");
         let output = search("item 24\nitem 2 end", 0, "item 2 ", MAX_PAGE_BYTES).unwrap();
         assert_eq!(output.matches, Some(1));
         assert!(output.text.starts_with("8: item 2 end"));
+    }
+
+    #[test]
+    fn a_dense_line_is_previewed_once_and_every_page_fits() {
+        // Repeating the preview for each hit would return far more than the text itself.
+        let dense = "error ".repeat(40);
+        let output = search(&dense, 0, "error", MAX_PAGE_BYTES).unwrap();
+        assert_eq!((output.matches, output.next_offset), (Some(40), None));
+        assert!(output.text.len() < 2 * dense.len(), "{}", output.text);
+
+        // Small budgets still move forward and report each match exactly once.
+        let long = "中 error ".repeat(400);
+        for budget in [32, 100, 1000] {
+            let (mut start, mut total) = (0, 0);
+            loop {
+                let output = search(&long, start, "error", budget).unwrap();
+                assert!(output.text.len() <= budget, "{budget}: {}", output.text);
+                total += output.matches.unwrap();
+                match output.next_offset {
+                    Some(next) => {
+                        assert!(next > start, "{budget}");
+                        start = next;
+                    }
+                    None => break,
+                }
+            }
+            assert_eq!(total, 400, "{budget}");
+        }
     }
 
     #[test]
