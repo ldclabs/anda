@@ -2,13 +2,12 @@
 
 All notable changes to the Anda project will be documented in this file.
 
-## [Unreleased]
+## [anda_core 0.19.0, anda_engine 0.22.0, anda_engine_server 0.22.0, anda_cli 0.18.0] — 2026-12-23
 
-Targets `anda_core` 0.19.0, `anda_engine` 0.22.0, `anda_engine_server` 0.22.0,
-and `anda_cli` 0.18.0. This is a breaking release that removes the ICP, Web3, and
-TEE integrations and reworks the built-in tools around what a model needs to use
-them well. `anda_web3_client` is no longer developed; published versions
-stay available for engines up to 0.21.
+This is a breaking release that removes the ICP, Web3, and TEE integrations,
+reworks the built-in tools around what a model needs to use them well, and moves to
+`anda_db` 0.15 with faster conversation storage. `anda_web3_client` is no longer
+developed; published versions stay available for engines up to 0.21.
 
 ### Upgrade notes
 
@@ -57,8 +56,15 @@ stay available for engines up to 0.21.
   `Model::prune_stale_tool_outputs` take one more argument, `retain`, which stores
   a folded text and returns its ID for the placeholder. Callers without a store pass
   `&mut |_| None`, and an adapter may ignore it.
-- **Persisted data is unchanged.** `Principal` is the same type, now imported from
-  `ic_principal`, and `Resource::hash` is still SHA3-256.
+- **Hosts must flush the database periodically.** `anda_engine::memory` no longer
+  flushes after each write, and neither does a commit of `anda_cognitive_nexus`
+  0.17. Every write is still durable when its call returns, but a host that never
+  flushes opens its database more and more slowly. Spawn `AndaDB::auto_flush`, and
+  cancel it on shutdown, which also closes the database.
+- **Back up stores first.** `anda_db` 0.15 and `anda_cognitive_nexus` 0.17 read every
+  older store, but write formats that older releases cannot read.
+- **The engine's own types persist as before.** `Principal` is the same type, now
+  imported from `ic_principal`, and `Resource::hash` is still SHA3-256.
 
 ### Added
 
@@ -94,6 +100,9 @@ stay available for engines up to 0.21.
 
 ### Changed
 
+- The workspace requires `anda_db`, `anda_db_schema` and `anda_db_tfs` 0.15,
+  `anda_cognitive_nexus` 0.17, `rmcp` 3.17, `serde-saphyr` 3 and `ic_auth_types`
+  0.11.1 without its default features.
 - `anda_core` defines `UpdateVersion` itself, with the same fields, and exports
   `check_http_url`.
 - `anda_engine` defines `AgentInfo`, `AgentProtocol`, and `AgentProvider`, with the
@@ -114,6 +123,10 @@ stay available for engines up to 0.21.
   `task_id` to the model.
 - `anda_engine`: `fetch_web_resources` cuts later pages from the response the first page
   came from, kept for ten minutes per caller (64 MiB in all). `offset: 0` always fetches.
+- `anda_engine`: `Conversations` and `MemoryManagement` leave flushing to the host, so
+  a write stores one or two objects instead of five to nine. With 20 ms per storage
+  request and 1,000 conversations, adding a conversation takes 23 ms instead of 90,
+  updating one 24 ms instead of 136, and adding a resource 24 ms instead of 91.
 - `anda_engine`: tool descriptions state when to use shell and when file tools, that
   every shell call starts a new shell, and how to continue a shortened result.
 

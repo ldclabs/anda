@@ -403,10 +403,26 @@ subagents are not cancelled by removing their catalog entries; hosts own session
 
 The `memory` module stores conversations, resources, artifacts, usage, steering messages, and follow-up messages. It uses AndaDB collections and exposes KIP-backed tools for persistent agent memory through the Cognitive Nexus.
 
-The public memory API uses `anda_kip` and `anda_cognitive_nexus` 0.16. Update
-both dependencies alongside `anda_engine` 0.22 when passing their Rust types
-to or from the engine. Nexus upgrades existing stores on first open. Use Nexus
-0.16 or later to reopen them.
+The host opens the database and must also flush it periodically and close it on
+shutdown. Every write is durable when its call returns, so neither the memory API
+nor a Nexus commit flushes; without a periodic flush the next open has to read
+again everything written since the last one, and keeps getting slower:
+
+```rust
+let stop = CancellationToken::new();
+let flusher = tokio::spawn({
+    let (db, stop) = (db.clone(), stop.clone());
+    async move { db.auto_flush(stop, Duration::from_secs(30)).await }
+});
+// On shutdown, once the engine has stopped writing. This also closes the database.
+stop.cancel();
+flusher.await?;
+```
+
+The public memory API uses `anda_db` 0.15, `anda_kip` 0.16 and
+`anda_cognitive_nexus` 0.17. Update them alongside `anda_engine` 0.22 when passing
+their Rust types to or from the engine. Existing stores are upgraded as they are
+opened and written; older releases cannot read them afterwards, so back up first.
 
 Give models the narrow tools: `list_previous_conversations`, `search_conversations`,
 `read_conversation`, `get_resource_content` and, when they may change a conversation,

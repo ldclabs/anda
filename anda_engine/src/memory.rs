@@ -750,6 +750,12 @@ impl fmt::Display for ConversationStatus {
 }
 
 /// Storage wrapper for the conversations collection.
+///
+/// A write is durable when its call returns, and a crash does not lose it.
+/// Nothing here flushes: a flush only shortens the next open, and one per write
+/// costs several times the write. The host that opened the database flushes all
+/// of it periodically, for example with [`AndaDB::auto_flush`], and closes it on
+/// shutdown.
 #[derive(Debug, Clone)]
 pub struct Conversations {
     /// Underlying AndaDB collection.
@@ -801,24 +807,21 @@ impl Conversations {
         Ok(Self { conversations })
     }
 
-    /// Adds a conversation and flushes the collection.
+    /// Adds a conversation and returns its ID.
     pub async fn add_conversation(
         &self,
         conversation: ConversationRef<'_>,
     ) -> Result<u64, DBError> {
-        let id = self.conversations.add_from(&conversation).await?;
-        self.conversations.flush(unix_ms()).await?;
-        Ok(id)
+        self.conversations.add_from(&conversation).await
     }
 
-    /// Updates selected conversation fields and flushes the collection.
+    /// Updates selected conversation fields.
     pub async fn update_conversation(
         &self,
         id: u64,
         fields: BTreeMap<String, Fv>,
     ) -> Result<(), DBError> {
         self.conversations.update(id, fields).await?;
-        self.conversations.flush(unix_ms()).await?;
         Ok(())
     }
 
@@ -829,9 +832,7 @@ impl Conversations {
 
     /// Deletes a conversation by ID and returns whether it existed.
     pub async fn delete_conversation(&self, id: u64) -> Result<bool, DBError> {
-        let doc = self.conversations.remove(id).await?;
-        self.conversations.flush(unix_ms()).await?;
-        Ok(doc.is_some())
+        Ok(self.conversations.remove(id).await?.is_some())
     }
 
     /// Retrieves the user's conversations matching `ids`.
@@ -961,7 +962,6 @@ impl Conversations {
             }
         }
 
-        self.conversations.flush(unix_ms()).await?;
         Ok(count)
     }
 }
@@ -1068,6 +1068,9 @@ pub struct MemoryManagement {
 #[allow(clippy::result_large_err)]
 impl MemoryManagement {
     /// Opens or creates all memory collections and connects them to a nexus.
+    ///
+    /// The host keeps ownership of `db`: it flushes periodically and closes on
+    /// shutdown, as described on [`Conversations`].
     pub async fn connect(db: Arc<AndaDB>, nexus: Arc<CognitiveNexus>) -> Result<Self, BoxError> {
         let conversations = Conversations::connect(db.clone(), "conversations".to_string())
             .await?
@@ -1400,11 +1403,9 @@ impl MemoryManagement {
         .map(first_row)
     }
 
-    /// Adds one resource reference and flushes the resource collection.
+    /// Adds one resource and returns its ID.
     pub async fn add_resource(&self, resource: ResourceRef<'_>) -> Result<u64, DBError> {
-        let id = self.resources.add_from(&resource).await?;
-        self.resources.flush(unix_ms()).await?;
-        Ok(id)
+        self.resources.add_from(&resource).await
     }
 
     /// Adds resources when needed and returns resource references without blobs.
@@ -1413,7 +1414,6 @@ impl MemoryManagement {
         resources: &[Resource],
     ) -> Result<Vec<Resource>, BoxError> {
         let mut rs: Vec<Resource> = Vec::with_capacity(resources.len());
-        let mut count = 0;
         for r in resources.iter() {
             let rf: ResourceRef = r.into();
             let id = if r._id > 0 {
@@ -1425,10 +1425,7 @@ impl MemoryManagement {
                 r._id
             } else {
                 match self.resources.add_from(&rf).await {
-                    Ok(id) => {
-                        count += 1;
-                        id
-                    }
+                    Ok(id) => id,
                     Err(DBError::AlreadyExists { _id, .. }) => _id,
                     Err(err) => Err(err)?,
                 }
@@ -1448,10 +1445,6 @@ impl MemoryManagement {
                 hash: r.hash,
                 metadata: r.metadata.clone(),
             })
-        }
-
-        if count > 0 {
-            self.resources.flush(unix_ms()).await?;
         }
 
         Ok(rs)
@@ -3120,6 +3113,63 @@ mod tests {
             let parsed: MemoryToolArgs = serde_json::from_value(value).unwrap();
             assert_eq!(parsed, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn conversation_writes_survive_a_crash_without_a_flush() {
+        let store = Arc::new(InMemory::new());
+        let user = principal(2);
+        let (kept, removed) = {
+            let db = AndaDB::connect(store.clone(), DBConfig::default()).await;
+            let db = Arc::new(db.unwrap());
+            let conversations = Conversations::connect(db, "crash_test".to_string())
+                .await
+                .unwrap();
+            let puts = || conversations.conversations.storage_stats().total_put_count;
+
+            // The first add also reserves a block of document IDs.
+            let first = conversation(user, "alpha topic", 1);
+            let kept = conversations
+                .add_conversation(ConversationRef::from(&first))
+                .await
+                .unwrap();
+
+            let before = puts();
+            let second = conversation(user, "gamma topic", 1);
+            let removed = conversations
+                .add_conversation(ConversationRef::from(&second))
+                .await
+                .unwrap();
+            assert_eq!(puts(), before + 1, "an add writes only its document");
+
+            let changes = conversation(user, "beta topic", 1).to_changes().unwrap();
+            conversations
+                .update_conversation(kept, changes)
+                .await
+                .unwrap();
+            assert!(conversations.delete_conversation(removed).await.unwrap());
+            (kept, removed)
+            // Dropped without a flush or a close, like a process that crashed.
+        };
+
+        let db = AndaDB::connect(store, DBConfig::default()).await.unwrap();
+        let conversations = Conversations::connect(Arc::new(db), "crash_test".to_string())
+            .await
+            .unwrap();
+        for (query, expected) in [("alpha", vec![]), ("beta", vec![kept]), ("gamma", vec![])] {
+            let found = conversations
+                .search_conversations(&user, query.to_string(), None)
+                .await
+                .unwrap();
+            let ids: Vec<u64> = found.iter().map(|item| item._id).collect();
+            assert_eq!(ids, expected, "{query}");
+        }
+        assert!(conversations.get_conversation(removed).await.is_err());
+        let (listed, _) = conversations
+            .list_conversations_by_user(&user, None, None)
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
     }
 
     #[tokio::test]

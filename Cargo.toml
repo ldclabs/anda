@@ -34,10 +34,10 @@ axum = { version = "0.8", features = [
   "query",
 ], default-features = true }
 async-trait = "0.1"
-anda_db = { version = "0.14", features = ["full"] }
-anda_db_tfs = { version = "0.14", features = ["full"] }
-anda_cognitive_nexus = "0.16"
-anda_db_schema = "0.14"
+anda_db = { version = "0.15", features = ["full"] }
+anda_db_tfs = { version = "0.15", features = ["full"] }
+anda_cognitive_nexus = "0.17"
+anda_db_schema = "0.15"
 anda_kip = "0.16"
 arc-swap = "1.9"
 bytes = "1"
@@ -53,7 +53,7 @@ mime = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1" }
 serde_bytes = "0.11"
-ic_auth_types = "0.11"
+ic_auth_types = { version = "0.11.1", default-features = false }
 ic_principal = "0.1"
 infer2 = "0.21"
 jiff = { version = "1", default-features = false, features = ["std"] }
@@ -75,7 +75,7 @@ reqwest = { version = "0.13", features = [
 sse-stream = "0.3"
 # rmcp 3.12 exposes 0.2 event types in BoxedSseResponse.
 rmcp-sse-stream = { package = "sse-stream", version = "0.2" }
-rmcp = { version = "3.16", default-features = false, features = [
+rmcp = { version = "3.17", default-features = false, features = [
   "client",
   "reqwest",
   "auth",
@@ -96,7 +96,7 @@ tower-http = { version = "0.7", features = ["compression-gzip"] }
 glob = "0.3"
 regex = "1"
 strsim = "0.11"
-serde-saphyr = "2"
+serde-saphyr = "3"
 unicode-segmentation = "1"
 libc = "0.2"
 sha2 = "0.11"
