@@ -213,7 +213,7 @@ impl CallableDispatch {
             && self.policy_permits(base, name)
     }
 
-    fn policy_permits(&self, base: &BaseCtx, name: &str) -> bool {
+    pub(super) fn policy_permits(&self, base: &BaseCtx, name: &str) -> bool {
         if self.cancellation.is_cancelled() || !self.ctx.base.shares_request(base) {
             return false;
         }

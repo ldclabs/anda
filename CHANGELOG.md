@@ -2,12 +2,13 @@
 
 All notable changes to the Anda project will be documented in this file.
 
-## [Unreleased]
+## [anda_engine 0.22.1] — 2026-12-24
 
 ### Changed
 
-- A handoff carries the schemas of the tools the model called through `tools_call`, so
-  it can keep calling them without selecting each one again. The replacement runner sends
+- A handoff carries the schemas of the executable tools the model called through
+  `tools_call` (matching exact called names while `tools_call` remains available), so it
+  can keep calling them without selecting each one again. The replacement runner sends
   them after the summary, up to 16 KiB, and keeps them out of `chat_history` and out of
   the declared tools, whose cached prefix stays valid.
 

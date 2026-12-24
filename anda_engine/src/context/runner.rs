@@ -1588,11 +1588,8 @@ impl CompletionRunner {
     /// A handoff drops the discovery output that showed them, and the model would have to select
     /// each tool again. Declaring them instead would invalidate the cached tools and instructions.
     async fn proxied_tool_context(&self) -> Option<Message> {
-        if self
-            .discovered
-            .effective_merge(self.native_tool_additions())
-        {
-            // The replacement runner declares every discovered tool.
+        let dispatch = self.dispatch();
+        if !dispatch.should_hint_proxy(&self.ctx.base) {
             return None;
         }
         let mut names: Vec<String> = Vec::new();
@@ -1601,29 +1598,35 @@ impl CompletionRunner {
                 continue;
             };
             let name = target.name.to_ascii_lowercase();
-            let offered = |tool: &FunctionDefinition| tool.name.eq_ignore_ascii_case(&name);
             if !names.contains(&name)
-                && !self.req.tools.iter().any(offered)
-                && self.is_callable_allowed(&name)
+                && dispatch.proxy_target(&self.ctx.base, &name)
+                && dispatch.policy_permits(&self.ctx.base, &name)
             {
                 names.push(name);
             }
         }
-        let mut definitions = AgentContext::definitions(&self.ctx, Some(&names)).await;
-        definitions.sort_by_key(|definition| {
-            names
-                .iter()
-                .position(|name| definition.name.eq_ignore_ascii_case(name))
-        });
+        if names.is_empty() {
+            return None;
+        }
+        let mut by_name: HashMap<String, FunctionDefinition> =
+            AgentContext::definitions(&self.ctx, Some(&names))
+                .await
+                .into_iter()
+                .map(|definition| (definition.name.to_ascii_lowercase(), definition))
+                .collect();
         let mut remaining = MAX_PROXIED_TOOL_CONTEXT_BYTES;
-        definitions.retain(|definition| {
-            let bytes = serde_json::to_vec(definition).map_or(usize::MAX, |bytes| bytes.len());
-            let fits = bytes <= remaining;
-            if fits {
-                remaining -= bytes;
-            }
-            fits
-        });
+        let definitions: Vec<FunctionDefinition> = names
+            .iter()
+            .filter_map(|name| by_name.remove(name))
+            .filter(|definition| {
+                let bytes = serde_json::to_vec(definition).map_or(usize::MAX, |bytes| bytes.len());
+                let fits = bytes <= remaining;
+                if fits {
+                    remaining -= bytes;
+                }
+                fits
+            })
+            .collect();
         if definitions.is_empty() {
             return None;
         }
@@ -5135,6 +5138,114 @@ mod tests {
         while runner.next().await.unwrap().is_some() {}
         let requests = completer.requests();
         assert_eq!(texts(&requests[5].chat_history), ["second summary"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn proxied_handoff_context_respects_proxy_offer_execution_policy_and_exact_names() {
+        struct DenyBlockedCatalog;
+
+        impl crate::context::RequestCatalog for DenyBlockedCatalog {
+            fn provider(
+                &self,
+                _ctx: &crate::context::BaseCtx,
+            ) -> Option<Arc<dyn anda_core::ToolProvider<crate::context::BaseCtx>>> {
+                None
+            }
+
+            fn visible(&self, _ctx: &crate::context::BaseCtx, _name: &str) -> bool {
+                true
+            }
+
+            fn executable(&self, _ctx: &crate::context::BaseCtx, name: &str) -> bool {
+                name != "blocked"
+            }
+        }
+
+        let call = |name: &str, args: Json| ToolCall {
+            name: name.to_string(),
+            args,
+            call_id: Some(format!("call_{name}")),
+            ..Default::default()
+        };
+        let say = |content: &str| AgentOutput {
+            content: content.to_string(),
+            ..Default::default()
+        };
+        let completer = ScriptedCompleter::new("proxied_guard")
+            .push_output(AgentOutput {
+                tool_calls: vec![
+                    call("tools_call", json!({"name": "worker", "arguments": {}})),
+                    call("tools_call", json!({"name": "blocked", "arguments": {}})),
+                ],
+                ..Default::default()
+            })
+            .push_output(say("done"))
+            .push_output(say("summary without proxy"))
+            .into_arc();
+
+        let ctx = EngineBuilder::new()
+            .with_model(Model::with_completer(completer.clone()))
+            .register_tool(Arc::new(EffectTool {
+                name: "worker",
+                effect: anda_core::ToolEffect::ReadOnly,
+                log: Arc::default(),
+            }))
+            .unwrap()
+            .register_tool(Arc::new(EffectTool {
+                name: "blocked",
+                effect: anda_core::ToolEffect::ReadOnly,
+                log: Arc::default(),
+            }))
+            .unwrap()
+            .mock_ctx();
+        // Register a subagent sharing the unprefixed name `worker` (exposed as `SA_worker`).
+        ctx.clone()
+            .agent_run(anda_core::AgentInput {
+                name: "subagents_manager".to_string(),
+                prompt: json!({
+                    "name": "worker",
+                    "description": "Subagent worker",
+                    "instructions": "Reply briefly.",
+                    "tools": []
+                })
+                .to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        ctx.base
+            .set_state(crate::context::RequestToolCatalog(Arc::new(
+                DenyBlockedCatalog,
+            )));
+
+        let tools = ctx.definitions(Some(&["tools_call".to_string()])).await;
+        let mut runner = ctx
+            .completion_iter(
+                CompletionRequest {
+                    prompt: "go".to_string(),
+                    tools,
+                    ..Default::default()
+                },
+                Vec::new(),
+            )
+            .unbound();
+        while runner.next().await.unwrap().is_some() {}
+
+        // Carrying schemas keeps only exact called executable names, never `SA_worker` or `blocked`.
+        let carried = runner
+            .proxied_tool_context()
+            .await
+            .and_then(|msg| msg.text())
+            .expect("worker schema should be carried");
+        assert!(carried.contains("\"name\":\"worker\""), "{carried}");
+        assert!(!carried.contains("SA_worker"), "{carried}");
+        assert!(!carried.contains("blocked"), "{carried}");
+
+        // Removing `tools_call` stops the handoff from promising proxy invocation.
+        runner.set_tools(Vec::new());
+        assert!(runner.proxied_tool_context().await.is_none());
+        let (next, _) = runner.handoff(None).await.unwrap();
+        assert_eq!(next.req.chat_history.len(), 1);
     }
 
     fn image_request(bytes: &[u8]) -> CompletionRequest {
