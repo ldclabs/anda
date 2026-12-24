@@ -511,7 +511,7 @@ pub(super) fn append_proxy_nudge_note(output: &mut Json, repeated: &[String]) {
         obj.insert(
             "note".to_string(),
             json!(format!(
-                "Schema(s) for [{}] were already returned. Do not call {TOOLS_SELECT_NAME} again; invoke them via {TOOLS_CALL_NAME}(name=\"...\", arguments={{...}}).",
+                "This result has the schemas of [{}] again. Call them next with {TOOLS_CALL_NAME}(name=\"...\", arguments={{...}}); selecting them once more returns the same.",
                 repeated.join(", ")
             )),
         );

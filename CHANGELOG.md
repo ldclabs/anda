@@ -2,6 +2,22 @@
 
 All notable changes to the Anda project will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+
+- A handoff carries the schemas of the tools the model called through `tools_call`, so
+  it can keep calling them without selecting each one again. The replacement runner sends
+  them after the summary, up to 16 KiB, and keeps them out of `chat_history` and out of
+  the declared tools, whose cached prefix stays valid.
+
+### Fixed
+
+- Selecting a tool again through `tools_select` no longer answers "do not call
+  `tools_select` again", which contradicted the hint that sends the model there when the
+  arguments of a tool with a large schema are wrong. The note now says to call the tool
+  with the schema in the result.
+
 ## [anda_core 0.19.0, anda_engine 0.22.0, anda_engine_server 0.22.0, anda_cli 0.18.0] — 2026-12-23
 
 This is a breaking release that removes the ICP, Web3, and TEE integrations,

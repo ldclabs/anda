@@ -10,9 +10,9 @@
 //! [`AgentCtx::completion_stream`](super::AgentCtx::completion_stream).
 
 use anda_core::{
-    AgentOutput, BoxError, BoxPinFut, CompletionRequest, ContentPart, FunctionDefinition, Json,
-    Message, ModelEffort, Resource, StateFeatures, ToolCall, ToolEffect, ToolOutput, ToolStats,
-    Usage,
+    AgentContext, AgentOutput, BoxError, BoxPinFut, CompletionRequest, ContentPart,
+    FunctionDefinition, Json, Message, ModelEffort, Resource, StateFeatures, ToolCall, ToolEffect,
+    ToolOutput, ToolStats, Usage,
 };
 use futures_util::Stream;
 use serde_json::json;
@@ -31,7 +31,7 @@ use super::compaction::{
 };
 use super::dispatch::{RequestToolCatalog, callable_allowed};
 use super::outputs::RetainedOutputs;
-use super::tool::{DiscoveredTools, observes_discovery};
+use super::tool::{DiscoveredTools, TOOLS_CALL_NAME, ToolsCallArgs, observes_discovery};
 use crate::context::{AgentCtx, CallableDispatch};
 use crate::{extension::note::NoteTool, model::Model, rfc3339_datetime, unix_ms};
 
@@ -40,6 +40,9 @@ use crate::{extension::note::NoteTool, model::Model, rfc3339_datetime, unix_ms};
 /// Built-in tools generally enforce tighter budgets themselves; this acts as a backstop for
 /// arbitrary custom tools and external providers. Full outputs remain intact in `ToolCall.result`.
 pub const DEFAULT_MAX_TOOL_OUTPUT_BYTES: usize = 128 * 1024;
+
+/// Upper bound on the tool schemas a handoff carries over.
+const MAX_PROXIED_TOOL_CONTEXT_BYTES: usize = 16 * 1024;
 
 /// Configuration for micro-compacting oversized, stale tool outputs in accumulated model history
 /// before a full context handoff is required.
@@ -115,6 +118,9 @@ pub struct CompletionRunner {
     /// Note index sent with this runner's requests. Request-only context: replayed after a
     /// model switch but kept out of `chat_history`, since each runner loads a fresh one.
     note_context: Option<Message>,
+    /// Schemas of the tools the model called through [`TOOLS_CALL_NAME`] before a handoff,
+    /// see [`Self::proxied_tool_context`]. Like the note index, only requests carry it.
+    proxied_tools: Option<Message>,
     pending_tool_calls: Vec<ToolCall>,
     pending_tool_call_raw_history_start: Option<usize>,
     tools_usage: HashMap<String, Usage>,
@@ -173,6 +179,7 @@ impl CompletionRunner {
             implicit_context: None,
             note_context_loaded: false,
             note_context: None,
+            proxied_tools: None,
             pending_tool_calls: Vec::new(),
             pending_tool_call_raw_history_start: None,
             tools_usage: HashMap::new(),
@@ -1168,6 +1175,7 @@ impl CompletionRunner {
             self.req.role = None;
             self.req.content.clear();
         }
+        let proxied_tools = self.proxied_tool_context().await;
         let output = self.final_output(output);
 
         // The summary seeds the next conversation as its first message. It lives in `chat_history`
@@ -1201,6 +1209,8 @@ impl CompletionRunner {
             .clone()
             .completion_iter(req, Vec::new())
             .reserve_chat_history(restored_history);
+        runner.req.chat_history.extend(proxied_tools.clone());
+        runner.proxied_tools = proxied_tools;
         runner.set_unbound(self.unbound);
         runner.transient_inline_data = self.transient_inline_data;
         runner.max_tool_output_bytes = self.max_tool_output_bytes;
@@ -1501,11 +1511,11 @@ impl CompletionRunner {
     /// state (thinking signatures and the like) — the very thing `raw_history` exists to preserve —
     /// but a resumed conversation already replays without it, and adapters must tolerate that.
     ///
-    /// The replay is [`Self::history_prefix`], the runner's note index, then
+    /// The replay is [`Self::history_prefix`], the runner's note index and proxied tools, then
     /// [`Self::chat_history`]: the runner only accumulates the messages it generates, so the
     /// conversation the caller seeded the request with lives nowhere else once the first turn has
     /// cleared `req.chat_history` — it survives only inside the raw history that is being dropped
-    /// here. Apart from the note index, `self.req.chat_history` is always a subset of
+    /// here. Apart from those two, `self.req.chat_history` is always a subset of
     /// `self.chat_history` at this point (the other writer,
     /// [`Self::commit_tool_outputs_to_history`], appends to both), so overwriting it neither
     /// duplicates nor drops a message.
@@ -1530,12 +1540,13 @@ impl CompletionRunner {
     }
 
     /// The conversation so far as provider-neutral messages: [`Self::history_prefix`], the
-    /// note index, then the messages this runner generated. Used in place of `raw_history`
-    /// when the provider-native copy cannot be replayed.
+    /// proxied tools and note index, then the messages this runner generated. Used in place of
+    /// `raw_history` when the provider-native copy cannot be replayed.
     fn neutral_history(&self) -> Vec<Message> {
         let generated = self.generated_history();
-        let mut history = Vec::with_capacity(self.history_prefix.len() + generated.len() + 1);
+        let mut history = Vec::with_capacity(self.history_prefix.len() + generated.len() + 2);
         history.extend_from_slice(&self.history_prefix);
+        history.extend(self.proxied_tools.clone());
         if let Some(note) = &self.note_context
             && self.catalog_permits_note_context()
         {
@@ -1570,6 +1581,64 @@ impl CompletionRunner {
         }
         self.chat_history.push(msg);
         self.req.role = None;
+    }
+
+    /// The schemas of the tools the model called through [`TOOLS_CALL_NAME`], latest first.
+    ///
+    /// A handoff drops the discovery output that showed them, and the model would have to select
+    /// each tool again. Declaring them instead would invalidate the cached tools and instructions.
+    async fn proxied_tool_context(&self) -> Option<Message> {
+        if self
+            .discovered
+            .effective_merge(self.native_tool_additions())
+        {
+            // The replacement runner declares every discovered tool.
+            return None;
+        }
+        let mut names: Vec<String> = Vec::new();
+        for call in self.tool_calls.iter().rev() {
+            let Some(target) = ToolsCallArgs::from_tool_call(call) else {
+                continue;
+            };
+            let name = target.name.to_ascii_lowercase();
+            let offered = |tool: &FunctionDefinition| tool.name.eq_ignore_ascii_case(&name);
+            if !names.contains(&name)
+                && !self.req.tools.iter().any(offered)
+                && self.is_callable_allowed(&name)
+            {
+                names.push(name);
+            }
+        }
+        let mut definitions = AgentContext::definitions(&self.ctx, Some(&names)).await;
+        definitions.sort_by_key(|definition| {
+            names
+                .iter()
+                .position(|name| definition.name.eq_ignore_ascii_case(name))
+        });
+        let mut remaining = MAX_PROXIED_TOOL_CONTEXT_BYTES;
+        definitions.retain(|definition| {
+            let bytes = serde_json::to_vec(definition).map_or(usize::MAX, |bytes| bytes.len());
+            let fits = bytes <= remaining;
+            if fits {
+                remaining -= bytes;
+            }
+            fits
+        });
+        if definitions.is_empty() {
+            return None;
+        }
+        Some(Message {
+            role: "assistant".into(),
+            content: vec![
+                format!(
+                    "Tools I called through {TOOLS_CALL_NAME} before this summary. I can keep calling them that way without selecting them again:\n{}",
+                    serde_json::to_string(&definitions).ok()?
+                )
+                .into(),
+            ],
+            timestamp: Some(unix_ms()),
+            ..Default::default()
+        })
     }
 
     fn catalog_permits_note_context(&self) -> bool {
@@ -4983,6 +5052,89 @@ mod tests {
         assert_eq!(output.tools_stats["read_a"].calls, 2);
         // A proxied call is counted for the tool it ran.
         assert_eq!(output.tools_stats["write_b"].calls, 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_handoff_carries_the_schemas_of_proxied_tools_outside_the_history() {
+        let call = |name: &str, args: Json| ToolCall {
+            name: name.to_string(),
+            args,
+            call_id: Some(format!("call_{name}")),
+            ..Default::default()
+        };
+        let say = |content: &str| AgentOutput {
+            content: content.to_string(),
+            ..Default::default()
+        };
+        let completer = ScriptedCompleter::new("proxied")
+            .push_output(AgentOutput {
+                tool_calls: vec![
+                    call("tools_call", json!({"name": "Write_B", "arguments": {}})),
+                    call("read_a", json!({})),
+                    call("tools_call", json!({"name": "missing", "arguments": {}})),
+                ],
+                ..Default::default()
+            })
+            .push_output(say("used both"))
+            .push_output(say("first summary"))
+            .push_output(say("resumed"))
+            .push_output(say("second summary"))
+            .push_output(say("resumed again"))
+            .into_arc();
+        let mut builder = EngineBuilder::new().with_model(Model::with_completer(completer.clone()));
+        for name in ["read_a", "write_b"] {
+            builder = builder
+                .register_tool(Arc::new(EffectTool {
+                    name,
+                    effect: anda_core::ToolEffect::ReadOnly,
+                    log: Arc::default(),
+                }))
+                .unwrap();
+        }
+        let ctx = builder.mock_ctx();
+        let tools = ctx
+            .definitions(Some(&["tools_call".to_string(), "read_a".to_string()]))
+            .await;
+        let mut runner = ctx
+            .completion_iter(
+                CompletionRequest {
+                    prompt: "go".to_string(),
+                    tools,
+                    ..Default::default()
+                },
+                Vec::new(),
+            )
+            .unbound();
+        while runner.next().await.unwrap().is_some() {}
+
+        let (mut runner, _) = runner.handoff(None).await.unwrap();
+        runner.follow_up("continue".to_string());
+        while runner.next().await.unwrap().is_some() {}
+        let texts = |messages: &[Message]| -> Vec<String> {
+            messages.iter().filter_map(Message::text).collect()
+        };
+        let sent = texts(&completer.requests()[3].chat_history);
+        assert_eq!(sent[0], "first summary");
+        assert!(sent[1].contains("\"name\":\"write_b\""), "{sent:?}");
+        assert!(sent[1].contains("\"parameters\""), "{sent:?}");
+        // `read_a` is declared, and nothing is known about `missing`.
+        assert!(!sent[1].contains("read_a") && !sent[1].contains("missing"));
+        // Hosts store and show the history, which has no schemas. A model switch replays them.
+        let shown = texts(runner.chat_history());
+        assert!(
+            !shown.iter().any(|text| text.contains("write_b")),
+            "{shown:?}"
+        );
+        let replayed = texts(&runner.neutral_history());
+        assert_eq!(replayed[..2], sent[..2]);
+        assert_eq!(replayed[2..], shown[1..]);
+
+        // Only tools used since the last handoff are carried on.
+        let (mut runner, _) = runner.handoff(None).await.unwrap();
+        runner.follow_up("continue".to_string());
+        while runner.next().await.unwrap().is_some() {}
+        let requests = completer.requests();
+        assert_eq!(texts(&requests[5].chat_history), ["second summary"]);
     }
 
     fn image_request(bytes: &[u8]) -> CompletionRequest {
