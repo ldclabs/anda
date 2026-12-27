@@ -586,6 +586,17 @@ pub trait CompletionFeaturesDyn: Send + Sync + 'static {
         raw::prune_inline_media(raw_history);
     }
 
+    /// Counts non-assistant inline media payloads in `raw_history`.
+    fn count_inline_media(&self, raw_history: &[Json]) -> usize {
+        raw::count_inline_media(raw_history)
+    }
+
+    /// Replaces up to `max_evict` oldest non-assistant inline media payloads in `raw_history`
+    /// with provider-valid text notes. Returns how many items were replaced.
+    fn prune_oldest_inline_media(&self, raw_history: &mut Vec<Json>, max_evict: usize) -> usize {
+        raw::prune_oldest_inline_media(raw_history, max_evict)
+    }
+
     /// Folds stale, oversized tool outputs in `raw_history` into compact placeholders while
     /// preserving the `keep_recent` most recent tool outputs verbatim. Returns how many outputs
     /// were folded.
@@ -748,6 +759,26 @@ impl Model {
     /// See [`CompletionFeaturesDyn::prune_inline_media`].
     pub fn prune_inline_media(&self, raw_history: &mut Vec<Json>) {
         self.completer.prune_inline_media(raw_history);
+    }
+
+    /// Counts non-assistant inline media payloads in `raw_history`.
+    ///
+    /// See [`CompletionFeaturesDyn::count_inline_media`].
+    pub fn count_inline_media(&self, raw_history: &[Json]) -> usize {
+        self.completer.count_inline_media(raw_history)
+    }
+
+    /// Replaces up to `max_evict` oldest non-assistant inline media payloads in `raw_history`
+    /// with provider-valid text notes.
+    ///
+    /// See [`CompletionFeaturesDyn::prune_oldest_inline_media`].
+    pub fn prune_oldest_inline_media(
+        &self,
+        raw_history: &mut Vec<Json>,
+        max_evict: usize,
+    ) -> usize {
+        self.completer
+            .prune_oldest_inline_media(raw_history, max_evict)
     }
 
     /// Folds stale, oversized tool outputs in `raw_history` into compact placeholders while

@@ -60,6 +60,182 @@ pub(crate) fn prune_inline_media(raw_history: &mut [Json]) {
     }
 }
 
+/// Counts non-assistant inline media payloads in provider raw history using the
+/// same matching rules as [`prune_inline_media`].
+pub(crate) fn count_inline_media(raw_history: &[Json]) -> usize {
+    let mut count = 0usize;
+    for item in raw_history {
+        if !matches!(
+            item.get("role").and_then(Json::as_str),
+            Some("assistant" | "model")
+        ) {
+            count_inline_media_value(item, false, &mut count);
+        }
+    }
+    count
+}
+
+/// Replaces up to `max_evict` oldest non-assistant inline media payloads in
+/// provider raw history with provider-valid text notes. Returns how many items
+/// were replaced.
+pub(crate) fn prune_oldest_inline_media(raw_history: &mut [Json], max_evict: usize) -> usize {
+    if max_evict == 0 {
+        return 0;
+    }
+    let mut remaining = max_evict;
+    for item in raw_history {
+        if remaining == 0 {
+            break;
+        }
+        if !matches!(
+            item.get("role").and_then(Json::as_str),
+            Some("assistant" | "model")
+        ) {
+            replace_inline_media_limited(item, false, &mut remaining);
+        }
+    }
+    max_evict - remaining
+}
+
+fn count_inline_media_value(value: &Json, responses: bool, count: &mut usize) {
+    match value {
+        Json::Array(items) => {
+            let responses = responses || items.iter().any(is_responses_content_item);
+            for item in items {
+                if inline_media_note(item, responses).is_some() {
+                    *count += 1;
+                } else {
+                    count_inline_media_value(item, responses, count);
+                }
+            }
+        }
+        Json::Object(map) => {
+            let responses = responses
+                || matches!(
+                    map.get("type").and_then(Json::as_str),
+                    Some("message" | "function_call_output")
+                );
+            for (key, value) in map {
+                if matches!(key.as_str(), "functionResponse" | "function_response") {
+                    count_function_response_media(value, count);
+                    // Traverse non-`parts` fields only, avoiding double-counting `parts`.
+                    if let Some(obj) = value.as_object() {
+                        for (k, v) in obj {
+                            if k != "parts" {
+                                count_inline_media_value(v, responses, count);
+                            }
+                        }
+                    }
+                } else {
+                    count_inline_media_value(value, responses, count);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn count_function_response_media(response: &Json, count: &mut usize) {
+    let Some(parts) = response.get("parts").and_then(Json::as_array) else {
+        return;
+    };
+    for part in parts {
+        if inline_media_note(part, false).is_some() {
+            *count += 1;
+        }
+    }
+}
+
+fn replace_inline_media_limited(value: &mut Json, responses: bool, remaining: &mut usize) {
+    if *remaining == 0 {
+        return;
+    }
+    match value {
+        Json::Array(items) => {
+            let responses = responses || items.iter().any(is_responses_content_item);
+            for item in items {
+                if *remaining == 0 {
+                    break;
+                }
+                match inline_media_note(item, responses) {
+                    Some(note) => {
+                        *item = note;
+                        *remaining -= 1;
+                    }
+                    None => replace_inline_media_limited(item, responses, remaining),
+                }
+            }
+        }
+        Json::Object(map) => {
+            let responses = responses
+                || matches!(
+                    map.get("type").and_then(Json::as_str),
+                    Some("message" | "function_call_output")
+                );
+            for (key, value) in map.iter_mut() {
+                if *remaining == 0 {
+                    break;
+                }
+                if matches!(key.as_str(), "functionResponse" | "function_response") {
+                    drop_function_response_media_limited(value, remaining);
+                    if let Some(obj) = value.as_object_mut() {
+                        for (k, v) in obj.iter_mut() {
+                            if *remaining == 0 {
+                                break;
+                            }
+                            if k != "parts" {
+                                replace_inline_media_limited(v, responses, remaining);
+                            }
+                        }
+                    }
+                } else {
+                    replace_inline_media_limited(value, responses, remaining);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn drop_function_response_media_limited(response: &mut Json, remaining: &mut usize) {
+    let Some(response) = response.as_object_mut() else {
+        return;
+    };
+    let Some(Json::Array(parts)) = response.get_mut("parts") else {
+        return;
+    };
+    let mut notes = String::new();
+    parts.retain(|part| {
+        if *remaining == 0 {
+            return true;
+        }
+        match inline_media_note(part, false) {
+            Some(note) => {
+                *remaining -= 1;
+                notes.push('\n');
+                notes.push_str(note.get("text").and_then(Json::as_str).unwrap_or_default());
+                false
+            }
+            None => true,
+        }
+    });
+    if parts.is_empty() {
+        response.remove("parts");
+    }
+    if !notes.is_empty()
+        && let Some(Json::Object(result)) = response.get_mut("response")
+    {
+        let key = if result.contains_key("output") {
+            "output"
+        } else {
+            "error"
+        };
+        if let Some(Json::String(text)) = result.get_mut(key) {
+            text.push_str(&notes);
+        }
+    }
+}
+
 fn replace_inline_media(value: &mut Json, responses: bool) {
     match value {
         Json::Array(items) => {
@@ -1331,5 +1507,122 @@ mod tests {
             None
         }));
         assert_eq!(retained_empty.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn prune_oldest_inline_media_keeps_recent_across_all_provider_wire_shapes() {
+        // Anthropic tool_result blocks
+        let mut anthropic = vec![
+            json!({
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "t1",
+                    "content": [
+                        {"type": "text", "text": "obs 1"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/webp", "data": "AAA"}}
+                    ]
+                }]
+            }),
+            json!({
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "t2",
+                    "content": [
+                        {"type": "text", "text": "obs 2"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/webp", "data": "BBB"}}
+                    ]
+                }]
+            }),
+            json!({
+                "role": "assistant",
+                "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "ASSIST"}}
+                ]
+            }),
+        ];
+        assert_eq!(count_inline_media(&anthropic), 2);
+        assert_eq!(prune_oldest_inline_media(&mut anthropic, 1), 1);
+        assert_eq!(count_inline_media(&anthropic), 1);
+        assert_eq!(
+            anthropic[0]["content"][0]["content"][1],
+            json!({"type": "text", "text": "[inline image/webp data omitted]"})
+        );
+        assert_eq!(
+            anthropic[1]["content"][0]["content"][1]["source"]["data"],
+            "BBB"
+        );
+        // Assistant media untouched.
+        assert_eq!(anthropic[2]["content"][0]["source"]["data"], "ASSIST");
+
+        // OpenAI Responses function_call_output + Chat image_url
+        let mut openai = vec![
+            json!({
+                "type": "function_call_output",
+                "call_id": "c1",
+                "output": [
+                    {"type": "input_text", "text": "step 1"},
+                    {"type": "input_image", "image_url": "data:image/webp;base64,AAA"}
+                ]
+            }),
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBB"}}
+                ]
+            }),
+        ];
+        assert_eq!(count_inline_media(&openai), 2);
+        assert_eq!(prune_oldest_inline_media(&mut openai, 1), 1);
+        assert_eq!(count_inline_media(&openai), 1);
+        assert_eq!(
+            openai[0]["output"][1],
+            json!({"type": "input_text", "text": "[inline image/webp data omitted]"})
+        );
+        assert_eq!(
+            openai[1]["content"][0]["image_url"]["url"],
+            "data:image/png;base64,BBB"
+        );
+
+        // Gemini functionResponse parts
+        let mut gemini = vec![
+            json!({
+                "role": "user",
+                "parts": [{
+                    "functionResponse": {
+                        "name": "computer_observe",
+                        "response": {"output": "obs 1"},
+                        "parts": [{"inlineData": {"mimeType": "image/webp", "data": "AAA"}}]
+                    }
+                }]
+            }),
+            json!({
+                "role": "user",
+                "parts": [{
+                    "functionResponse": {
+                        "name": "computer_observe",
+                        "response": {"output": "obs 2"},
+                        "parts": [{"inlineData": {"mimeType": "image/webp", "data": "BBB"}}]
+                    }
+                }]
+            }),
+        ];
+        assert_eq!(count_inline_media(&gemini), 2);
+        assert_eq!(prune_oldest_inline_media(&mut gemini, 1), 1);
+        assert_eq!(count_inline_media(&gemini), 1);
+        assert!(
+            gemini[0]["parts"][0]["functionResponse"]
+                .get("parts")
+                .is_none()
+        );
+        assert_eq!(
+            gemini[0]["parts"][0]["functionResponse"]["response"]["output"],
+            "obs 1\n[inline image/webp data omitted]"
+        );
+        assert_eq!(
+            gemini[1]["parts"][0]["functionResponse"]["parts"][0]["inlineData"]["data"],
+            "BBB"
+        );
     }
 }

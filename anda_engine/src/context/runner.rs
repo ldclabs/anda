@@ -74,6 +74,35 @@ impl Default for StaleToolOutputPruning {
     }
 }
 
+/// Prompt-cache friendly sliding window for inline media carried in tool outputs and user
+/// attachments across multi-step runs (such as Computer Use).
+///
+/// Instead of evicting one old image on every turn — which mutates earlier history on every
+/// request and defeats KV prompt-prefix caching — inline media accumulates up to
+/// `keep_recent + evict_stride.max(1)` items, then evicts the oldest items down to `keep_recent`
+/// in a single batch so consecutive turns share an unchanged cached prefix.
+///
+/// Enable via [`CompletionRunner::set_tool_media_window`] or
+/// [`CompletionRunner::with_tool_media_window`]. Inherited across [`CompletionRunner::handoff`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolMediaWindow {
+    /// Number of most recent inline media items retained verbatim after an eviction pass.
+    /// Defaults to `2`.
+    pub keep_recent: usize,
+    /// Batch eviction stride (`0` is treated as `1`). Eviction runs once total non-assistant
+    /// inline media reaches `keep_recent + evict_stride.max(1)`. Defaults to `4`.
+    pub evict_stride: usize,
+}
+
+impl Default for ToolMediaWindow {
+    fn default() -> Self {
+        Self {
+            keep_recent: 2,
+            evict_stride: 4,
+        }
+    }
+}
+
 pub static COMPACTION_PROMPT: &str = r#"
 Compress the current conversation into a concise continuation handoff. This is not a final answer to the user. Its purpose is to let the next model continue the same task without hidden context or drift.
 
@@ -145,6 +174,9 @@ pub struct CompletionRunner {
     /// Micro-compaction for stale oversized tool outputs; see
     /// [`Self::set_stale_tool_output_pruning`].
     stale_tool_output_pruning: Option<StaleToolOutputPruning>,
+    /// Prompt-cache friendly stride sliding window for inline media; see
+    /// [`Self::set_tool_media_window`].
+    tool_media_window: Option<ToolMediaWindow>,
     /// Tools the request that last extended `req.raw_history` declared. A tool missing from them
     /// joins the conversation with the next request; see [`CompletionRequest::tool_additions`].
     history_tools: Option<BTreeSet<String>>,
@@ -195,6 +227,7 @@ impl CompletionRunner {
             self_compaction: None,
             max_tool_output_bytes: Some(DEFAULT_MAX_TOOL_OUTPUT_BYTES),
             stale_tool_output_pruning: None,
+            tool_media_window: None,
             history_tools: None,
             turns: 0,
         };
@@ -539,6 +572,68 @@ impl CompletionRunner {
     /// Returns the stale tool output micro-compaction settings, when enabled.
     pub fn stale_tool_output_pruning(&self) -> Option<&StaleToolOutputPruning> {
         self.stale_tool_output_pruning.as_ref()
+    }
+
+    /// Configures a prompt-cache friendly stride sliding window for inline media payloads across
+    /// multi-step runs. `None` (the default) disables stride eviction. Inherited across
+    /// [`Self::handoff`].
+    pub fn set_tool_media_window(&mut self, window: Option<ToolMediaWindow>) {
+        self.tool_media_window = window;
+    }
+
+    /// Builder variant of [`Self::set_tool_media_window`].
+    pub fn with_tool_media_window(mut self, window: Option<ToolMediaWindow>) -> Self {
+        self.set_tool_media_window(window);
+        self
+    }
+
+    /// Returns the stride inline media sliding window settings, when enabled.
+    pub fn tool_media_window(&self) -> Option<ToolMediaWindow> {
+        self.tool_media_window
+    }
+
+    /// Evicts oldest non-assistant inline media payloads down to `keep_recent` once total live
+    /// inline media across `req.raw_history`, `req.chat_history`, and `req.content` reaches
+    /// `keep_recent + evict_stride.max(1)`. Returns how many media items were replaced.
+    pub fn prune_tool_media_window(&mut self, keep_recent: usize, evict_stride: usize) -> usize {
+        let raw_count = self.model.count_inline_media(&self.req.raw_history);
+        let chat_count = count_neutral_inline_media(&self.req.chat_history);
+        let pending_count = if self.req.role.as_deref() == Some("assistant") {
+            0
+        } else {
+            count_content_parts_inline_media(&self.req.content)
+        };
+        let total = raw_count + chat_count + pending_count;
+        let stride = evict_stride.max(1);
+        if total < keep_recent.saturating_add(stride) {
+            return 0;
+        }
+        let mut to_evict = total.saturating_sub(keep_recent);
+        let mut evicted = 0usize;
+        if to_evict > 0 && !self.req.raw_history.is_empty() {
+            let removed = self
+                .model
+                .prune_oldest_inline_media(&mut self.req.raw_history, to_evict);
+            evicted += removed;
+            to_evict = to_evict.saturating_sub(removed);
+        }
+        if to_evict > 0 && !self.req.chat_history.is_empty() {
+            let removed = strip_oldest_neutral_inline_media(&mut self.req.chat_history, to_evict);
+            evicted += removed;
+            to_evict = to_evict.saturating_sub(removed);
+        }
+        if to_evict > 0 && self.req.role.as_deref() != Some("assistant") {
+            let removed = strip_oldest_content_parts_inline_media(&mut self.req.content, to_evict);
+            evicted += removed;
+        }
+        evicted
+    }
+
+    fn maybe_prune_tool_media_window(&mut self) {
+        let Some(cfg) = self.tool_media_window else {
+            return;
+        };
+        self.prune_tool_media_window(cfg.keep_recent, cfg.evict_stride);
     }
 
     /// Explicitly folds oversized tool outputs older than the `keep_recent` most recent ones in
@@ -1215,6 +1310,7 @@ impl CompletionRunner {
         runner.transient_inline_data = self.transient_inline_data;
         runner.max_tool_output_bytes = self.max_tool_output_bytes;
         runner.stale_tool_output_pruning = self.stale_tool_output_pruning.clone();
+        runner.tool_media_window = self.tool_media_window;
         // `self` is finalized above, so its remaining state moves into the replacement runner.
         runner.resources = std::mem::take(&mut self.resources);
         // The handoff text may name outputs the model still wants to read.
@@ -1752,6 +1848,7 @@ impl CompletionRunner {
 
         self.sync_model_for_next_turn();
         self.maybe_prune_stale_tool_outputs();
+        self.maybe_prune_tool_media_window();
         if !tool_round {
             self.load_note_context().await?;
         }
@@ -2077,6 +2174,105 @@ fn strip_inline_data(messages: &mut [Message]) {
             });
         }
     }
+}
+
+fn count_content_parts_inline_media(parts: &[ContentPart]) -> usize {
+    parts
+        .iter()
+        .map(|part| match part {
+            ContentPart::ToolOutput { output, .. } => {
+                anda_core::ToolPresentation::from_output(output).map_or(0, |view| view.media.len())
+            }
+            ContentPart::InlineData { .. } => 1,
+            ContentPart::FileData { file_uri, .. } if file_uri.starts_with("data:") => 1,
+            _ => 0,
+        })
+        .sum()
+}
+
+fn count_neutral_inline_media(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .filter(|message| message.role != "assistant")
+        .map(|message| count_content_parts_inline_media(&message.content))
+        .sum()
+}
+
+fn strip_oldest_content_parts_inline_media(
+    parts: &mut Vec<ContentPart>,
+    max_evict: usize,
+) -> usize {
+    if max_evict == 0 {
+        return 0;
+    }
+    let mut remaining = max_evict;
+    let mut omitted: Option<Option<String>> = None;
+    parts.retain_mut(|part| {
+        if remaining == 0 {
+            return true;
+        }
+        match part {
+            ContentPart::ToolOutput { output, .. } => {
+                if let Some(mut view) = anda_core::ToolPresentation::from_output(output)
+                    && !view.media.is_empty()
+                {
+                    let take = remaining.min(view.media.len());
+                    for media in view.media.drain(..take) {
+                        if !view.text.is_empty() {
+                            view.text.push('\n');
+                        }
+                        view.text
+                            .push_str(&crate::model::raw::inline_media_text(Some(
+                                &media.mime_type,
+                            )));
+                        remaining -= 1;
+                    }
+                    *output = view.into_output();
+                }
+                true
+            }
+            ContentPart::InlineData { mime_type, .. } => {
+                omitted.get_or_insert(Some(mime_type.clone()));
+                remaining -= 1;
+                false
+            }
+            ContentPart::FileData {
+                file_uri,
+                mime_type,
+            } if file_uri.starts_with("data:") => {
+                omitted.get_or_insert(mime_type.clone());
+                remaining -= 1;
+                false
+            }
+            _ => true,
+        }
+    });
+    if let Some(mime) = omitted
+        && parts.is_empty()
+    {
+        parts.push(ContentPart::Text {
+            text: crate::model::raw::inline_media_text(mime.as_deref()),
+        });
+    }
+    max_evict - remaining
+}
+
+fn strip_oldest_neutral_inline_media(messages: &mut [Message], max_evict: usize) -> usize {
+    if max_evict == 0 {
+        return 0;
+    }
+    let mut remaining = max_evict;
+    for message in messages
+        .iter_mut()
+        .filter(|message| message.role != "assistant")
+    {
+        if remaining == 0 {
+            break;
+        }
+        let removed = strip_oldest_content_parts_inline_media(&mut message.content, remaining);
+        remaining = remaining.saturating_sub(removed);
+    }
+    max_evict - remaining
 }
 
 /// Stream wrapper for [`CompletionRunner`].
@@ -6167,6 +6363,165 @@ mod tests {
                 .unwrap()
                 .contains("earlier tool output omitted")
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tool_media_window_evicts_in_strides_preserving_prefix() {
+        struct ImageObserveTool;
+        impl Tool<BaseCtx> for ImageObserveTool {
+            type Args = Json;
+            type Output = Json;
+
+            fn name(&self) -> String {
+                "observe_frame".to_string()
+            }
+            fn description(&self) -> String {
+                "Returns a synthetic frame".to_string()
+            }
+            fn definition(&self) -> FunctionDefinition {
+                FunctionDefinition {
+                    name: self.name(),
+                    description: self.description(),
+                    parameters: json!({"type": "object", "properties": {"step": {"type": "integer"}}}),
+                    strict: None,
+                }
+            }
+            async fn call(
+                &self,
+                _ctx: BaseCtx,
+                args: Self::Args,
+                _resources: Vec<Resource>,
+            ) -> Result<ToolOutput<Self::Output>, BoxError> {
+                let step = args["step"].as_u64().unwrap_or(0);
+                Ok(ToolOutput {
+                    output: json!({"step": step}),
+                    model_output: Some(anda_core::ToolPresentation {
+                        text: format!("frame {step}"),
+                        media: vec![anda_core::ToolMedia {
+                            mime_type: "image/webp".into(),
+                            data: anda_core::ByteBufB64::from(vec![step as u8; 8]),
+                        }],
+                    }),
+                    ..Default::default()
+                })
+            }
+        }
+
+        // Accumulate provider raw_history the way an Anthropic/OpenAI adapter does:
+        // each turn echoes prior raw_history plus the incoming tool_output's inline image.
+        struct RecordingMediaCompleter {
+            seen_requests: Mutex<Vec<CompletionRequest>>,
+            step: std::sync::atomic::AtomicUsize,
+        }
+        impl CompletionFeaturesDyn for RecordingMediaCompleter {
+            fn model_name(&self) -> String {
+                "media_stride_model".into()
+            }
+            fn completion(
+                &self,
+                req: CompletionRequest,
+            ) -> anda_core::BoxPinFut<Result<AgentOutput, BoxError>> {
+                let turn = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                self.seen_requests.lock().unwrap().push(req.clone());
+                let mut raw_history = Vec::new();
+                for part in &req.content {
+                    if let ContentPart::ToolOutput {
+                        output, call_id, ..
+                    } = part
+                        && let Some(view) = anda_core::ToolPresentation::from_output(output)
+                    {
+                        let mut blocks = vec![json!({"type": "text", "text": view.text})];
+                        for media in view.media {
+                            blocks.push(json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": media.mime_type,
+                                    "data": format!("frame_turn_{turn}")
+                                }
+                            }));
+                        }
+                        raw_history.push(json!({
+                            "role": "user",
+                            "content": [{
+                                "type": "tool_result",
+                                "tool_use_id": call_id.clone().unwrap_or_default(),
+                                "content": blocks
+                            }]
+                        }));
+                    }
+                }
+                let out = if turn <= 10 {
+                    AgentOutput {
+                        raw_history,
+                        tool_calls: vec![ToolCall {
+                            name: "observe_frame".into(),
+                            args: json!({"step": turn}),
+                            call_id: Some(format!("call_{turn}")),
+                            result: None,
+                            remote_id: None,
+                        }],
+                        ..Default::default()
+                    }
+                } else {
+                    AgentOutput {
+                        raw_history,
+                        content: "done".into(),
+                        ..Default::default()
+                    }
+                };
+                Box::pin(async move { Ok(out) })
+            }
+        }
+
+        let completer = Arc::new(RecordingMediaCompleter {
+            seen_requests: Mutex::new(Vec::new()),
+            step: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let ctx = EngineBuilder::new()
+            .with_model(Model::with_completer(completer.clone()))
+            .register_tool(Arc::new(ImageObserveTool))
+            .unwrap()
+            .mock_ctx();
+        let mut runner = ctx
+            .completion_iter(
+                CompletionRequest {
+                    prompt: "watch screen".into(),
+                    tools: vec![ImageObserveTool.definition()],
+                    ..Default::default()
+                },
+                Vec::new(),
+            )
+            .with_tool_media_window(Some(super::ToolMediaWindow {
+                keep_recent: 2,
+                evict_stride: 4,
+            }));
+
+        while runner.next().await.unwrap().is_some() {}
+
+        let requests = completer.seen_requests.lock().unwrap();
+        assert_eq!(requests.len(), 11);
+        let live_counts: Vec<usize> = requests
+            .iter()
+            .map(|r| {
+                crate::model::raw::count_inline_media(&r.raw_history)
+                    + super::count_content_parts_inline_media(&r.content)
+            })
+            .collect();
+        // Turn 1: 0 images (prompt)
+        // Turns 2..=6: 1, 2, 3, 4, 5 images (unchanged prefixes)
+        // Turn 7 (6th image arrives => total 6 >= 2+4): 4 oldest evicted => 2 live images
+        // Turns 8..=10: 3, 4, 5 images (unchanged prefixes again)
+        // Turn 11 (10th image arrives => total 6 >= 2+4): 4 oldest evicted => 2 live images
+        assert_eq!(live_counts, vec![0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 2]);
+        // Prefix stability checks: turns 3..=6 share the exact same raw_history[0]
+        for i in 3..=5 {
+            assert_eq!(requests[i].raw_history[0], requests[2].raw_history[0]);
+        }
+        // After turn 7's stride eviction, turns 8..=10 keep the evicted prefix untouched
+        for i in 7..=9 {
+            assert_eq!(requests[i].raw_history[0], requests[6].raw_history[0]);
+        }
     }
 
     #[tokio::test]
