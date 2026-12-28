@@ -2,6 +2,33 @@
 
 All notable changes to the Anda project will be documented in this file.
 
+## [anda_engine 0.22.2] — 2026-12-28
+
+### Added
+
+- `ToolMediaWindow` bounds the inline media that a multi-step run, such as Computer Use,
+  sends with each request, without invalidating the provider's cached prompt prefix on
+  every step. Enable it with `CompletionRunner::set_tool_media_window` or
+  `with_tool_media_window`; it is off by default, and a handoff inherits it. With the
+  default `keep_recent: 2` and `evict_stride: 4`, a request carries up to six images,
+  and the seventh replaces the oldest four with short omission notes, so the prefix stays
+  unchanged between batches. The window counts tool output media and user attachments in
+  Anthropic, OpenAI Chat and Responses, Gemini and neutral histories, always keeps the
+  newest frame, and also bounds handoff summary requests. Messages the host saves keep
+  their media.
+- `CompletionFeaturesDyn::count_inline_media` and `prune_oldest_inline_media`, with the
+  matching `Model` methods, count and replace the oldest inline media in a provider raw
+  history. Custom adapters inherit the default implementations.
+  `CompletionRunner::prune_tool_media_window` runs a single pass on demand.
+
+### Fixed
+
+- Pruning inline media from a Gemini history no longer rewrites a tool's structured
+  result when its JSON happens to contain `inlineData`; only the media parts of a
+  `functionResponse` are replaced.
+- With transient inline data enabled, a handoff no longer keeps the media of pending tool
+  outputs in the saved `chat_history`.
+
 ## [anda_engine 0.22.1] — 2026-12-24
 
 ### Changed
