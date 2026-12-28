@@ -50,14 +50,7 @@ pub(crate) fn prune_tool_interactions(raw_history: &mut Vec<Json>) {
 /// an attachment, and Gemini signs it. The note takes the text shape of the provider the item
 /// belongs to, so the surrounding message keeps valid, non-empty content.
 pub(crate) fn prune_inline_media(raw_history: &mut [Json]) {
-    for item in raw_history {
-        if !matches!(
-            item.get("role").and_then(Json::as_str),
-            Some("assistant" | "model")
-        ) {
-            replace_inline_media(item, false);
-        }
-    }
+    prune_oldest_inline_media(raw_history, usize::MAX);
 }
 
 /// Counts non-assistant inline media payloads in provider raw history using the
@@ -118,14 +111,7 @@ fn count_inline_media_value(value: &Json, responses: bool, count: &mut usize) {
             for (key, value) in map {
                 if matches!(key.as_str(), "functionResponse" | "function_response") {
                     count_function_response_media(value, count);
-                    // Traverse non-`parts` fields only, avoiding double-counting `parts`.
-                    if let Some(obj) = value.as_object() {
-                        for (k, v) in obj {
-                            if k != "parts" {
-                                count_inline_media_value(v, responses, count);
-                            }
-                        }
-                    }
+                    // The response object itself is arbitrary tool JSON, not provider parts.
                 } else {
                     count_inline_media_value(value, responses, count);
                 }
@@ -178,16 +164,6 @@ fn replace_inline_media_limited(value: &mut Json, responses: bool, remaining: &m
                 }
                 if matches!(key.as_str(), "functionResponse" | "function_response") {
                     drop_function_response_media_limited(value, remaining);
-                    if let Some(obj) = value.as_object_mut() {
-                        for (k, v) in obj.iter_mut() {
-                            if *remaining == 0 {
-                                break;
-                            }
-                            if k != "parts" {
-                                replace_inline_media_limited(v, responses, remaining);
-                            }
-                        }
-                    }
                 } else {
                     replace_inline_media_limited(value, responses, remaining);
                 }
@@ -197,6 +173,7 @@ fn replace_inline_media_limited(value: &mut Json, responses: bool, remaining: &m
     }
 }
 
+/// Gemini function response parts only accept media. Attach omission notes to text instead.
 fn drop_function_response_media_limited(response: &mut Json, remaining: &mut usize) {
     let Some(response) = response.as_object_mut() else {
         return;
@@ -225,70 +202,6 @@ fn drop_function_response_media_limited(response: &mut Json, remaining: &mut usi
     if !notes.is_empty()
         && let Some(Json::Object(result)) = response.get_mut("response")
     {
-        let key = if result.contains_key("output") {
-            "output"
-        } else {
-            "error"
-        };
-        if let Some(Json::String(text)) = result.get_mut(key) {
-            text.push_str(&notes);
-        }
-    }
-}
-
-fn replace_inline_media(value: &mut Json, responses: bool) {
-    match value {
-        Json::Array(items) => {
-            // OpenAI Chat and Responses share the `input_audio` shape but not their text shape;
-            // a Responses item among the siblings settles which one this array uses.
-            let responses = responses || items.iter().any(is_responses_content_item);
-            for item in items {
-                match inline_media_note(item, responses) {
-                    Some(note) => *item = note,
-                    None => replace_inline_media(item, responses),
-                }
-            }
-        }
-        Json::Object(map) => {
-            let responses = responses
-                || matches!(
-                    map.get("type").and_then(Json::as_str),
-                    Some("message" | "function_call_output")
-                );
-            for (key, value) in map.iter_mut() {
-                if matches!(key.as_str(), "functionResponse" | "function_response") {
-                    drop_function_response_media(value);
-                }
-                replace_inline_media(value, responses);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Gemini `FunctionResponsePart`s accept media only, so a text note in their place would be
-/// rejected: inline media leaves `parts`, and its note joins the response text instead.
-fn drop_function_response_media(response: &mut Json) {
-    let Some(response) = response.as_object_mut() else {
-        return;
-    };
-    let Some(Json::Array(parts)) = response.get_mut("parts") else {
-        return;
-    };
-    let mut notes = String::new();
-    parts.retain(|part| match inline_media_note(part, false) {
-        Some(note) => {
-            notes.push('\n');
-            notes.push_str(note.get("text").and_then(Json::as_str).unwrap_or_default());
-            false
-        }
-        None => true,
-    });
-    if parts.is_empty() {
-        response.remove("parts");
-    }
-    // The adapter sends a tool's presentation text as the `output` (or `error`) string.
-    if let Some(Json::Object(result)) = response.get_mut("response") {
         let key = if result.contains_key("output") {
             "output"
         } else {
@@ -1507,6 +1420,19 @@ mod tests {
             None
         }));
         assert_eq!(retained_empty.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn media_window_preserves_structured_gemini_tool_data() {
+        let data = json!({"output": [{"inlineData": {"data": "ordinary tool JSON"}}]});
+        let mut history = [json!({"role": "user", "parts": [{"functionResponse": {
+            "response": data,
+            "parts": [{"inlineData": {"mimeType": "image/png", "data": "AA=="}}]
+        }}]})];
+        assert_eq!(count_inline_media(&history), 1);
+        assert_eq!(prune_oldest_inline_media(&mut history, 4), 1);
+        assert_eq!(history[0]["parts"][0]["functionResponse"]["response"], data);
+        assert_eq!(count_inline_media(&history), 0);
     }
 
     #[test]

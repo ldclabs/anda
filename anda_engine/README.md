@@ -151,6 +151,11 @@ A long-lived runner can send attachment bytes for one task only:
 tool media out of the neutral `chat_history`, and the provider raw history replaces them
 with a short note once the runner goes idle or its task is stopped. Send a
 reference alongside the bytes so the attachment can be found later.
+
+For multi-step visual tasks, `set_tool_media_window(Some(ToolMediaWindow::default()))`
+keeps up to six inline attachments in model requests. The seventh replaces the oldest
+four with omission notes, keeping the prefix stable between batches. This also bounds
+handoff summary requests and leaves the host's saved messages intact.
 `add_tools` offers more tool definitions mid-session without forgetting the
 tools the model discovered, unlike `set_tools`.
 

@@ -79,18 +79,17 @@ impl Default for StaleToolOutputPruning {
 ///
 /// Instead of evicting one old image on every turn — which mutates earlier history on every
 /// request and defeats KV prompt-prefix caching — inline media accumulates up to
-/// `keep_recent + evict_stride.max(1)` items, then evicts the oldest items down to `keep_recent`
-/// in a single batch so consecutive turns share an unchanged cached prefix.
+/// `keep_recent + evict_stride.max(1)` items. Crossing that limit evicts whole batches
+/// of the oldest items so consecutive turns share an unchanged cached prefix.
 ///
 /// Enable via [`CompletionRunner::set_tool_media_window`] or
 /// [`CompletionRunner::with_tool_media_window`]. Inherited across [`CompletionRunner::handoff`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ToolMediaWindow {
-    /// Number of most recent inline media items retained verbatim after an eviction pass.
-    /// Defaults to `2`.
+    /// Minimum number of recent items to keep alongside the newest frame. Defaults to `2`.
     pub keep_recent: usize,
-    /// Batch eviction stride (`0` is treated as `1`). Eviction runs once total non-assistant
-    /// inline media reaches `keep_recent + evict_stride.max(1)`. Defaults to `4`.
+    /// Batch size (`0` is treated as `1`). With the default `4` and two recent items,
+    /// six frames fit and the seventh replaces the oldest four with notes.
     pub evict_stride: usize,
 }
 
@@ -592,48 +591,14 @@ impl CompletionRunner {
         self.tool_media_window
     }
 
-    /// Evicts oldest non-assistant inline media payloads down to `keep_recent` once total live
-    /// inline media across `req.raw_history`, `req.chat_history`, and `req.content` reaches
-    /// `keep_recent + evict_stride.max(1)`. Returns how many media items were replaced.
+    /// Replaces whole batches of oldest non-assistant inline media when the request
+    /// exceeds the configured window. Returns the number of items replaced.
     pub fn prune_tool_media_window(&mut self, keep_recent: usize, evict_stride: usize) -> usize {
-        let raw_count = self.model.count_inline_media(&self.req.raw_history);
-        let chat_count = count_neutral_inline_media(&self.req.chat_history);
-        let pending_count = if self.req.role.as_deref() == Some("assistant") {
-            0
-        } else {
-            count_content_parts_inline_media(&self.req.content)
-        };
-        let total = raw_count + chat_count + pending_count;
-        let stride = evict_stride.max(1);
-        if total < keep_recent.saturating_add(stride) {
-            return 0;
+        ToolMediaWindow {
+            keep_recent,
+            evict_stride,
         }
-        let mut to_evict = total.saturating_sub(keep_recent);
-        let mut evicted = 0usize;
-        if to_evict > 0 && !self.req.raw_history.is_empty() {
-            let removed = self
-                .model
-                .prune_oldest_inline_media(&mut self.req.raw_history, to_evict);
-            evicted += removed;
-            to_evict = to_evict.saturating_sub(removed);
-        }
-        if to_evict > 0 && !self.req.chat_history.is_empty() {
-            let removed = strip_oldest_neutral_inline_media(&mut self.req.chat_history, to_evict);
-            evicted += removed;
-            to_evict = to_evict.saturating_sub(removed);
-        }
-        if to_evict > 0 && self.req.role.as_deref() != Some("assistant") {
-            let removed = strip_oldest_content_parts_inline_media(&mut self.req.content, to_evict);
-            evicted += removed;
-        }
-        evicted
-    }
-
-    fn maybe_prune_tool_media_window(&mut self) {
-        let Some(cfg) = self.tool_media_window else {
-            return;
-        };
-        self.prune_tool_media_window(cfg.keep_recent, cfg.evict_stride);
+        .prune(&self.model, &mut self.req)
     }
 
     /// Explicitly folds oversized tool outputs older than the `keep_recent` most recent ones in
@@ -1265,7 +1230,10 @@ impl CompletionRunner {
         let summary = output.content.trim().to_string();
         output.model = Some(self.model.model_name());
         output.raw_history.clear();
-        if let Some(message) = tool_outputs {
+        if let Some(mut message) = tool_outputs {
+            if self.transient_inline_data {
+                strip_inline_data(std::slice::from_mut(&mut message));
+            }
             self.chat_history.push(message);
             self.req.role = None;
             self.req.content.clear();
@@ -1369,6 +1337,9 @@ impl CompletionRunner {
         summary_req.tools.clear();
         summary_req.tool_choice_required = false;
         summary_req.output_schema = None;
+        if let Some(window) = self.tool_media_window {
+            window.prune(&self.model, &mut summary_req);
+        }
 
         self.turns += 1;
         let token = self.ctx.cancellation_token();
@@ -1848,7 +1819,6 @@ impl CompletionRunner {
 
         self.sync_model_for_next_turn();
         self.maybe_prune_stale_tool_outputs();
-        self.maybe_prune_tool_media_window();
         if !tool_round {
             self.load_note_context().await?;
         }
@@ -1903,6 +1873,14 @@ impl CompletionRunner {
             _ => Vec::new(),
         };
 
+        // Include request-only attachments. Only newly converted messages come
+        // back in output.raw_history, so persist any changes to the raw prefix.
+        if let Some(window) = self.tool_media_window
+            && window.prune(&self.model, &mut req) > 0
+            && !req.raw_history.is_empty()
+        {
+            self.req.raw_history.clone_from(&req.raw_history);
+        }
         let request = self.model_request(req);
         let mut output = match observer {
             Some(observer) => crate::model::TEXT_OBSERVER.scope(observer, request).await?,
@@ -2176,6 +2154,32 @@ fn strip_inline_data(messages: &mut [Message]) {
     }
 }
 
+impl ToolMediaWindow {
+    fn prune(self, model: &Model, req: &mut CompletionRequest) -> usize {
+        let pending = !matches!(req.role.as_deref(), Some("assistant" | "model"));
+        let mut total = model.count_inline_media(&req.raw_history)
+            + count_neutral_inline_media(&req.chat_history);
+        if pending {
+            total += count_content_parts_inline_media(&req.content);
+        }
+        let stride = self.evict_stride.max(1);
+        // Keep the current frame even for keep_recent=0. A single request may add
+        // several frames and need more than one batch removed.
+        let budget = total.saturating_sub(self.keep_recent).saturating_sub(1) / stride * stride;
+        if budget == 0 {
+            return 0;
+        }
+        let mut removed = model.prune_oldest_inline_media(&mut req.raw_history, budget);
+        if removed < budget {
+            removed += strip_oldest_neutral_inline_media(&mut req.chat_history, budget - removed);
+        }
+        if pending && removed < budget {
+            removed += strip_oldest_content_parts_inline_media(&mut req.content, budget - removed);
+        }
+        removed
+    }
+}
+
 fn count_content_parts_inline_media(parts: &[ContentPart]) -> usize {
     parts
         .iter()
@@ -2193,23 +2197,19 @@ fn count_content_parts_inline_media(parts: &[ContentPart]) -> usize {
 fn count_neutral_inline_media(messages: &[Message]) -> usize {
     messages
         .iter()
-        .filter(|message| message.role != "assistant")
+        .filter(|message| !matches!(message.role.as_str(), "assistant" | "model"))
         .map(|message| count_content_parts_inline_media(&message.content))
         .sum()
 }
 
-fn strip_oldest_content_parts_inline_media(
-    parts: &mut Vec<ContentPart>,
-    max_evict: usize,
-) -> usize {
+fn strip_oldest_content_parts_inline_media(parts: &mut [ContentPart], max_evict: usize) -> usize {
     if max_evict == 0 {
         return 0;
     }
     let mut remaining = max_evict;
-    let mut omitted: Option<Option<String>> = None;
-    parts.retain_mut(|part| {
+    for part in parts {
         if remaining == 0 {
-            return true;
+            break;
         }
         match part {
             ContentPart::ToolOutput { output, .. } => {
@@ -2229,30 +2229,24 @@ fn strip_oldest_content_parts_inline_media(
                     }
                     *output = view.into_output();
                 }
-                true
             }
             ContentPart::InlineData { mime_type, .. } => {
-                omitted.get_or_insert(Some(mime_type.clone()));
+                *part = ContentPart::Text {
+                    text: crate::model::raw::inline_media_text(Some(mime_type)),
+                };
                 remaining -= 1;
-                false
             }
             ContentPart::FileData {
                 file_uri,
                 mime_type,
             } if file_uri.starts_with("data:") => {
-                omitted.get_or_insert(mime_type.clone());
+                *part = ContentPart::Text {
+                    text: crate::model::raw::inline_media_text(mime_type.as_deref()),
+                };
                 remaining -= 1;
-                false
             }
-            _ => true,
+            _ => {}
         }
-    });
-    if let Some(mime) = omitted
-        && parts.is_empty()
-    {
-        parts.push(ContentPart::Text {
-            text: crate::model::raw::inline_media_text(mime.as_deref()),
-        });
     }
     max_evict - remaining
 }
@@ -2264,7 +2258,7 @@ fn strip_oldest_neutral_inline_media(messages: &mut [Message], max_evict: usize)
     let mut remaining = max_evict;
     for message in messages
         .iter_mut()
-        .filter(|message| message.role != "assistant")
+        .filter(|message| !matches!(message.role.as_str(), "assistant" | "model"))
     {
         if remaining == 0 {
             break;
@@ -6508,20 +6502,62 @@ mod tests {
                     + super::count_content_parts_inline_media(&r.content)
             })
             .collect();
-        // Turn 1: 0 images (prompt)
-        // Turns 2..=6: 1, 2, 3, 4, 5 images (unchanged prefixes)
-        // Turn 7 (6th image arrives => total 6 >= 2+4): 4 oldest evicted => 2 live images
-        // Turns 8..=10: 3, 4, 5 images (unchanged prefixes again)
-        // Turn 11 (10th image arrives => total 6 >= 2+4): 4 oldest evicted => 2 live images
-        assert_eq!(live_counts, vec![0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 2]);
-        // Prefix stability checks: turns 3..=6 share the exact same raw_history[0]
-        for i in 3..=5 {
+        // Six frames fit. Adding the seventh evicts four, leaving three.
+        assert_eq!(live_counts, vec![0, 1, 2, 3, 4, 5, 6, 3, 4, 5, 6]);
+        for i in 3..=6 {
             assert_eq!(requests[i].raw_history[0], requests[2].raw_history[0]);
         }
-        // After turn 7's stride eviction, turns 8..=10 keep the evicted prefix untouched
-        for i in 7..=9 {
-            assert_eq!(requests[i].raw_history[0], requests[6].raw_history[0]);
+        for i in 8..=10 {
+            assert_eq!(requests[i].raw_history[..6], requests[7].raw_history[..6]);
         }
+    }
+
+    #[tokio::test]
+    async fn tool_media_window_bounds_handoff_without_changing_the_saved_history() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let ctx = EngineBuilder::new()
+            .with_model(Model::with_completer(Arc::new(RecordingCompleter {
+                name: "recording".into(),
+                requests: requests.clone(),
+            })))
+            .mock_ctx();
+        let frame = ContentPart::InlineData {
+            mime_type: "image/png".into(),
+            data: anda_core::ByteBufB64::from(vec![1, 2, 3]),
+        };
+        let original = Message {
+            role: "user".into(),
+            content: vec![
+                "caption".to_string().into(),
+                frame.clone(),
+                frame.clone(),
+                frame.clone(),
+                frame.clone(),
+                frame.clone(),
+            ],
+            ..Default::default()
+        };
+        let window = super::ToolMediaWindow {
+            keep_recent: 0,
+            evict_stride: 2,
+        };
+        let mut runner = ctx
+            .completion_iter(CompletionRequest::default(), vec![])
+            .with_tool_media_window(Some(window));
+        runner.append_chat_history(vec![original.clone()]);
+        runner
+            .req
+            .raw_history
+            .push(json!({"role":"user", "content":[]}));
+        let (next, saved) = runner.handoff(None).await.unwrap();
+        assert_eq!(next.tool_media_window(), Some(window));
+        assert_eq!(saved.chat_history[0], original);
+        let requests = requests.lock().unwrap();
+        let content = &requests[0].chat_history[0].content;
+        assert_eq!(super::count_content_parts_inline_media(content), 1);
+        assert_eq!(content[0], original.content[0]);
+        assert!(matches!(&content[1], ContentPart::Text { text } if text.contains("omitted")));
+        assert_eq!(content[5], frame);
     }
 
     #[tokio::test]
