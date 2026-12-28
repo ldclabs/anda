@@ -588,7 +588,7 @@ impl SubSessionRunner {
             let compacted = tokio::select! {
                 biased;
                 _ = session.control_ready.notified() => return self.process_pending_control().await,
-                _ = scope.deadline() => Err("subagent root deadline exceeded".into()),
+                _ = scope.deadline() => Err(RootDeadlineExceeded.into()),
                 result = self.compact() => result,
             };
             match compacted {

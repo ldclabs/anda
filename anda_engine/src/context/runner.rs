@@ -247,7 +247,7 @@ impl CompletionRunner {
         // The root deadline also bounds the wait for a request slot.
         let output = tokio::select! {
             biased;
-            _ = scope.deadline() => return Err("subagent root deadline exceeded".into()),
+            _ = scope.deadline() => return Err(crate::subagent::RootDeadlineExceeded.into()),
             output = request => output?,
         };
         scope.record_usage(&output.usage);
@@ -1137,8 +1137,15 @@ impl CompletionRunner {
         let reason = tokio::select! {
             biased;
             _ = token.cancelled() => "operation cancelled",
-            _ = deadline => "subagent root deadline exceeded",
-            res = self.inner_next(observer) => return res,
+            _ = deadline => crate::subagent::SUBAGENT_ROOT_DEADLINE_EXCEEDED,
+            res = self.inner_next(observer) => match res {
+                // `model_request` and `admit_request` also enforce the root deadline; if they
+                // observe expiry before the outer timer fires, finalize the runner the same way.
+                Err(err) if err.is::<crate::subagent::RootDeadlineExceeded>() => {
+                    crate::subagent::SUBAGENT_ROOT_DEADLINE_EXCEEDED
+                }
+                res => return res,
+            },
         };
         // Interrupted tool calls need paired error outputs before history can be replayed.
         self.discard_in_flight_request_with_interrupted_tool_outputs(

@@ -1,6 +1,19 @@
 //! Root-scoped identity, bounded observation, and atomic resource admission.
 use super::*;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub(crate) const SUBAGENT_ROOT_DEADLINE_EXCEEDED: &str = "subagent root deadline exceeded";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RootDeadlineExceeded;
+
+impl std::fmt::Display for RootDeadlineExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(SUBAGENT_ROOT_DEADLINE_EXCEEDED)
+    }
+}
+
+impl std::error::Error for RootDeadlineExceeded {}
 
 /// Host policy shared by a root execution and all of its workers.
 #[derive(Clone, Debug)]
@@ -226,16 +239,32 @@ impl SubAgentScope {
         }
     }
     pub(crate) async fn deadline(&self) {
-        match self.limits().deadline_ms {
-            Some(deadline) => {
-                tokio::time::sleep(Duration::from_millis(deadline.saturating_sub(unix_ms()))).await
+        let Some(deadline) = self.limits().deadline_ms else {
+            return std::future::pending::<()>().await;
+        };
+        match UNIX_EPOCH.checked_add(Duration::from_millis(deadline)) {
+            Some(target) => {
+                if let Ok(remaining) = target.duration_since(SystemTime::now())
+                    && !remaining.is_zero()
+                {
+                    tokio::time::sleep(remaining).await;
+                }
             }
-            None => std::future::pending::<()>().await,
+            None => {
+                let remaining = deadline.saturating_sub(unix_ms());
+                if remaining > 0 {
+                    tokio::time::sleep(Duration::from_millis(remaining)).await;
+                }
+            }
         }
     }
     /// Latest observation cursor without copying events.
     pub fn cursor(&self) -> u64 {
         self.0.state.lock().sequence
+    }
+    #[cfg(test)]
+    pub(super) fn available_request_permits(&self) -> usize {
+        self.0.requests.available_permits()
     }
     pub(crate) fn check_deadline(&self) -> Result<(), BoxError> {
         if self
@@ -243,7 +272,7 @@ impl SubAgentScope {
             .deadline_ms
             .is_some_and(|deadline| unix_ms() >= deadline)
         {
-            return Err("subagent root deadline exceeded".into());
+            return Err(RootDeadlineExceeded.into());
         }
         Ok(())
     }

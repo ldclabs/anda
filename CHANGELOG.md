@@ -2,6 +2,19 @@
 
 All notable changes to the Anda project will be documented in this file.
 
+## [anda_engine 0.22.3] — 2026-12-28
+
+### Fixed
+
+- Hitting a `SubAgentLimits::deadline_ms` during `CompletionRunner::next` now always
+  closes any unanswered tool calls and finalizes the runner with
+  `failed_reason = "subagent root deadline exceeded"`, instead of occasionally returning
+  an `Err` when the inner model-request timer or admission deadline check wins the race
+  against the outer timer.
+- `SubAgentScope::deadline` now resolves immediately when the deadline has already
+  passed instead of sleeping for `Duration::ZERO`, and computes remaining time with
+  sub-millisecond precision so nested deadline waits target the same instant.
+
 ## [anda_engine 0.22.2] — 2026-12-28
 
 ### Added

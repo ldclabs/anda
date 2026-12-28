@@ -560,7 +560,8 @@ async fn root_deadline_cancels_pending_requests_and_releases_permits() {
         .with_model(Model::with_completer(Arc::new(Pending)))
         .mock_ctx();
     let scope = SubAgentScope::new(SubAgentLimits {
-        deadline_ms: Some(unix_ms() + 30),
+        max_parallel_requests: 1,
+        deadline_ms: Some(unix_ms() + 150),
         ..Default::default()
     });
     ctx.base.set_state(scope.clone());
@@ -571,7 +572,7 @@ async fn root_deadline_cancels_pending_requests_and_releases_permits() {
         },
         vec![],
     );
-    let output = tokio::time::timeout(Duration::from_secs(1), runner.next())
+    let output = tokio::time::timeout(Duration::from_secs(2), runner.next())
         .await
         .unwrap()
         .unwrap()
@@ -581,7 +582,197 @@ async fn root_deadline_cancels_pending_requests_and_releases_permits() {
         Some("subagent root deadline exceeded")
     );
     assert_eq!(scope.admitted_requests(), 1);
+    assert_eq!(scope.available_request_permits(), 1);
     assert!(runner.is_done());
+}
+
+#[tokio::test]
+async fn expired_root_deadline_finalizes_runner_without_admitting_request() {
+    #[derive(Debug)]
+    struct NeverCalled;
+    impl CompletionFeaturesDyn for NeverCalled {
+        fn model_name(&self) -> String {
+            "never".into()
+        }
+        fn completion(&self, _req: CompletionRequest) -> BoxPinFut<Result<AgentOutput, BoxError>> {
+            panic!("model completion must not run after root deadline expiry")
+        }
+    }
+    let ctx = EngineBuilder::new()
+        .with_model(Model::with_completer(Arc::new(NeverCalled)))
+        .mock_ctx();
+    let scope = SubAgentScope::new(SubAgentLimits {
+        deadline_ms: Some(unix_ms()),
+        ..Default::default()
+    });
+    ctx.base.set_state(scope.clone());
+    let mut runner = ctx.completion_iter(
+        CompletionRequest {
+            prompt: "task".into(),
+            ..Default::default()
+        },
+        vec![],
+    );
+    let output = runner.next().await.unwrap().unwrap();
+    assert_eq!(
+        output.failed_reason.as_deref(),
+        Some("subagent root deadline exceeded")
+    );
+    assert_eq!(scope.admitted_requests(), 0);
+    assert!(runner.is_done());
+}
+
+#[tokio::test]
+async fn root_deadline_crossing_before_model_admission_finalizes_runner_and_closes_tool_calls() {
+    use anda_core::{Tool, ToolOutput};
+
+    struct CrossDeadlineTool {
+        deadline: Arc<AtomicU64>,
+        ran: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Tool<BaseCtx> for CrossDeadlineTool {
+        type Args = Json;
+        type Output = Json;
+
+        fn name(&self) -> String {
+            "cross_deadline".into()
+        }
+        fn description(&self) -> String {
+            "blocks past the root deadline without yielding".into()
+        }
+        fn definition(&self) -> FunctionDefinition {
+            FunctionDefinition {
+                name: self.name(),
+                description: self.description(),
+                parameters: json!({"type": "object"}),
+                ..Default::default()
+            }
+        }
+        async fn call(
+            &self,
+            _ctx: BaseCtx,
+            _args: Self::Args,
+            _resources: Vec<Resource>,
+        ) -> Result<ToolOutput<Self::Output>, BoxError> {
+            self.ran.store(true, Ordering::SeqCst);
+            let deadline = self.deadline.load(Ordering::SeqCst);
+            while unix_ms() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(ToolOutput::new(json!({"ok": true})))
+        }
+    }
+
+    #[derive(Debug)]
+    struct OneToolCallCompleter;
+    impl CompletionFeaturesDyn for OneToolCallCompleter {
+        fn model_name(&self) -> String {
+            "one_tool_call".into()
+        }
+        fn completion(&self, _req: CompletionRequest) -> BoxPinFut<Result<AgentOutput, BoxError>> {
+            Box::pin(async {
+                Ok(AgentOutput {
+                    chat_history: vec![Message {
+                        role: "assistant".into(),
+                        content: vec![ContentPart::ToolCall {
+                            name: "cross_deadline".into(),
+                            args: json!({}),
+                            call_id: Some("call_1".into()),
+                        }],
+                        ..Default::default()
+                    }],
+                    tool_calls: vec![anda_core::ToolCall {
+                        name: "cross_deadline".into(),
+                        args: json!({}),
+                        call_id: Some("call_1".into()),
+                        result: None,
+                        remote_id: None,
+                    }],
+                    ..Default::default()
+                })
+            })
+        }
+    }
+
+    let deadline = Arc::new(AtomicU64::new(0));
+    let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tool = Arc::new(CrossDeadlineTool {
+        deadline: deadline.clone(),
+        ran: ran.clone(),
+    });
+    let ctx = EngineBuilder::new()
+        .with_model(Model::with_completer(Arc::new(OneToolCallCompleter)))
+        .register_tool(tool.clone())
+        .unwrap()
+        .mock_ctx();
+    let mut runner = ctx.clone().completion_iter(
+        CompletionRequest {
+            prompt: "task".into(),
+            tools: vec![tool.definition()],
+            ..Default::default()
+        },
+        vec![],
+    );
+    // Turn 1 emits the tool call before the scoped deadline is installed.
+    let first = runner.next().await.unwrap().unwrap();
+    assert_eq!(first.tool_calls.len(), 1);
+    assert!(!runner.is_done());
+
+    let deadline_ms = unix_ms() + 100;
+    deadline.store(deadline_ms, Ordering::SeqCst);
+    let scope = SubAgentScope::new(SubAgentLimits {
+        deadline_ms: Some(deadline_ms),
+        ..Default::default()
+    });
+    ctx.base.set_state(scope.clone());
+
+    // Turn 2 runs the synchronous tool across `deadline` so `model_request`/`admit_request`
+    // hits `RootDeadlineExceeded` before `next()`'s outer timer wakes.
+    let second = runner.next().await.unwrap().unwrap();
+    assert!(ran.load(Ordering::SeqCst));
+    assert_eq!(
+        second.failed_reason.as_deref(),
+        Some("subagent root deadline exceeded")
+    );
+    assert_eq!(scope.admitted_requests(), 0);
+    assert!(runner.is_done());
+    assert!(second.chat_history.iter().any(|msg| {
+        msg.role == "tool"
+            && msg.content.iter().any(|part| {
+                matches!(
+                    part,
+                    ContentPart::ToolOutput {
+                        call_id: Some(id),
+                        is_error: Some(true),
+                        ..
+                    } if id == "call_1"
+                )
+            })
+    }));
+}
+
+#[tokio::test]
+async fn root_deadline_during_handoff_returns_deadline_error() {
+    let ctx = context();
+    let scope = SubAgentScope::new(SubAgentLimits {
+        deadline_ms: Some(unix_ms()),
+        ..Default::default()
+    });
+    ctx.base.set_state(scope.clone());
+    let mut runner = ctx.completion_iter(
+        CompletionRequest {
+            prompt: "task".into(),
+            ..Default::default()
+        },
+        vec![],
+    );
+    let err = match runner.handoff(None).await {
+        Ok(_) => panic!("handoff must fail after root deadline expiry"),
+        Err(err) => err,
+    };
+    assert_eq!(err.to_string(), "subagent root deadline exceeded");
+    assert_eq!(scope.admitted_requests(), 0);
+    assert!(!runner.is_done());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

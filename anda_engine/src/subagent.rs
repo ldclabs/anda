@@ -54,6 +54,7 @@ pub use self::runtime::{
     ExecutionIdentity, MessageDelivery, SubAgentEvent, SubAgentEventKind, SubAgentEvents,
     SubAgentLimits, SubAgentMessage, SubAgentScope, WaitMode,
 };
+pub(crate) use self::runtime::{RootDeadlineExceeded, SUBAGENT_ROOT_DEADLINE_EXCEEDED};
 pub use self::session::{BackgroundTaskInfo, SubSession, SubSessionStatus, SubSessions};
 
 use self::args::deserialize_optional_model_effort;
