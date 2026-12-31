@@ -2,6 +2,56 @@
 
 All notable changes to the Anda project will be documented in this file.
 
+## [anda_engine 0.23.0, anda_engine_server 0.23.0] — 2026-12-31
+
+Upgrades the Cognitive Nexus and KIP dependencies to `anda_kip` 0.17 and
+`anda_cognitive_nexus` 0.18 (following KIP `3907db7`). `anda_core` stays at
+`0.19.0` and `anda_cli` stays at `0.18.0`.
+
+### Upgrade notes
+
+- **Public memory dependencies.** `anda_engine` 0.23 uses `anda_kip` 0.17 and
+  `anda_cognitive_nexus` 0.18 (`anda_db`, `anda_db_schema`, and `anda_db_tfs`
+  remain on `0.15`). `anda_engine_server` 0.23 requires `anda_engine` 0.23.
+  Update these crates together when passing their Rust types to or from the
+  engine.
+- **Back up Nexus stores first.** First open with `anda_cognitive_nexus` 0.18
+  installs the new bundled Schema Package revisions (`cognitive-memory@2.0.0` is
+  now `sha256:d28de430…`); do not reopen the store with an older engine
+  afterwards. Storage formats are unchanged from `anda_db` 0.15.
+- **Upstream KIP 0.17 / Nexus 0.18 changes for hosts.**
+  - `BELIEF SLOT` `accepted_values` now holds resolved values (literals or
+    `{id}` for Concepts) rather than Proposition IDs (which appear in
+    `candidate_projections`).
+  - Baseline (v4) and structural (v2) projection policies exclude
+    `mode: "imported"` claims by default unless `include_imported: true` is set;
+    Spaces created by older engines keep their recorded baseline until updated
+    with `set_projection_policy`.
+  - `prefers` partitions conflicts by immutable `attributes.kind`
+    (`functional_by: "object_kind"`).
+  - Rust callers matching on `anda_kip::Command` add `Command::Control`,
+    `WhereClause::BeliefSlot` adds `partition`,
+    `anda_kip::memory::binding::Operation` adds `Stage` and `Status`, and
+    `MemorySessionSnapshot` adds `open_captures`.
+
+### Changed
+
+- Synced workspace dependencies to `anda_kip` 0.17 and `anda_cognitive_nexus`
+  0.18, bringing full 505/505 KIP 2.0 (`3907db7`) conformance, validated
+  `Operation.ast`, structured host `CONTROL` operations (`repair_recording`,
+  `read_exposures`, `promote_draft`, `set_quarantine`), `DependencyBasis.queries`
+  and `next_invalid_at` evaluation, partitioned `BELIEF SLOT`, preserved element
+  authorship across cross-principal writes, lossless Capsule export/import of
+  superseded/corrected/merged records, and `anda_kip::memory::binding` `stage` /
+  `status` plus model-free `recall({ mode: "resume" })`.
+- `anda_engine`: `KipArgs::into_request` (backing `execute_kip` and
+  `execute_kip_readonly`) rejects `CONTROL` operations (`Operation.control`,
+  `language: "CONTROL"`, or `Command::Control`) with `InvalidRequestEnvelope` so
+  models cannot invoke host-only control-plane or audit actions through the
+  model-facing KIP tools. Hosts can still run `CONTROL` operations directly via
+  `MemoryManagement::nexus()` and `MemoryManagement::session_for()`.
+- `anda_engine_server`: depend on `anda_engine` 0.23.0.
+
 ## [anda_engine 0.22.3] — 2026-12-28
 
 ### Fixed

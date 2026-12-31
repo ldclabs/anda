@@ -36,9 +36,9 @@ axum = { version = "0.8", features = [
 async-trait = "0.1"
 anda_db = { version = "0.15", features = ["full"] }
 anda_db_tfs = { version = "0.15", features = ["full"] }
-anda_cognitive_nexus = "0.17"
+anda_cognitive_nexus = "0.18"
 anda_db_schema = "0.15"
-anda_kip = "0.16"
+anda_kip = "0.17"
 arc-swap = "1.9"
 bytes = "1"
 base64 = "0.23"

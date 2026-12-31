@@ -30,9 +30,10 @@ use anda_db::{
 use anda_db_schema::{AndaDBSchema, Ft, Fv, Json};
 use anda_db_tfs::jieba_tokenizer;
 use anda_kip::{
-    ErrorObject, Execution, KIP_FUNCTION_DEFINITION, KIP_READONLY_FUNCTION_DEFINITION, KipError,
-    KipErrorCode, Operation, OperationResult, ReadBinding, Request, RequestOptions, Response,
-    SpaceSelector, TopLevelStatus, execute_request, execute_request_readonly,
+    Command, CommandType, ErrorObject, Execution, KIP_FUNCTION_DEFINITION,
+    KIP_READONLY_FUNCTION_DEFINITION, KipError, KipErrorCode, Operation, OperationResult,
+    ReadBinding, Request, RequestOptions, Response, SpaceSelector, TopLevelStatus, execute_request,
+    execute_request_readonly,
 };
 use async_trait::async_trait;
 use cbor2::cbor;
@@ -178,7 +179,9 @@ impl KipArgs {
     ///
     /// The `command` / `operations` exclusion is checked here rather than left
     /// to [`Request::validate`], because an envelope built from both would
-    /// silently run only one of them.
+    /// silently run only one of them. Structured `CONTROL` operations (§73.2)
+    /// are also refused here because they are host-only and must never be
+    /// filled in by a model.
     // `KipError` is the protocol's own error type and carries its registry code,
     // hint and structured detail; boxing it here would make this one function
     // disagree with every other KIP signature in the crate.
@@ -198,6 +201,16 @@ impl KipArgs {
                 ));
             }
         };
+
+        if operations.iter().any(|op| {
+            op.control.is_some()
+                || op.language == Some(CommandType::Control)
+                || matches!(op.ast, Some(Command::Control(_)))
+        }) {
+            return Err(KipError::invalid_request_envelope(
+                "CONTROL operations are host-only and cannot be sent through the model-facing KIP tool",
+            ));
+        }
 
         Ok(Request {
             operations,
@@ -4482,6 +4495,102 @@ mod tests {
                 KipErrorCode::InvalidRequestEnvelope.name()
             );
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn kip_tools_reject_host_only_control_operations() {
+        let memory = test_memory().await;
+        let caller = principal(10);
+        let ctx = test_ctx(caller);
+        let readonly = MemoryReadonly::new(memory.clone());
+
+        let control_payloads = [
+            json!({
+                "operations": [{
+                    "language": "CONTROL",
+                    "control": {
+                        "action": "read_exposures",
+                        "limit": 10
+                    }
+                }]
+            }),
+            json!({
+                "operations": [{
+                    "control": {
+                        "action": "set_quarantine",
+                        "target_ref": { "id": "C:1" },
+                        "quarantined": true
+                    }
+                }]
+            }),
+            json!({
+                "operations": [{
+                    "language": "CONTROL",
+                    "command": "DESCRIBE PRIMER"
+                }]
+            }),
+        ];
+
+        for payload in control_payloads {
+            let args: KipArgs = serde_json::from_value(payload).unwrap();
+            for output in [
+                memory
+                    .call(ctx.clone(), args.clone(), Vec::new())
+                    .await
+                    .unwrap(),
+                readonly.call(ctx.clone(), args, Vec::new()).await.unwrap(),
+            ] {
+                assert_eq!(output.is_error, Some(true));
+                assert_eq!(output.output.status, TopLevelStatus::Failed);
+                assert_eq!(
+                    output.output.error.as_ref().unwrap().code,
+                    KipErrorCode::InvalidRequestEnvelope.name()
+                );
+            }
+        }
+
+        // An in-memory `Command::Control` AST cannot sneak through either.
+        let ast_control = KipArgs {
+            operations: Some(vec![KipOperation::Operation(Box::new(Operation {
+                ast: Some(Command::Control(
+                    anda_kip::ControlOperation::ReadExposures {
+                        after_seq: None,
+                        limit: Some(10),
+                        cursor: None,
+                    },
+                )),
+                ..Default::default()
+            }))]),
+            ..Default::default()
+        };
+        assert_eq!(
+            ast_control.into_request().unwrap_err().code,
+            KipErrorCode::InvalidRequestEnvelope
+        );
+
+        // Hosts still run CONTROL operations directly through `session_for` and `execute_request*`.
+        let mut host_request = Request {
+            operations: vec![Operation::control(
+                anda_kip::ControlOperation::ReadExposures {
+                    after_seq: None,
+                    limit: Some(10),
+                    cursor: None,
+                },
+            )],
+            ..Default::default()
+        };
+        let session = memory
+            .session_for(&caller, &mut host_request)
+            .await
+            .unwrap();
+        let host_res = execute_request_readonly(&session, &host_request).await;
+        assert_eq!(
+            host_res.status,
+            TopLevelStatus::Succeeded,
+            "{:?}",
+            host_res.error
+        );
+        assert!(kip_value(&host_res)["entries"].is_array());
     }
 
     #[tokio::test]

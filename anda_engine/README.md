@@ -36,7 +36,7 @@ The crate has no default optional features.
 
 ```toml
 [dependencies]
-anda_engine = "0.22"
+anda_engine = "0.23"
 ```
 
 ## Quick Start
@@ -424,10 +424,12 @@ stop.cancel();
 flusher.await?;
 ```
 
-The public memory API uses `anda_db` 0.15, `anda_kip` 0.16 and
-`anda_cognitive_nexus` 0.17. Update them alongside `anda_engine` 0.22 when passing
-their Rust types to or from the engine. Existing stores are upgraded as they are
-opened and written; older releases cannot read them afterwards, so back up first.
+The public memory API uses `anda_db` 0.15, `anda_kip` 0.17 and
+`anda_cognitive_nexus` 0.18. Update them alongside `anda_engine` 0.23 when passing
+their Rust types to or from the engine. Opening a store installs the updated
+bundled KIP 2.0 Schema Packages (and upgrades pre-0.15 `anda_db` stores as they
+are opened and written); older releases cannot reopen them afterwards, so back up
+first.
 
 Give models the narrow tools: `list_previous_conversations`, `search_conversations`,
 `read_conversation`, `get_resource_content` and, when they may change a conversation,
