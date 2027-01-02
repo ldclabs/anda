@@ -2,6 +2,27 @@
 
 All notable changes to the Anda project will be documented in this file.
 
+## [anda_engine 0.23.1] — 2027-01-02
+
+### Fixed
+
+- **Gemini `thoughtSignature` replay.** Converting provider-neutral `chat_history`
+  to Gemini `Content` (for example during compaction, handoff, or cross-model
+  replay) now omits unsigned `ContentPart::Reasoning` parts, skips messages that
+  would become empty, and sets `thoughtSignature: "skip_thought_signature_validator"`
+  on the first unsigned `functionCall` part of a model turn so historical tool
+  turns are not rejected with HTTP 400. Native `raw_history` turns continue to
+  preserve encrypted `thoughtSignature` payloads verbatim.
+- **Gemini tool-round pruning.** Pruning tool interactions from raw history now
+  also removes Gemini `thought: true` parts from messages whose tool calls were
+  pruned, preventing orphaned thought parts from being left behind.
+- **Retry backoff and JSON error-body retry hints.** Completion retries now parse
+  retry-delay hints embedded in JSON error bodies when HTTP `Retry-After` is
+  absent (including Google RPC `RetryInfo.retryDelay`, `retry_after`,
+  `retry_after_ms`, and `"retry in …s"` messages, with a 500 ms cushion for
+  non-zero delays), propagate them via `ModelError::retry_after`, and use capped
+  exponential backoff across transient 429/5xx and transport retries.
+
 ## [anda_engine 0.23.0, anda_engine_server 0.23.0] — 2026-12-31
 
 Upgrades the Cognitive Nexus and KIP dependencies to `anda_kip` 0.17 and
