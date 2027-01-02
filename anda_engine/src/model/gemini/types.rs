@@ -565,11 +565,36 @@ impl Default for PartKind {
     }
 }
 
+/// Documented Gemini bypass token for replaying provider-neutral or cross-model
+/// `functionCall` turns whose original encrypted `thoughtSignature` is unavailable.
+pub(crate) const SKIP_THOUGHT_SIGNATURE_VALIDATOR: &str = "skip_thought_signature_validator";
+
 impl From<Message> for Content {
     fn from(msg: Message) -> Self {
+        let role = Role::from(msg.role.as_str());
+        // Provider-neutral `chat_history` deliberately carries no `thoughtSignature`
+        // (native per-round signatures travel in `CompletionRequest::raw_history`).
+        // Omit unsigned `Reasoning` blocks rather than emitting bare `thought: true`
+        // parts, and attach Gemini's documented validator-skip token to the first
+        // neutral `FunctionCall` part when no signature is present so compaction,
+        // cross-model replay, and resumed tool turns are not rejected with HTTP 400.
+        let mut parts: Vec<Part> = msg
+            .content
+            .into_iter()
+            .filter(|part| !matches!(part, ContentPart::Reasoning { .. }))
+            .map(Part::from)
+            .collect();
+        if role == Role::Model
+            && !parts.iter().any(|p| p.thought_signature.is_some())
+            && let Some(first_call) = parts
+                .iter_mut()
+                .find(|p| matches!(p.data, PartKind::FunctionCall { .. }))
+        {
+            first_call.thought_signature = Some(SKIP_THOUGHT_SIGNATURE_VALIDATOR.to_string());
+        }
         Self {
-            role: Some(Role::from(msg.role.as_str())),
-            parts: msg.content.into_iter().map(|v| v.into()).collect(),
+            role: Some(role),
+            parts,
         }
     }
 }

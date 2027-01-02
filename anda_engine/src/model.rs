@@ -1106,7 +1106,7 @@ where
                 );
                 if retryable && attempt < MODEL_REQUEST_MAX_RETRIES {
                     log_completion_retry(model, attempt + 1);
-                    backoff_before_retry(None).await;
+                    backoff_before_retry(None, attempt).await;
                     continue;
                 }
 
@@ -1124,7 +1124,7 @@ where
                 Ok(output) => return Ok(output),
                 Err(err) if is_retryable_box_error(&err) && attempt < MODEL_REQUEST_MAX_RETRIES => {
                     log_completion_retry(model, attempt + 1);
-                    backoff_before_retry(None).await;
+                    backoff_before_retry(None, attempt).await;
                     continue;
                 }
                 Err(err) => return Err(err),
@@ -1132,7 +1132,7 @@ where
         }
 
         let retryable = is_retryable_status(status);
-        let retry_after = retry_after_duration(response.headers());
+        let header_retry_after = retry_after_duration(response.headers());
         let body = match read_error_body(response).await {
             Ok(body) => body,
             Err(err) => {
@@ -1145,7 +1145,7 @@ where
                 );
                 if retryable && attempt < MODEL_REQUEST_MAX_RETRIES {
                     log_completion_retry(model, attempt + 1);
-                    backoff_before_retry(retry_after).await;
+                    backoff_before_retry(header_retry_after, attempt).await;
                     continue;
                 }
 
@@ -1153,11 +1153,12 @@ where
                     ModelError::new(message)
                         .with_retryable(retryable)
                         .with_status(status)
-                        .with_retry_after(retry_after)
+                        .with_retry_after(header_retry_after)
                         .with_source(Box::new(err)),
                 ));
             }
         };
+        let retry_after = header_retry_after.or_else(|| retry_after_from_error_body(&body));
         let message = format!(
             "Completion failed, model: {}, status: {}, body: {}",
             model, status, body
@@ -1165,7 +1166,7 @@ where
 
         if retryable && attempt < MODEL_REQUEST_MAX_RETRIES {
             log_completion_retry(model, attempt + 1);
-            backoff_before_retry(retry_after).await;
+            backoff_before_retry(retry_after, attempt).await;
             continue;
         }
 
@@ -1181,14 +1182,80 @@ where
 }
 
 /// Sleeps before an in-SDK retry so transient overload (429/5xx/connection
-/// flaps) has a chance to clear. The upstream `Retry-After` hint is honored up
-/// to the configured retry cap; longer waits are the responsibility of upper
-/// layers, which receive the hint via [`ModelError::retry_after`].
-async fn backoff_before_retry(retry_after: Option<Duration>) {
-    let delay = retry_after
-        .unwrap_or(MODEL_RETRY_BACKOFF)
-        .min(MODEL_RETRY_MAX_BACKOFF);
+/// flaps) has a chance to clear. The upstream `Retry-After` / `RetryInfo` hint
+/// is honored up to the configured retry cap; longer waits are the
+/// responsibility of upper layers, which receive the hint via
+/// [`ModelError::retry_after`].
+async fn backoff_before_retry(retry_after: Option<Duration>, attempt: usize) {
+    let fallback = MODEL_RETRY_BACKOFF.saturating_mul(1u32 << attempt.min(6));
+    let delay = retry_after.unwrap_or(fallback).min(MODEL_RETRY_MAX_BACKOFF);
     tokio::time::sleep(delay).await;
+}
+
+fn parse_duration_seconds_str(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    let num_str = trimmed.strip_suffix('s').unwrap_or(trimmed).trim();
+    let secs = num_str.parse::<f64>().ok()?;
+    (secs.is_finite() && secs >= 0.0).then_some(secs)
+}
+
+fn parse_retry_in_message_seconds(msg: &str) -> Option<f64> {
+    let lower = msg.to_ascii_lowercase();
+    let idx = lower.find("retry in ")?;
+    let after = &msg[idx + "retry in ".len()..];
+    let token_end = after
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(after.len());
+    let num_str = after[..token_end].trim_end_matches('.');
+    if num_str.is_empty() || !after[token_end..].starts_with('s') {
+        return None;
+    }
+    let secs = num_str.parse::<f64>().ok()?;
+    (secs.is_finite() && secs >= 0.0).then_some(secs)
+}
+
+/// Extracts retry-delay hints embedded in JSON error bodies when providers
+/// (notably Google Gemini `google.rpc.RetryInfo`) omit the HTTP `Retry-After`
+/// response header on `429 RESOURCE_EXHAUSTED`.
+fn retry_after_from_error_body(body: &str) -> Option<Duration> {
+    let parsed: Json = serde_json::from_str(body).ok()?;
+    let err_obj = parsed.get("error").unwrap_or(&parsed);
+    let mut best_secs: Option<f64> = None;
+    let mut record = |candidate: Option<f64>| {
+        if let Some(secs) = candidate.filter(|s| s.is_finite() && *s >= 0.0) {
+            best_secs = Some(best_secs.map_or(secs, |prev| prev.max(secs)));
+        }
+    };
+
+    if let Some(details) = err_obj.get("details").and_then(Json::as_array) {
+        for detail in details {
+            if let Some(delay_str) = detail.get("retryDelay").and_then(Json::as_str) {
+                record(parse_duration_seconds_str(delay_str));
+            }
+        }
+    }
+
+    if let Some(ra) = err_obj.get("retry_after") {
+        if let Some(n) = ra.as_f64() {
+            record(Some(n));
+        } else if let Some(s) = ra.as_str() {
+            record(parse_duration_seconds_str(s));
+        }
+    }
+    if let Some(ra_ms) = err_obj.get("retry_after_ms").and_then(Json::as_f64) {
+        record(Some(ra_ms / 1000.0));
+    }
+    if let Some(msg) = err_obj.get("message").and_then(Json::as_str) {
+        record(parse_retry_in_message_seconds(msg));
+    }
+
+    let secs = best_secs?;
+    if secs == 0.0 {
+        return Some(Duration::ZERO);
+    }
+    // Google's RetryInfo truncates fractional seconds (e.g. "23s" for 23.496s);
+    // add a 500ms cushion so the rolling per-minute quota window has cleared.
+    Some(Duration::from_secs_f64((secs + 0.5).min(3600.0)))
 }
 
 fn retry_after_duration(headers: &http::HeaderMap) -> Option<Duration> {
@@ -2520,6 +2587,24 @@ mod tests {
             HeaderValue::from_static("not-a-date"),
         );
         assert_eq!(retry_after_duration(&headers), None);
+
+        let gemini_429 = r#"{
+          "error": {
+            "code": 429,
+            "message": "Quota exceeded.\nPlease retry in 23.496363106s.",
+            "status": "RESOURCE_EXHAUSTED",
+            "details": [
+              {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "23s"}
+            ]
+          }
+        }"#;
+        let delay = retry_after_from_error_body(gemini_429).expect("gemini RetryInfo should parse");
+        assert!(delay >= Duration::from_millis(23_900) && delay <= Duration::from_secs(25));
+        assert_eq!(
+            retry_after_from_error_body(r#"{"error":{"details":[{"retryDelay":"0s"}]}}"#),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(retry_after_from_error_body("plain text error"), None);
     }
 
     #[tokio::test]

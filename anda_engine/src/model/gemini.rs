@@ -344,7 +344,9 @@ impl WireFormat for CompletionModel {
 
     fn push_message(r: &mut Self::Request, msg: Message, _model: &str) -> Result<(), BoxError> {
         let val = types::Content::from(msg);
-        r.contents.push(serde_json::to_value(val)?);
+        if !val.parts.is_empty() {
+            r.contents.push(serde_json::to_value(val)?);
+        }
         Ok(())
     }
 
@@ -1243,7 +1245,141 @@ mod tool_presentation_tests {
                 .await
                 .unwrap();
             let sent: Json = serde_json::from_slice(&recorded(&state).body).unwrap();
+            assert_eq!(
+                sent["contents"][1]["parts"][0]["thoughtSignature"],
+                types::SKIP_THOUGHT_SIGNATURE_VALIDATOR
+            );
             assert_eq!(&sent["contents"][2]["parts"][0]["functionResponse"], result);
         }
+    }
+
+    #[tokio::test]
+    async fn neutral_replay_omits_unsigned_reasoning_and_preserves_native_raw_signatures() {
+        let body = serde_json::to_vec(&json!({
+            "candidates": [{
+                "content": {"role": "model", "parts": [{"text": "summary ready"}]},
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 20,
+                "cachedContentTokenCount": 8,
+                "thoughtsTokenCount": 5,
+                "candidatesTokenCount": 4
+            }
+        }))
+        .unwrap();
+        let (endpoint, state) = spawn_mock_server(StatusCode::OK, HeaderMap::new(), body).await;
+        let model = Client::new_with_client("test-key", Some(endpoint), no_proxy_client())
+            .completion_model("gemini-helium")
+            .with_stream(false);
+
+        // 1. Neutral `chat_history` replay (compaction summarize / model switch):
+        //    - reasoning-only message is omitted completely (no empty `parts: []`)
+        //    - mixed reasoning + parallel tool calls drops unsigned reasoning and marks
+        //      only the first `functionCall` with `skip_thought_signature_validator`.
+        let out = model
+            .completion(CompletionRequest {
+                chat_history: vec![
+                    Message {
+                        role: "user".into(),
+                        content: vec!["Run two checks.".to_string().into()],
+                        ..Default::default()
+                    },
+                    Message {
+                        role: "assistant".into(),
+                        content: vec![ContentPart::Reasoning {
+                            text: "only thought".into(),
+                        }],
+                        ..Default::default()
+                    },
+                    Message {
+                        role: "assistant".into(),
+                        content: vec![
+                            ContentPart::Reasoning {
+                                text: "plan calls".into(),
+                            },
+                            ContentPart::ToolCall {
+                                name: "check_a".into(),
+                                args: json!({"k": 1}),
+                                call_id: Some("c1".into()),
+                            },
+                            ContentPart::ToolCall {
+                                name: "check_b".into(),
+                                args: json!({"k": 2}),
+                                call_id: Some("c2".into()),
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    Message {
+                        role: "tool".into(),
+                        content: vec![
+                            ContentPart::ToolOutput {
+                                name: "check_a".into(),
+                                output: json!({"ok": true}),
+                                is_error: None,
+                                call_id: Some("c1".into()),
+                                remote_id: None,
+                            },
+                            ContentPart::ToolOutput {
+                                name: "check_b".into(),
+                                output: json!({"ok": true}),
+                                is_error: None,
+                                call_id: Some("c2".into()),
+                                remote_id: None,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                ],
+                prompt: "Summarize.".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(out.usage.input_tokens, 20);
+        assert_eq!(out.usage.cached_tokens, 8);
+        assert_eq!(out.usage.output_tokens, 9);
+
+        let sent: Json = serde_json::from_slice(&recorded(&state).body).unwrap();
+        let contents = sent["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 4);
+        let model_parts = contents[1]["parts"].as_array().unwrap();
+        assert_eq!(model_parts.len(), 2);
+        assert!(model_parts.iter().all(|p| p.get("thought").is_none()));
+        assert_eq!(
+            model_parts[0]["thoughtSignature"],
+            types::SKIP_THOUGHT_SIGNATURE_VALIDATOR
+        );
+        assert!(model_parts[1].get("thoughtSignature").is_none());
+
+        // 2. Native `raw_history` multi-turn continuation keeps the real `thoughtSignature` verbatim.
+        let native_raw = vec![
+            json!({"role": "user", "parts": [{"text": "Query graph."}]}),
+            json!({
+                "role": "model",
+                "parts": [
+                    {"thought": true, "text": "Checking graph"},
+                    {"thoughtSignature": "real-helium-sig-99", "functionCall": {"name": "execute_kip", "args": {"command": "DESCRIBE PRIMER"}}}
+                ]
+            }),
+        ];
+        model
+            .completion(CompletionRequest {
+                raw_history: native_raw.clone(),
+                role: Some("tool".into()),
+                content: vec![ContentPart::ToolOutput {
+                    name: "execute_kip".into(),
+                    output: json!({"status": "succeeded"}),
+                    is_error: None,
+                    call_id: None,
+                    remote_id: None,
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sent2: Json = serde_json::from_slice(&recorded(&state).body).unwrap();
+        assert_eq!(&sent2["contents"].as_array().unwrap()[..2], &native_raw);
     }
 }

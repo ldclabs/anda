@@ -653,7 +653,7 @@ fn prune_nested(value: &mut Json, is_pruned: impl Fn(&Json) -> bool + Copy) {
                     !matches!(
                         item.get("type").and_then(Json::as_str),
                         Some("thinking" | "redacted_thinking")
-                    )
+                    ) && item.get("thought").and_then(Json::as_bool) != Some(true)
                 });
             }
             let retained: Vec<Json> = items
@@ -994,6 +994,37 @@ mod tests {
         prune_tool_interactions(&mut raw_history);
 
         // The final answer was never modified, so its thinking stays valid and is kept.
+        assert_eq!(raw_history, vec![question, answer]);
+    }
+
+    #[test]
+    fn pruned_gemini_tool_rounds_leave_no_orphaned_thought_parts_behind() {
+        let question = json!({"role": "user", "parts": [{"text": "question"}]});
+        let answer = json!({
+            "role": "model",
+            "parts": [
+                {"thought": true, "text": "final reasoning"},
+                {"thoughtSignature": "sig_final", "text": "final answer"}
+            ]
+        });
+        let mut raw_history = vec![
+            question.clone(),
+            json!({
+                "role": "model",
+                "parts": [
+                    {"thought": true, "text": "tool round reasoning"},
+                    {"thoughtSignature": "sig_call_1", "functionCall": {"name": "lookup", "args": {}}}
+                ]
+            }),
+            json!({
+                "role": "user",
+                "parts": [{"functionResponse": {"name": "lookup", "response": {"output": "ok"}}}]
+            }),
+            answer.clone(),
+        ];
+
+        prune_tool_interactions(&mut raw_history);
+
         assert_eq!(raw_history, vec![question, answer]);
     }
 
